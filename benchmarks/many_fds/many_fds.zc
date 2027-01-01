@@ -1,0 +1,23 @@
+// One #[task] row per pipe: how much does an event cost when thousands of rows wait?
+cimport "many_fds.h"
+
+#[task(cap = 16384)]
+fn reader(fd: i64) {
+    for _ in 0..9223372036854775807 {
+        task_readable(fd)
+        if m_take(fd) == 0 {
+            return
+        }
+    }
+}
+
+fn main() -> i32 {
+    n := m_open()
+    for i in 0..n {
+        reader_spawn(m_fd(i))
+    }
+    m_start()
+    reader_run()
+    m_report()
+    0
+}

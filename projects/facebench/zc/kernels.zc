@@ -1,0 +1,316 @@
+// The ZC half of the benchmark: every byte is read, split, counted, hashed and
+// merged here. bench.zc maps the files, times and prints.
+
+import "std/bytes"
+
+pub struct Top { pub lat: u32[10], pub off: u64[10] }
+pub struct Codes { pub c: u64[600] }
+pub struct Node { pub b: u64, pub r: u64, pub errors: u64, pub codes: u32[600], pub top: Top }
+
+// chunk i holds the lines that start in [i*65536, (i+1)*65536)
+fn start(d: const u8[], i: i64) -> i64 {
+    if i == 0 => return 0
+    at := i * 65536 - 1
+    if at >= d.len => return d.len
+    q := bytes_find(d[at..d.len], '\n')
+    if q < 0 => return d.len
+    at + q + 1
+}
+
+fn top_clear() -> Top { Top { lat: [..0], off: [..0xFFFF_FFFF_FFFF_FFFFu64] } }
+
+fn before(la: u32, oa: u64, lb: u32, ob: u64) -> bool {
+    la > lb or (la == lb and oa < ob)
+}
+
+fn top_add(t: &Top, lat: u32, off: u64) {
+    if !before(lat, off, t.lat[9], t.off[9]) => return
+    i := 9
+    while i > 0 and before(lat, off, t.lat[i - 1], t.off[i - 1]) {
+        t.lat[i] = t.lat[i - 1]
+        t.off[i] = t.off[i - 1]
+        i -= 1
+    }
+    t.lat[i] = lat
+    t.off[i] = off
+}
+
+fn top_merge(a: &Top, b: &Top) -> Top {
+    out := top_clear()
+    i := 0
+    j := 0
+    for k in 0..10 {
+        if i < 10 and j < 10 {
+            if before(b.lat[j], b.off[j], a.lat[i], a.off[i]) {
+                out.lat[k] = b.lat[j]
+                out.off[k] = b.off[j]
+                j += 1
+            } else {
+                out.lat[k] = a.lat[i]
+                out.off[k] = a.off[i]
+                i += 1
+            }
+        }
+    }
+    out
+}
+
+// "ts LEVEL status latency ..."  ->  status in the high half, latency in the low half
+fn parse(l: const u8[]) -> u64 {
+    p := 0
+    sp := 0
+    while sp < 2 and p < l.len {
+        if l[p] == ' ' { sp += 1 }
+        p += 1
+    }
+    s := 0u32
+    lat := 0u32
+    while p < l.len and l[p] != ' ' {
+        s = s *% 10u32 +% u32(l[p] -% '0')
+        p += 1
+    }
+    p += 1
+    while p < l.len and l[p] != ' ' {
+        lat = lat *% 10u32 +% u32(l[p] -% '0')
+        p += 1
+    }
+    (u64(s % 600u32) << 32u64) | u64(lat)
+}
+
+fn line_end(d: const u8[], at: i64, hi: i64) -> i64 {
+    q := bytes_find(d[at..hi], '\n')
+    if q < 0 => return hi
+    at + q
+}
+
+// first letter at i and last at i + 4, 32 positions per step, then the middle
+fn count_word(p: const u8[]) -> u64 {
+    if p.len < 5 => return 0u64
+    c := 0u64
+    e := u8x32_splat('E')
+    r := u8x32_splat('R')
+    blocks := (p.len - 4) / 32
+    for b in 0..blocks {
+        i := b * 32
+        first := u8x32_movemask(u8x32_eq(u8x32_load(p, i), e))
+        m := first & u8x32_movemask(u8x32_eq(u8x32_load(p, i + 4), r))
+        for _hit in 0..32 {
+            if m == 0u32 => stop
+            k := i + i64(u64_trailing_zeros(u64(m)))
+            c += u64(p[k + 1] == 'R' and p[k + 2] == 'R' and p[k + 3] == 'O')
+            m &= m -% 1u32
+        }
+    }
+    for i in blocks * 32..p.len - 4 {
+        c += u64(p[i] == 'E' and p[i + 1] == 'R' and p[i + 2] == 'R' and p[i + 3] == 'O' and p[i + 4] == 'R')
+    }
+    c
+}
+
+// ---- ordinary use: one full parallel pass per question ----
+fn count_chunk(d: const u8[], i: i64) -> u64 { count_word(d[start(d, i)..start(d, i + 1)]) }
+
+pub fn q_count(d: const u8[], per: u64[]) -> u64 {
+    par for i in 0..per.len { per[i] = count_chunk(d, i) }
+    t := 0u64
+    for i in 0..per.len { t += per[i] }
+    t
+}
+
+fn codes_chunk(d: const u8[], i: i64, out: &Codes) {
+    at := start(d, i)
+    hi := start(d, i + 1)
+    for _line in at..hi { // ZC refuses the `while`: it wants a bounded loop
+        if at >= hi => stop
+        e := line_end(d, at, hi)
+        s := i64(parse(d[at..e]) >> 32u64)
+        out.c[s] += 1u64
+        at = e + 1
+    }
+}
+
+// 128 groups of chunks, one counter each: `par for` under 128 iterations stays on one thread
+fn codes_group(d: const u8[], g: i64, chunks: i64) -> Codes {
+    out := Codes { c: [..0u64] }
+    per := (chunks + 127) / 128
+    for i in g * per..min((g + 1) * per, chunks) { codes_chunk(d, i, &out) }
+    out
+}
+
+pub fn q_codes(d: const u8[], per: Codes[], chunks: i64, out: &Codes) {
+    par for g in 0..per.len { per[g] = codes_group(d, g, chunks) }
+    for g in 0..per.len {
+        for s in 0..600 { out.c[s] += per[g].c[s] }
+    }
+}
+
+fn top_chunk(d: const u8[], i: i64) -> Top {
+    t := top_clear()
+    at := start(d, i)
+    hi := start(d, i + 1)
+    for _line in at..hi { // ZC refuses the `while`: it wants a bounded loop
+        if at >= hi => stop
+        e := line_end(d, at, hi)
+        top_add(&t, u32(parse(d[at..e]) & 0xFFFF_FFFFu64), u64(at))
+        at = e + 1
+    }
+    t
+}
+
+pub fn q_top(d: const u8[], per: Top[]) -> Top {
+    par for i in 0..per.len { per[i] = top_chunk(d, i) }
+    t := top_clear()
+    for i in 0..per.len { t = top_merge(&t, &per[i]) }
+    t
+}
+
+fn first_diff_block(a: const u8[], b: const u8[], k: i64) -> i64 {
+    lo := k * 65536
+    hi := min(lo + 65536, a.len)
+    if lo >= hi => return a.len
+    at := bytes_mismatch(a[lo..hi], b[lo..hi])
+    if at == hi - lo => return a.len
+    lo + at
+}
+
+// 512 blocks (32 MiB) at a time, to stop soon after the first difference.
+// `par for` runs on one thread below 128 iterations, however big each one is.
+pub fn q_diff(a: const u8[], b: const u8[], per: i64[]) -> i64 {
+    blocks := (a.len + 65535) / 65536
+    for round in 0..(blocks + 511) / 512 {
+        done := round * 512
+        batch := per[0..min(512, blocks - done)]
+        par for k in 0..batch.len { batch[k] = first_diff_block(a, b, done + k) }
+        for k in 0..batch.len {
+            if batch[k] < a.len => return batch[k]
+        }
+    }
+    a.len
+}
+
+// ---- the same thing as a tree of partial answers ----
+const P: u64 := 0x1FFF_FFFF_FFFF_FFFFu64
+const R: u64 := 0x0123_4567_89AB_CDEFu64
+
+// a*b mod 2^61-1
+fn mulm(a: u64, b: u64) -> u64 {
+    lo := a *% b
+    hi := u64_mul_hi(a, b)
+    r := (lo & P) + ((hi << 3u64) | (lo >> 61u64))
+    if r >= P { r - P } else { r }
+}
+
+fn addm(a: u64, b: u64) -> u64 {
+    r := a + b
+    if r >= P { r - P } else { r }
+}
+
+fn powm(base: u64, exp: i64) -> u64 {
+    a := base
+    e := u64(exp)
+    r := 1u64
+    for _bit in 0..64 {
+        if (e & 1u64) != 0u64 { r = mulm(r, a) }
+        a = mulm(a, a)
+        e >>= 1u64
+    }
+    r
+}
+
+fn word32(p: const u8[], i: i64) -> u64 { u64(read_u32_le(p, i)) }
+
+fn hash(p: const u8[]) -> u64 {
+    h0 := 0u64
+    h1 := 0u64
+    h2 := 0u64
+    h3 := 0u64
+    r4 := powm(R, 4)
+    for block in 0..p.len / 16 {
+        i := block * 16
+        h0 = addm(mulm(h0, r4), word32(p, i) + 1u64)
+        h1 = addm(mulm(h1, r4), word32(p, i + 4) + 1u64)
+        h2 = addm(mulm(h2, r4), word32(p, i + 8) + 1u64)
+        h3 = addm(mulm(h3, r4), word32(p, i + 12) + 1u64)
+    }
+    b := addm(mulm(addm(mulm(addm(mulm(h0, R), h1), R), h2), R), h3)
+    for j in (p.len / 16) * 16..p.len { b = addm(mulm(b, R), u64(p[j]) + 1u64) }
+    b
+}
+
+fn leaf(d: const u8[], i: i64, chunks: i64) -> Node {
+    lo := if i < chunks { start(d, i) } else { d.len }
+    hi := if i < chunks { start(d, i + 1) } else { d.len }
+    p := d[lo..hi]
+    m := Node { b: hash(p), r: powm(R, p.len), errors: count_word(p), codes: [..0u32], top: top_clear() }
+    at := lo
+    for _line in at..hi { // ZC refuses the `while`: it wants a bounded loop
+        if at >= hi => stop
+        e := line_end(d, at, hi)
+        f := parse(d[at..e])
+        s := i64(f >> 32u64)
+        if s < 600 { m.codes[s] += 1u32 }
+        top_add(&m.top, u32(f & 0xFFFF_FFFFu64), u64(at))
+        at = e + 1
+    }
+    m
+}
+
+// written in place in `t` (returning a 2.5 KB `Node` by value copies it twice,
+// and ZC refuses `join(&t[j], &t[2 * j], &t[2 * j + 1])`: one slice, both ways)
+fn join_up(t: Node[], j: i64) {
+    l := 2 * j
+    r := l + 1
+    rr := t[r].r
+    t[j].b = addm(mulm(t[l].b, rr), t[r].b)
+    t[j].r = mulm(t[l].r, rr)
+    t[j].errors = t[l].errors + t[r].errors
+    for s in 0..600 { t[j].codes[s] = t[l].codes[s] + t[r].codes[s] }
+    top := top_merge(&t[l].top, &t[r].top)
+    t[j].top = top
+}
+
+// `leaves` is the second half of `t` (the caller passes both: ZC refuses `t[half + i]` in `par for`)
+pub fn build(t: Node[], leaves: Node[], d: const u8[], chunks: i64) {
+    half := leaves.len
+    par for i in 0..leaves.len { leaves[i] = leaf(d, i, chunks) }
+    j := half - 1
+    while j > 0 {
+        join_up(t, j)
+        j -= 1
+    }
+}
+
+pub fn build_one_core(t: Node[], d: const u8[], chunks: i64) {
+    half := t.len / 2
+    for i in 0..half { t[half + i] = leaf(d, i, chunks) }
+    j := half - 1
+    while j > 0 {
+        join_up(t, j)
+        j -= 1
+    }
+}
+
+pub fn update(t: Node[], d: const u8[], chunks: i64, pos: i64) {
+    i := pos / 65536
+    if pos < start(d, i) { i -= 1 }
+    half := t.len / 2
+    t[half + i] = leaf(d, i, chunks)
+    j := (half + i) / 2
+    while j > 0 {
+        join_up(t, j)
+        j /= 2
+    }
+}
+
+pub fn diff(x: Node[], y: Node[], a: const u8[], b: const u8[]) -> i64 {
+    if x[1].b == y[1].b and x[1].r == y[1].r => return a.len
+    half := x.len / 2
+    j := 1
+    for _level in 0..63 {
+        if j >= half => stop
+        j *= 2
+        if x[j].b == y[j].b and x[j].r == y[j].r { j += 1 }
+    }
+    i := start(a, j - half)
+    i + bytes_mismatch(a[i..a.len], b[i..b.len])
+}

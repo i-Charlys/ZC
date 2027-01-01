@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Set, Tuple, Union
 
 from zclang.ast import (
     Attr,
@@ -762,15 +762,26 @@ class ForEachInfo:
     table_name: str
     state_name: str
     is_instance: bool = False
+    upto_view: Optional[str] = None  # `for e in MinView.upto(limit)`
 
 
 @dataclass(frozen=True)
 class RunPhasesInfo:
-    """Resolved `run_phases(P1, P2, ...)` or `run_phases_at(t, P1, ...)` metadata."""
+    """Resolved `run_phases(...)`, its timed and budgeted forms, or `run_until_idle(...)`."""
 
     phase_names: Tuple[str, ...]
     timed: bool = False  # the first argument is the instant
     budgeted: bool = False  # then comes the time budget in nanoseconds
+    # One ordinary call per phase, in the order written.
+    calls: Tuple[Any, ...] = ()
+    # `run_until_idle` only: (table, state) each phase waits for, and which ones are walls.
+    until_idle: bool = False
+    waits: Tuple[Tuple[str, str], ...] = ()
+    walls: Tuple[bool, ...] = ()
+    # Wall-less rounds after which the scheduler traps.
+    bound: int = 0
+    # `#[task]` functions it drives, as (step, due, rearm, watch) calls, also in `calls`.
+    tasks: Tuple[Tuple[Any, Any, Any, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -826,6 +837,8 @@ class TypedProgram:
     phases: Dict[str, PhaseInfo] = field(default_factory=dict)
     for_each_info: Dict[int, ForEachInfo] = field(default_factory=dict)
     run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
+    # One function per phase, see `zclang.phase_cycle`.
+    phase_fns: Tuple[Any, ...] = ()
     table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
     # Columns each phase really reads (`reads(...)` may list more, `writes(...)` may hide some).

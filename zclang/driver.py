@@ -2215,11 +2215,14 @@ def compile_source(
     durations_path: Optional[str] = None,
     cores: int = 4,
     critical_svg: Optional[str] = None,
+    dump_situations: bool = False,
+    no_situations: bool = False,
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
     no_prefetch: bool = False,
+    vulkan: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     _load_compiler_imports()
@@ -2311,11 +2314,12 @@ def compile_source(
     if critical_path or critical_svg:
         _print_critical_path(prog, tc, phase_rep, durations_path, cores, critical_svg, filename)
 
-    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats:
+    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
     gpu_bundles: List[Any] = []
+    situation_rows: List[Dict[str, Any]] = []
     c_code = emit_c11(
         prog,
         tc,
@@ -2337,7 +2341,24 @@ def compile_source(
         phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
         prefetch=not no_prefetch,
+        # The cache is static memory: `--tiny` and `--ram-budget` keep the plain loop.
+        situations=not (no_situations or tiny or ram_budget is not None),
+        situation_sink=situation_rows,
+        vulkan=vulkan,
     )
+
+    if dump_situations:
+        if not situation_rows:
+            print("per-situation loops: no `for e in Table.State` loop looked at")
+        for row in situation_rows:
+            head = f"line {row['line']} `{row['in']}` over {row['table']}:"
+            how = [w for w, on in (("rows left untouched", row["rows_untouched"]), ("results cached", row["cached"])) if on]
+            if how:
+                cols = f"reads {', '.join(row['reads']) or 'nothing'}; writes {', '.join(row['writes'])}"
+                why = f"; not both, because {row['why_not']}" if row["why_not"] else ""
+                print(f"{head} {' and '.join(how)} ({cols}){why}")
+            else:
+                print(f"{head} per row, because {row['why_not']}")
 
     if print_stats:
         from zclang.ast import Block, GhostStmt, IfExpr, ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt, FnDef
@@ -2374,14 +2395,17 @@ def compile_source(
         print(f"  warnings          : {len(warnings)}")
 
     if emit_gpu is not None:
-        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl"}
+        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl", "spirv": ".spv"}
         if emit_gpu_dir is not None:
             out_dir = Path(emit_gpu_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             for b in gpu_bundles:
                 for d_name, d_src in b.sources.items():
                     ext = _EXT_MAP.get(d_name, f".{d_name}")
-                    (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
+                    if d_name == "spirv" and getattr(b, "spirv_binary", None) is not None:
+                        (out_dir / f"{b.kernel_name}{ext}").write_bytes(b.spirv_binary)
+                    else:
+                        (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
         else:
             # Print emitted GPU shaders cleanly to stdout when no --emit-gpu-dir given
             for b in gpu_bundles:
@@ -2788,7 +2812,7 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
         "`zc test`, `zc clean`, `zc verify <file.zc>`, `zc bridge <input> [--emit-rust|--emit-header|...]`, "
         "`zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
-        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
+        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc ask <file.zc> <fn>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
         "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
         "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
         "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
@@ -2815,17 +2839,23 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
     parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
     parser.add_argument(
+        "--vulkan",
+        dest="vulkan",
+        action="store_true",
+        help="Run `par(gpu)` loops on the CPU and a Vulkan device together",
+    )
+    parser.add_argument(
         "--emit-gpu",
         dest="emit_gpu",
-        choices=["wgsl", "msl", "opencl", "all"],
+        choices=["wgsl", "msl", "opencl", "spirv", "all"],
         default=None,
-        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, or `all`)",
+        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, `spirv`, or `all`)",
     )
     parser.add_argument(
         "--emit-gpu-dir",
         dest="emit_gpu_dir",
         default=None,
-        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`) into directory",
+        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`/`.spv`) into directory",
     )
     parser.add_argument(
         "--dump-fusion",
@@ -2838,6 +2868,11 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="dump_dbsp",
         action="store_true",
         help="Print ZC 2.0 DBSP algebraic auto-differentiation plan (operators, complexity, invertibility)",
+    )
+    parser.add_argument(
+        "--walls",
+        action="store_true",
+        help="List every wait of each `#[task]` and whether it is a wall (stops the program) or not",
     )
     parser.add_argument(
         "--dump-phases",
@@ -2869,6 +2904,18 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="critical_svg",
         default=None,
         help="Draw the critical path chart to this SVG file",
+    )
+    parser.add_argument(
+        "--dump-situations",
+        dest="dump_situations",
+        action="store_true",
+        help="Say which table loops work per distinct row situation instead of per row, and why the others do not",
+    )
+    parser.add_argument(
+        "--no-situations",
+        dest="no_situations",
+        action="store_true",
+        help="Compute every table row, never reuse the result of an identical one",
     )
     parser.add_argument(
         "--no-fusion",
@@ -5215,6 +5262,10 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
             return cmd_holes(raw_argv[1:], prog=cli_prog)
         if sub == "synth":
             return cmd_synth(raw_argv[1:], prog=cli_prog)
+        if sub == "ask":
+            from zclang.ask import main as ask_main
+
+            return ask_main(raw_argv[1:])
         if sub == "agent-loop":
             return cmd_agent_loop(raw_argv[1:], prog=cli_prog)
         if sub == "inspect-fn":
@@ -5309,6 +5360,17 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         )
         return EXIT_CLI_IO
 
+    if ns.walls:
+        from zclang.parser import parse_source
+        from zclang.tasks import walls
+
+        try:
+            print("\n".join(walls(parse_source(source, filename=str(zc_path)))))
+        except ZcError as exc:
+            print(exc.format_human(), file=sys.stderr)
+            return exc.exit_code
+        return 0
+
     run_tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     out_bin = ns.out_bin
     if run_mode:
@@ -5325,6 +5387,7 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         and not ns.dump_phases
         and not ns.critical_path
         and not ns.critical_svg
+        and not ns.dump_situations
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
@@ -5425,9 +5488,12 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 durations_path=ns.durations,
                 cores=ns.cores,
                 critical_svg=ns.critical_svg,
+                dump_situations=ns.dump_situations,
+                no_situations=ns.no_situations,
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
+                vulkan=ns.vulkan,
                 ram_budget=ns.ram_budget,
             )
         except ZcError as err:

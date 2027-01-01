@@ -86,6 +86,7 @@ from zclang.errors import (
     SourceSpan,
     ZcError,
 )
+from zclang.phase_cycle import with_phase_fns
 from zclang.typesys import (
     FixedArrayTy,
     PtrTy,
@@ -4986,6 +4987,7 @@ def verify_contracts(
     strict: bool = False,
 ) -> ContractVerificationReport:
     """Run Wall 4 static Farkas + Chvátal-Gomory contract verification pass."""
+    prog = with_phase_fns(prog, tc)
     return _ContractVerifier(prog, tc, strict=strict).verify_all()
 
 

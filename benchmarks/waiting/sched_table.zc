@@ -1,0 +1,50 @@
+// sleep() as a row: N tasks, ROUNDS sleeps each, on a virtual clock.
+// Prints a checksum of every (task, wake time) so all versions can be compared.
+table Tasks [cap 16384] {
+    state Sleep { id: i64, due: i64, left: i64 }
+    state Done { id: i64 }
+}
+
+incremental view NextDue := from Tasks.Sleep min(due)
+
+// Same durations as sched.c: 1..=1000 ms, from the task and the round.
+fn nap(id: i64, left: i64) -> i64 {
+    return (id * 7919 + left * 104729) % 1000 + 1
+}
+
+extern "C" {
+    fn zw_tasks() -> i64
+    fn zw_print(sum: i64, wakes: i64)
+}
+csource "bench_io.c"
+
+fn main() -> i32 {
+    n := zw_tasks()
+    rounds := 10
+    for i in 0..n {
+        id := i64(i)
+        _ := Tasks.spawn_Sleep(id, nap(id, rounds), rounds)
+    }
+    now: i64 := 0
+    sum: i64 := 0
+    wakes: i64 := 0
+    // Each pass moves the clock forward, and no task ends after rounds * 1000 ms.
+    for _ in 0..(rounds * 1000) {
+        if Tasks.Sleep.count() == 0 { stop }
+        NextDue.sync()
+        now = NextDue.min() // the single wait: jump to the nearest deadline
+        // Only the rows that are due: the view that gave `now` also knows which they are.
+        for t in NextDue.upto(now) {
+            sum += (t.id + 1) * now
+            wakes += 1
+            if t.left > 1 {
+                t.left -= 1
+                t.due = now + nap(t.id, t.left)
+            } else {
+                Tasks.move_state(t.handle(), Sleep -> Done)
+            }
+        }
+    }
+    zw_print(sum, wakes)
+    0
+}

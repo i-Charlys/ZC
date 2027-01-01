@@ -2382,7 +2382,9 @@ def expand_imports_cimports_and_comptime(
         csource_files=tuple(csource_files),
         link_libs=tuple(link_libs),
     )
-    return lowered_prog, tuple(cimport_header_dirs)
+    from zclang.tasks import lower_tasks
+
+    return lower_tasks(lowered_prog), tuple(cimport_header_dirs)
 
 
 __all__ = [
