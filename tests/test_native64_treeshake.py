@@ -300,7 +300,7 @@ int main(void) {
             lft_c.write_text(lifted_c, encoding="utf-8")
             drv_c.write_text(harness, encoding="utf-8")
 
-            r1 = subprocess.run(["gcc", *cflags, str(ref_c), str(drv_c), "-o", str(ref_bin)], capture_output=True, text=True)
+            r1 = subprocess.run(["gcc", *cflags, "-Wno-unused-function", str(ref_c), str(drv_c), "-o", str(ref_bin)], capture_output=True, text=True)
             self.assertEqual(r1.returncode, 0, msg=f"ref compile failed: {r1.stderr}")
             r2 = subprocess.run(["gcc", *cflags, str(lft_c), str(drv_c), "-o", str(lft_bin)], capture_output=True, text=True)
             self.assertEqual(r2.returncode, 0, msg=f"lifted compile failed: {r2.stderr}\n---\n{lifted_c}")
@@ -541,7 +541,8 @@ unsigned long use_arr_api(void) {
         self.assertLess(lifted_c.index("union __sifields {"), lifted_c.index("struct task_outer {"))
         self.assertLess(lifted_c.index("struct cpumask {"), lifted_c.index("struct task_outer {"))
 
-        cflags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c"]
+        # Reading a register variable is the point; clang calls it uninitialized.
+        cflags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-Wno-uninitialized", "-c"]
         with tempfile.TemporaryDirectory() as td:
             tdir = Path(td)
             obj = tdir / "topo_reg.o"
@@ -784,8 +785,10 @@ __attribute__((section(".init.text"))) int init_entry(void) {
             c_p = tdir / "attrs_full.c"
             o_p = tdir / "attrs_full.o"
             c_p.write_text(lifted_c, encoding="utf-8")
+            # Kernel section names are ELF: on macOS, compile the object for Linux.
+            target = ["--target=x86_64-linux-gnu"] if sys.platform == "darwin" else []
             r = subprocess.run(
-                ["gcc", "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(c_p), "-o", str(o_p)],
+                ["gcc", *target, "-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", "-c", str(c_p), "-o", str(o_p)],
                 capture_output=True,
                 text=True,
             )
