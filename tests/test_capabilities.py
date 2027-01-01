@@ -124,22 +124,24 @@ def check_manifest_grants(work: pathlib.Path) -> None:
 def check_kernel_sandbox(work: pathlib.Path) -> None:
     """`#[sandbox]`: C code the compiler cannot check gets EPERM from the kernel."""
     (work / "probe.c").write_text(
-        "#include <errno.h>\n#include <fcntl.h>\n#include <stdint.h>\n#include <sys/socket.h>\n#include <unistd.h>\n"
+        "#define _DEFAULT_SOURCE\n#include <errno.h>\n#include <fcntl.h>\n#include <stdint.h>\n#include <sys/socket.h>\n#include <sys/syscall.h>\n#include <unistd.h>\n"
         "int32_t probe_net(void) { int fd = socket(AF_INET, SOCK_STREAM, 0); return fd >= 0 ? 0 : errno; }\n"
-        "int32_t probe_fs(void) { int fd = open(\"/dev/null\", O_RDONLY); return fd >= 0 ? 0 : errno; }\n",
+        "int32_t probe_fs(void) { int fd = open(\"/dev/null\", O_RDONLY); return fd >= 0 ? 0 : errno; }\n"
+        "int32_t probe_ring(void) { return syscall(SYS_io_uring_enter, -1, 0, 0, 0, 0, 0) >= 0 ? 0 : errno; }\n",
         encoding="utf-8",
     )
-    # exit code: bit 0 = socket refused with EPERM, bit 1 = open refused with EPERM
+    # exit code: bit 0 = socket refused with EPERM, bit 1 = open, bit 2 = using an
+    # io_uring ring that was set up before (a sandbox never allows that).
     for attrs, want in (
         ("#[caps(ffi)]", 0),
-        ("#[sandbox]\n#[caps(ffi)]", 3),
-        ("#[sandbox]\n#[caps(ffi, net)]", 2),
-        ("#[sandbox]\n#[caps(ffi, fs)]", 1),
+        ("#[sandbox]\n#[caps(ffi)]", 7),
+        ("#[sandbox]\n#[caps(ffi, net)]", 6),
+        ("#[sandbox]\n#[caps(ffi, fs)]", 5),
     ):
         (work / "s.zc").write_text(
-            'extern "C" {\n    fn probe_net() -> i32\n    fn probe_fs() -> i32\n}\ncsource "probe.c"\n'
+            'extern "C" {\n    fn probe_net() -> i32\n    fn probe_fs() -> i32\n    fn probe_ring() -> i32\n}\ncsource "probe.c"\n'
             f"{attrs}\nfn main() -> i32 {{\n    code: i32 := 0\n    if probe_net() == 1 {{ code += 1 }}\n"
-            "    if probe_fs() == 1 { code += 2 }\n    code\n}\n",
+            "    if probe_fs() == 1 { code += 2 }\n    if probe_ring() == 1 { code += 4 }\n    code\n}\n",
             encoding="utf-8",
         )
         res = subprocess.run(

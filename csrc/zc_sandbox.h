@@ -35,6 +35,7 @@
 static void zc_sandbox_enter(unsigned allowed) {
     static const int always[] = {
         SYS_ptrace, SYS_process_vm_readv, SYS_process_vm_writev, SYS_io_uring_setup,
+        SYS_io_uring_enter, SYS_io_uring_register, /* a ring may be inherited already set up */
         SYS_open_by_handle_at, SYS_mount, SYS_umount2, SYS_pivot_root, SYS_chroot,
         SYS_setns, SYS_unshare, SYS_bpf, SYS_perf_event_open, SYS_keyctl,
     };
