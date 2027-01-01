@@ -24,7 +24,7 @@ for file in "$@"; do
 	cp "$linux/$file.orig" "$linux/$file"
 
 	make -C "$linux" "$base.i" >/dev/null
-	PYTHONPATH="$zc_root" python3 -m zclang.c_lift_native64 "$linux/$base.i" -o "$zc" --format zc
+	PYTHONPATH="$zc_root" python3 -m zclang.c_lift_native64 "$linux/$base.i" -o "$zc" --format zc --funsigned-char
 	"$zc_root/bin/zc" --emit-lib --emit-c "$dir/$gen" "$zc"
 
 	cp "$zc_root/projects/zc_linux_sort/zclang_rt.h" "$dir/"
