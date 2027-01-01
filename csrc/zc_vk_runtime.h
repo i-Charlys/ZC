@@ -19,7 +19,8 @@
  * submit / done / collect callbacks.
  *
  * Environment:
- *   ZC_VK_SHARE=0..100  percent of the rows given to Vulkan (default 50)
+ *   ZC_VK_SHARE=0..100  percent of the rows given to Vulkan (default 50), or
+ *                       `vary`: another part at each loop, so that rows change sides
  *   ZC_VK_DEVICE=N      physical device number (default: best non-CPU, else first)
  *   ZC_VK_TRACE=1       print on stderr which side ran which rows
  */
@@ -30,6 +31,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 
@@ -74,7 +76,6 @@ typedef struct {
 #ifdef ZC_VK_AVAILABLE
 #include <dlfcn.h>
 #include <pthread.h>
-#include <stdlib.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -145,6 +146,16 @@ static inline void zc_vk_all_cpu(int64_t lo, int64_t hi, ZcParRangeFn fn, void *
 }
 
 #ifdef ZC_VK_AVAILABLE
+static inline uint64_t zc_vk_now(void) {
+    struct timespec t;
+#ifdef CLOCK_MONOTONIC
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#else
+    timespec_get(&t, TIME_UTC); /* strict C11 build without POSIX feature macros */
+#endif
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+}
+
 static inline int zc_vk_open_locked(void) {
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib == NULL) {
@@ -260,6 +271,24 @@ static inline int zc_vk_open_locked(void) {
         if (zc_p_vkCreateQueryPool(zc_vk.dev, &qpci, NULL, &zc_vk.stamps) != VK_SUCCESS) {
             zc_vk.stamps = VK_NULL_HANDLE;
         }
+    }
+    /* What sending and waking up costs on their own: two empty submissions, the
+     * first one warming the driver up. Later collects refine it. */
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &zc_vk.cmd};
+    for (int turn = 0; turn < 2; ++turn) {
+        if (zc_p_vkBeginCommandBuffer(zc_vk.cmd, &bi) != VK_SUCCESS ||
+            zc_p_vkEndCommandBuffer(zc_vk.cmd) != VK_SUCCESS ||
+            zc_p_vkResetFences(zc_vk.dev, 1, &zc_vk.fence) != VK_SUCCESS) {
+            return -1;
+        }
+        uint64_t t0 = zc_vk_now();
+        if (zc_p_vkQueueSubmit(zc_vk.queue, 1, &si, zc_vk.fence) != VK_SUCCESS ||
+            zc_p_vkWaitForFences(zc_vk.dev, 1, &zc_vk.fence, VK_TRUE, UINT64_C(10000000000)) != VK_SUCCESS ||
+            zc_p_vkResetCommandBuffer(zc_vk.cmd, 0) != VK_SUCCESS) {
+            return -1;
+        }
+        zc_vk.launch_ns = zc_vk_now() - t0;
     }
     return 0;
 }
@@ -381,11 +410,6 @@ static inline int zc_vk_buffer_locked(ZcVkKernel *k, uint32_t i, uint64_t bytes)
     return 0;
 }
 
-static inline uint64_t zc_vk_now(void) {
-    struct timespec t;
-    clock_gettime(CLOCK_MONOTONIC, &t);
-    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
-}
 /* Copy in, record and submit rows [job->lo, job->hi). */
 static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const uint32_t *push, ZcVkJob *job) {
     const uint64_t mid = job->lo, hi = job->hi;
@@ -573,18 +597,27 @@ static inline int zc_vk_end(ZcVkJob *job) {
 #endif
 }
 
+static inline long zc_vk_share(void) {
+    static const long turns[] = {0, 100, 50, 25, 75, 100, 0};
+    static uint32_t turn;
+    const char *s = getenv("ZC_VK_SHARE");
+    if (s == NULL) {
+        return 50;
+    }
+    if (strcmp(s, "vary") == 0) {
+        return turns[__atomic_fetch_add(&turn, 1u, __ATOMIC_RELAXED) % (sizeof(turns) / sizeof(turns[0]))];
+    }
+    long share = strtol(s, NULL, 10);
+    return share < 0 ? 0 : share > 100 ? 100 : share;
+}
+
 /* One whole loop: Vulkan takes the last ZC_VK_SHARE percent, the CPU threads the rest. */
 static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t *push,
                              int64_t lo, int64_t hi, ZcParRangeFn cpu_fn, void *ctx) {
     if (hi <= lo) {
         return;
     }
-    long share = 50;
-    const char *s = getenv("ZC_VK_SHARE");
-    if (s != NULL) {
-        share = strtol(s, NULL, 10);
-        share = share < 0 ? 0 : share > 100 ? 100 : share;
-    }
+    long share = zc_vk_share();
     if (share == 0 || lo < 0 || hi > INT32_MAX) {
         zc_vk_all_cpu(lo, hi, cpu_fn, ctx, share == 0 ? "ZC_VK_SHARE=0" : "range outside 32 bits");
         return;

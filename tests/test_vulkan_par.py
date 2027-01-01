@@ -162,6 +162,55 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
             raise AssertionError(f"{name}: should have stayed on the CPU\n{proc.stderr}")
 
 
+# Rows whose state lives in the slices: any round can run on either side. Each row
+# walks its Syracuse sequence, one step a round, until no row is left.
+ROUNDS = """import "std/io"
+
+fn step(x: u32[], steps: u32[], n: u32) {
+    par(gpu) for i in 0..n {
+        v := x[i]
+        if v != 1u32 {
+            if (v & 1u32) == 0u32 {
+                x[i] = v >> 1u32
+            } else {
+                x[i] = v *% 3u32 +% 1u32
+            }
+            steps[i] += 1u32
+        }
+    }
+}
+
+fn main() -> i32 {
+    x: u32[20000] := [..0]
+    steps: u32[20000] := [..0]
+    for i in 0..20000u32 {
+        x[i] = i +% 1u32
+    }
+    rounds := 0u32
+    for _ in 0..1000 {
+        step(x[0..20000], steps[0..20000], 20000u32)
+        rounds += 1u32
+        left := 0u32
+        for i in 0..20000u32 {
+            if x[i] != 1u32 {
+                left += 1u32
+            }
+        }
+        if left == 0u32 {
+            break
+        }
+    }
+    h := 2166136261u32
+    for i in 0..20000u32 {
+        h = (h ^ steps[i]) *% 16777619u32
+    }
+    print_i64("rounds", i64(rounds))
+    print_i64("hash", i64(h))
+    0
+}
+"""
+
+
 def vulkan_ready(work: pathlib.Path) -> bool:
     if platform.system() == "Windows" or shutil.which("gcc") is None:
         return False
@@ -198,6 +247,17 @@ def main() -> int:
             source = program(random_kernel(rng), "u32", "0u32", "n", size=100003)
             compare(work, f"random{n}_size100003", source, expect_vulkan=True, shares=(0, 50, 100))
         print(f"[PASS] {ns.random} random kernels (seed {ns.seed}), 100003 rows each")
+
+        # A computation that changes sides between rounds ends on the same bits.
+        vk, _ = build(work, "rounds", ROUNDS, vulkan=True)
+        cpu = run([vk], ZC_VK_SHARE="0")
+        moved = run([vk], ZC_VK_SHARE="vary", ZC_VK_TRACE="1")
+        if cpu.returncode != 0 or moved.returncode != 0 or cpu.stdout != moved.stdout:
+            raise AssertionError(f"rounds: {cpu.stdout!r} on the CPU, {moved.stdout!r} moving\n{moved.stderr[-2000:]}")
+        sides = {("vulkan [" in line) for line in moved.stderr.splitlines() if line.startswith("zc-vk:")}
+        if sides != {True, False}:
+            raise AssertionError(f"rounds: expected both sides, got {sides}")
+        print(f"[PASS] rows change sides between rounds, same bits ({cpu.stdout.split()[1]} rounds)")
 
         # Signed `+` traps on overflow, which a shader cannot do: CPU only.
         signed = program("        out[i] = a[i] + 1", "i32", "0u32", "n", size=4096)
