@@ -735,6 +735,7 @@ class PhaseTraits:
     views: Tuple[str, ...] = ()  # views it reads or syncs
     extern: bool = False  # calls C
     raw: bool = False
+    whole: Tuple[str, ...] = ()  # tables it reads by whole rows (`get`, snapshots...)
 
 
 @dataclass(frozen=True)
@@ -751,6 +752,7 @@ class PhaseInfo:
     is_pub: bool = False
     every: int = 1  # rhythm: due when the instant of `run_phases_at` % every == after
     after: int = 0
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -768,6 +770,7 @@ class RunPhasesInfo:
 
     phase_names: Tuple[str, ...]
     timed: bool = False  # the first argument is the instant
+    budgeted: bool = False  # then comes the time budget in nanoseconds
 
 
 @dataclass(frozen=True)

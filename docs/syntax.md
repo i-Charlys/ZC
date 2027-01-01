@@ -614,6 +614,8 @@ pub phase Physics
 
 **Rhythms.** `phase Economy every 15 ...` is due one instant in fifteen, and `every 15 after 7` picks which one. `run_phases_at(tick, A, B)` takes the instant (any whole number, usually a column you already keep, read once before any phase runs) and runs the phases due then, so a replay or a restored snapshot keeps the same rhythm. `run_phases` refuses a phase with `every`, and `N`, `K` are constants with `0 <= K < N` (`E5404`). `--critical-path` adds the average and the worst instant, which is where `after` helps spread the load.
 
+**Degraded mode.** `phase Sparks optional ...` may be skipped. `run_phases_within(budget_ns, A, B)` (or `run_phases_at_within(instant, budget_ns, ...)`) always runs the other phases, and runs an optional one only if its last duration still fits in the budget after them. An optional phase may read anything, but no other phase may use what it writes, so skipping it never changes their results (`E5404`). It cannot use `raw`; what a C call does is not checked. It reads the clock, so `#[deterministic]` refuses it. A plain `run_phases` runs every phase.
+
 ### Work per distinct situation, not per row
 
 A `for e in Table.State` loop whose body depends only on the columns of `e`, its own
