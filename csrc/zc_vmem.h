@@ -208,7 +208,7 @@ typedef struct ZcVmemRegion {
     size_t   commit_granularity;    /* Commit chunk multiple (>= page_size) */
     uint64_t commit_calls;          /* Number of OS commit transitions */
     uint64_t decommit_calls;        /* Number of OS decommit transitions */
-    bool     thp_hinted;            /* Advisory Linux MADV_HUGEPAGE issued */
+    bool     thp_hinted;            /* Advisory Linux MADV_HUGEPAGE issued, see zc_vmem_hint_filled */
 } ZcVmemRegion;
 
 static inline uint8_t *zc_vmem_os_reserve_raw(size_t rounded_reserve) {
@@ -311,17 +311,55 @@ static inline ZcVmemStatus zc_vmem_ensure_committed(ZcVmemRegion *r, size_t need
     if (!zc_vmem_os_commit_raw(commit_addr, delta)) {
         return ZC_VMEM_ERR_OS_COMMIT;
     }
-#if !defined(_WIN32) && defined(__linux__) && defined(MADV_HUGEPAGE)
-    size_t pmd_huge = zc_vmem_pmd_hugepage_size(r->page_size);
-    if (!r->thp_hinted && target >= pmd_huge) {
-        (void)madvise(r->base, target, MADV_HUGEPAGE);
-        r->thp_hinted = true;
-    }
-#endif
-
     r->committed_bytes = target;
     r->commit_calls   += 1u;
     return ZC_VMEM_OK;
+}
+
+/* Huge pages are only asked for bytes that get written: under a region written
+ * here and there, one byte would hold a whole huge page. A caller that fills
+ * all it committed says so with this, before writing. */
+static inline void zc_vmem_hint_filled(ZcVmemRegion *r) {
+#if !defined(_WIN32) && defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (r != NULL && r->base != NULL &&
+        r->committed_bytes >= zc_vmem_pmd_hugepage_size(r->page_size)) {
+        (void)madvise(r->base, r->committed_bytes, MADV_HUGEPAGE);
+        r->thp_hinted = true;
+    }
+#else
+    (void)r;
+#endif
+}
+
+/* zc_vmem_ensure_committed for a region written front to back, [0, need_bytes)
+ * all in use. Once that reaches 16 huge pages, it commits up to a huge page
+ * boundary and asks for huge pages, so at most one of them is partly used. */
+static inline ZcVmemStatus zc_vmem_grow_filled(ZcVmemRegion *r, size_t need_bytes) {
+#if !defined(_WIN32) && defined(__linux__) && defined(MADV_HUGEPAGE)
+    if (r != NULL && r->base != NULL && need_bytes > r->committed_bytes &&
+        need_bytes <= r->reserved_bytes) {
+        size_t huge = zc_vmem_pmd_hugepage_size(r->page_size);
+        size_t want = 0u;
+        if (need_bytes >= 16u * huge &&
+            zc_vmem_ceil_align(need_bytes, r->commit_granularity, &want) &&
+            want <= r->reserved_bytes) {
+            size_t past = (size_t)(((uintptr_t)r->base + want) % huge);
+            size_t end  = want + (past != 0u ? huge - past : 0u);
+            size_t gran = r->commit_granularity;
+            if (end > r->reserved_bytes) {
+                end = r->reserved_bytes;
+            }
+            r->commit_granularity = r->page_size;
+            ZcVmemStatus st = zc_vmem_ensure_committed(r, end);
+            r->commit_granularity = gran;
+            if (st == ZC_VMEM_OK) {
+                zc_vmem_hint_filled(r);
+            }
+            return st;
+        }
+    }
+#endif
+    return zc_vmem_ensure_committed(r, need_bytes);
 }
 
 static inline void zc_vmem_reset(ZcVmemRegion *r) {
@@ -456,7 +494,7 @@ static inline ZcVmemStatus zc_vvec_push_bytes(ZcVmemVec *v,
         return ZC_VMEM_ERR_OVERFLOW;
     }
     size_t next_len = v->len_bytes + nbytes;
-    ZcVmemStatus st = zc_vmem_ensure_committed(&v->region, next_len);
+    ZcVmemStatus st = zc_vmem_grow_filled(&v->region, next_len);
     if (st != ZC_VMEM_OK) {
         return st;
     }
@@ -476,7 +514,7 @@ static inline ZcVmemStatus zc_vvec_push_u64(ZcVmemVec *ZC_VMEM_RESTRICT v, uint6
     }
     size_t next_len = cur_len + sizeof(uint64_t);
     if (next_len > v->region.committed_bytes) {
-        ZcVmemStatus st = zc_vmem_ensure_committed(&v->region, next_len);
+        ZcVmemStatus st = zc_vmem_grow_filled(&v->region, next_len);
         if (st != ZC_VMEM_OK) {
             return st;
         }
@@ -627,7 +665,7 @@ static inline ZcVmemStatus zc_tape_push_raw_node(ZcFlatTape *t,
     uint32_t idx = t->node_count;
     size_t node_off = (size_t)idx * sizeof(ZcTapeNode);
     size_t need_nodes = node_off + sizeof(ZcTapeNode);
-    ZcVmemStatus st = zc_vmem_ensure_committed(&t->nodes, need_nodes);
+    ZcVmemStatus st = zc_vmem_grow_filled(&t->nodes, need_nodes);
     if (st != ZC_VMEM_OK) {
         return st;
     }
@@ -636,7 +674,7 @@ static inline ZcVmemStatus zc_tape_push_raw_node(ZcFlatTape *t,
     size_t bit_idx  = (size_t)(idx & 63u);
     size_t word_off = word_idx * sizeof(uint64_t);
     size_t need_mask = word_off + sizeof(uint64_t);
-    st = zc_vmem_ensure_committed(&t->open_mask, need_mask);
+    st = zc_vmem_grow_filled(&t->open_mask, need_mask);
     if (st != ZC_VMEM_OK) {
         return st;
     }
@@ -909,6 +947,9 @@ static inline ZcVmemStatus zc_smap_alloc_backing(ZcVmemRegion *ctrl_out,
         (void)zc_vmem_release(ctrl_out);
         return st;
     }
+    /* a map is sized for the entries it will hold, and hashed keys land on every page */
+    zc_vmem_hint_filled(ctrl_out);
+    zc_vmem_hint_filled(slots_out);
     memset(ctrl_out->base, (int)ZC_SWISS_CTRL_EMPTY, cap);
     return ZC_VMEM_OK;
 }
@@ -1230,6 +1271,7 @@ static inline ZcVmemStatus zc_csr_init(ZcCsrGraph *g,
         (void)zc_vmem_release(&g->row_offsets);
         return st;
     }
+    zc_vmem_hint_filled(&g->row_offsets); /* one entry per vertex, all written */
     st = zc_vmem_reserve(&g->col_targets, col_bytes, commit_granularity);
     if (st != ZC_VMEM_OK) {
         (void)zc_vmem_release(&g->row_offsets);
@@ -1272,11 +1314,11 @@ static inline ZcVmemStatus zc_csr_push_edge(ZcCsrGraph *g,
     size_t need_col = col_off + sizeof(uint32_t);
     size_t need_wgt = wgt_off + sizeof(int64_t);
 
-    ZcVmemStatus st = zc_vmem_ensure_committed(&g->col_targets, need_col);
+    ZcVmemStatus st = zc_vmem_grow_filled(&g->col_targets, need_col);
     if (st != ZC_VMEM_OK) {
         return st;
     }
-    st = zc_vmem_ensure_committed(&g->edge_weights, need_wgt);
+    st = zc_vmem_grow_filled(&g->edge_weights, need_wgt);
     if (st != ZC_VMEM_OK) {
         return st;
     }

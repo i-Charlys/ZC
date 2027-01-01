@@ -4,6 +4,7 @@ places in it then run about twice as fast on Linux. Small arrays are left alone.
 
 from __future__ import annotations
 
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -11,6 +12,42 @@ from pathlib import Path
 
 ZC = Path(__file__).resolve().parent.parent / "bin" / "zc"
 EXE = "p.exe" if sys.platform == "win32" else "p"  # binary name
+CSRC = Path(__file__).resolve().parent.parent / "csrc"
+
+# "hg" in VmFlags is the request itself, whether or not the kernel had a huge page to give
+REGION = r"""#include "zc_vmem.h"
+#include <stdio.h>
+static int asked(const void *p) {
+    FILE *f = fopen("/proc/self/smaps", "r");
+    char line[512];
+    unsigned long lo, hi;
+    int in = 0;
+    while (f && fgets(line, sizeof line, f)) {
+        if (sscanf(line, "%lx-%lx ", &lo, &hi) == 2) in = (uintptr_t)p >= lo && (uintptr_t)p < hi;
+        else if (in && strncmp(line, "VmFlags:", 8) == 0) { fclose(f); return strstr(line, " hg") != NULL; }
+    }
+    return -1;
+}
+int main(void) {
+    ZcVmemRegion r;
+    if (zc_vmem_reserve(&r, (size_t)1 << 30, 0) || zc_vmem_ensure_committed(&r, (size_t)64 << 20)) return 1;
+    if (asked(r.base) != 0) return 2; /* committed, maybe never written */
+    zc_vmem_hint_filled(&r);
+    if (asked(r.base) != 1) return 3;
+    ZcVmemVec v;
+    size_t small = ((size_t)16 << 20) / 8, large = ((size_t)64 << 20) / 8;
+    if (zc_vvec_init(&v, (size_t)1 << 30, 0)) return 4;
+    for (size_t i = 0; i < large; i++) {
+        if (zc_vvec_push_u64(&v, i)) return 5;
+        if (i == small && asked(v.region.base) != 0) return 6;
+    }
+    if (asked(v.region.base) != 1) return 7;
+    if (v.region.committed_bytes - v.len_bytes > ((size_t)2 << 20)) return 8; /* one huge page at most */
+    for (size_t i = 0; i < large; i += 4096)
+        if (zc_vvec_at_u64(&v, i) != i) return 9;
+    return 0;
+}
+"""
 
 PROGRAM = """import "std/io"
 
@@ -58,6 +95,18 @@ def test_an_uninit_array_keeps_small_pages() -> None:
         assert "zc_rt_huge_pages(zv_a" not in (d / "p.c").read_text(encoding="utf-8")
 
 
+def test_a_region_asks_only_for_what_is_written() -> None:
+    cc = shutil.which("cc")
+    if not sys.platform.startswith("linux") or cc is None or not Path("/sys/kernel/mm/transparent_hugepage").exists():
+        return
+    with tempfile.TemporaryDirectory(prefix="zc_huge_") as td:
+        d = Path(td)
+        (d / "r.c").write_text(REGION, encoding="utf-8")
+        subprocess.run([cc, "-std=c11", "-O2", "-I", str(CSRC), str(d / "r.c"), "-o", str(d / "r")], check=True)
+        got = subprocess.run([str(d / "r")], timeout=120)
+        assert got.returncode == 0, got.returncode
+
+
 def test_large_array_runs() -> None:
     n = 1 << 22
     with tempfile.TemporaryDirectory(prefix="zc_huge_") as td:
@@ -72,5 +121,6 @@ def test_large_array_runs() -> None:
 if __name__ == "__main__":
     test_only_large_arrays_ask()
     test_an_uninit_array_keeps_small_pages()
+    test_a_region_asks_only_for_what_is_written()
     test_large_array_runs()
     print("test_huge_pages: OK")
