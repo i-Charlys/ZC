@@ -70,6 +70,7 @@ int main(void) {
     signal(SIGABRT, on_sig); signal(SIGILL, on_sig); signal(SIGTRAP, on_sig);
     signal(SIGSEGV, on_sig); signal(SIGFPE, on_sig); signal(SIGALRM, on_sig);
     long used = 0, witness = 0, runtime = 0;
+    static volatile int falsified = 0;
     int hangs = 0, slow = 0;
     time_t start = time(NULL);
     for (long t = 0; t < @inputs@ && used < 20000 && hangs < 5 && slow < 200 && !(witness && runtime); t++) {
@@ -95,10 +96,10 @@ int main(void) {
         arm(20000);
         b = (uint64_t)zc_fn_mut_@name@(@args@);
         if (a != b && !witness) witness = t + 1;
-        if (!runtime && !(@ens@)) runtime = t + 1;
+        if (!(@ens@)) { if (!runtime) runtime = t + 1; falsified = 1; }
         arm(0);
     }
-    printf("%ld %ld %ld\n", used, witness, runtime);
+    printf("%ld %ld %ld %d\n", used, witness, runtime, falsified);
     return 0;
 }
 """
@@ -156,9 +157,14 @@ pub fn ens_{name}({sig}, result: {ret}) -> bool {{ {enss} }}
                             "-lm", "-pthread"], cwd=d, capture_output=True, text=True)
     if built.returncode:
         return "C harness failed: " + built.stderr[:200]
-    out = subprocess.run([str(d / "h")], capture_output=True, text=True, timeout=300, check=True).stdout
-    used, witness, runtime = map(int, out.split())
-    result = {"used": used, "witness": witness, "runtime": runtime, "equivalent": False}
+    try:
+        out = subprocess.run([str(d / "h")], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True,
+                             timeout=40, check=True).stdout
+    except subprocess.TimeoutExpired:
+        return "harness timed out"
+    used, witness, runtime, falsified = map(int, out.split())
+    result = {"used": used, "witness": witness, "runtime": runtime, "equivalent": False,
+              "false_ensures": bool(falsified)}
     if not witness:
         try:
             cert = fp.prove_equal(fp.Module(str(d / "h.zc")), f"mut_{name}", name)
@@ -214,6 +220,10 @@ def report(rows, jobs, stats):
               f"(of which caught by the contract at run time {sum(bool(r['run']['runtime']) for r in w):3}) "
               f"| proved equivalent {sum(r['run']['equivalent'] for r in sel):3} "
               f"| no difference found {sum(not r['run']['witness'] and not r['run']['equivalent'] for r in sel):3}")
+    unsound = [r for r in ran if r["static"] == "still_proved" and r["run"]["false_ensures"]]
+    print(f"still proved but the ensures is false when run (verifier bug): {len(unsound)}")
+    for r in unsound[:4]:
+        print("   ", r["fn"], " ".join(r["mutant"].split())[:90])
     weak = collections.defaultdict(list)
     for r in ran:
         if r["static"] == "still_proved" and r["run"]["witness"]:
