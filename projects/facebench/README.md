@@ -67,7 +67,7 @@ Mêmes boucles écrites simplement dans `calcul/k.c`, `k.rs`, `go/k.go` et
 
 | | C gcc | C clang | Rust | Rust avec contrôle | Go | ZC (gcc) | ZC (clang) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| somme de produits d'entiers | 22 | 24 | 26 | 69 | 46 | 31 | 28 |
+| somme de produits d'entiers | 21 | 24 | 26 | 69 | 46 | **19** | **20** |
 | produit de matrices (flottants) | 6 | 10 | 12 | 12 | 38 | 10 | 6 |
 | lectures à des places imprévisibles | 49 | 45 | 49 | 49 | 50 | 51 | 49 |
 | histogramme | 114 | 112 | 114 | 114 | 113 | 114 | 112 |
@@ -79,7 +79,7 @@ Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
 
 - ZC arrête le programme sur un dépassement d'entier. C, Go et Rust en release
   ne le font pas. À contrôle égal (Rust avec contrôle), ZC est devant sur la
-  somme (28 contre 69) et sur les matrices avec clang (6 contre 12).
+  somme (19 contre 69) et sur les matrices avec clang (6 contre 12).
 - La somme de produits était à 58 ms ; elle est vérifiée par blocs de 1024
   depuis.
 - Syracuse était à 232 ms. Le compilateur reconnaît une boucle dont chaque
@@ -91,11 +91,13 @@ Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
   avec AVX2 (81 ms sans `--march`, l'AVX2 étant détecté à l'exécution) ; sur
   ARM la boucle reste ordinaire. La forme reconnue est étroite : des variables
   `i64`, une boucle intérieure à nombre de tours maximal fixe, et des sommes.
-- La somme de produits reste derrière C (28 à 30 ms contre 22 à 24) : c'est le
-  prix du contrôle. Trois formes moins chères essayées à la main ne gagnent rien
-  avec gcc. Sans `--march native`, la même somme montait à 89 ms : ZC compile
-  maintenant en plus une copie AVX2 des fonctions qui parcourent un tableau et
-  la choisit à l'exécution, ce qui donne 47 ms (C sans `-march` : 45).
+- La somme de produits était derrière C (28 à 31 ms) à cause du contrôle. Le
+  contrôle vérifie que les deux facteurs d'un bloc sont petits : s'ils sont
+  entre -2^26 et 2^26, la multiplication 32 bits donne le produit exact et
+  coûte trois fois moins que la multiplication 64 bits. Le bloc hors de ces
+  bornes passe par le chemin général, avec le même arrêt qu'avant. Sans
+  `--march native`, ZC est à 29 ms (gcc) et 22 ms (clang), contre 44 et 56 en
+  C.
 - Le produit de matrices faisait 41 ms avec gcc : il testait le calcul des
   positions à chaque tour. Le compilateur teste maintenant une fois, avant la
   boucle, que les bornes et les variables lues sont sous 2^31, ce qui suffit à
@@ -220,8 +222,7 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
 5. Champ JSON cherché à la main : 6 ms contre 3 (mesure trop courte pour
    conclure davantage).
 6. Produit de matrices avec gcc : 10 ms contre 6 (contrôles restants).
-7. Somme de produits : 28 à 30 contre 22 à 24 (prix du contrôle).
-8. Tri : 239 à 259 contre 229 en Rust. Table de hachage : 415 à 463 contre 385
+7. Tri : 239 à 259 contre 229 en Rust. Table de hachage : 415 à 463 contre 385
    à 423 (contrôles de débordement et d'indice).
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)

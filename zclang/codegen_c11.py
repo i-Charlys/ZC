@@ -10,6 +10,7 @@ from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
 from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param
+from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address
 from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
@@ -809,6 +810,7 @@ class _C11Codegen:
         self._refill_preamble_done = False
         self._fn_protos: List[str] = []
         self._uses_simd_clones = False
+        self._uses_narrow_dot = False
         self._fn_defs: List[str] = []
 
         # Per-function / per-closure generation state
@@ -3469,6 +3471,8 @@ class _C11Codegen:
             lines.append("")
         if self._uses_simd_clones:
             lines.extend(SIMD_PREAMBLE)
+        if self._uses_narrow_dot:
+            lines.extend(DOT_PREAMBLE)
         if self._fn_protos:
             lines.extend(self._fn_protos)
             lines.append("")
@@ -13140,6 +13144,7 @@ class _C11Codegen:
         mags = [self._fresh_tmp(f"mag{k}") for k in range(len(factors))]
         vals = [self._fresh_tmp(f"val{k}") for k in range(len(factors))]
         self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+        before_while = len(self._stmts)
         self._emit_line(f"while ({c_var} < {end_tmp}) {{")
         self._indent += 1
         self._emit_line(f"{idx_c_ty} {blk} = {c_var};")
@@ -13150,10 +13155,14 @@ class _C11Codegen:
         self._emit_line(f"uint64_t {total} = UINT64_C(0);")
         for m in mags:
             self._emit_line(f"uint64_t {m} = UINT64_C(0);")
+        before_for = len(self._stmts)
+        block_indent = "    " * self._indent
         self._emit_line(f"for (; {c_var} < {stop}; ++{c_var}) {{")
         self._indent += 1
+        loads: List[str] = []
         for f, v, m in zip(factors, vals, mags):
-            self._emit_line(f"int64_t {v} = (int64_t)({self._emit_expr(f)});")
+            loads.append(self._emit_expr(f))
+            self._emit_line(f"int64_t {v} = (int64_t)({loads[-1]});")
             self._emit_line(f"{m} |= (uint64_t){v} ^ ((uint64_t){v} + (uint64_t){v});")
         term = " * ".join(f"(uint64_t){v}" for v in vals)
         self._emit_line(f"{total} += {term};")
@@ -13161,6 +13170,16 @@ class _C11Codegen:
         self._emit_line("}")
         second = mags[1] if len(mags) > 1 else "UINT64_C(0)"
         comb = "-" if is_sub else "+"
+        addresses = [element_address(e, c_var) for e in loads]
+        if len(addresses) == 2 and all(addresses):
+            # a product of two array elements: try the block with the 32-bit multiply first
+            self._uses_narrow_dot = True
+            flag = self._fresh_tmp("narrow")
+            indent = "    " * (self._indent - 1)
+            self._stmts[before_for:before_for] = narrow_dot_lines(
+                addresses, flag, acc, comb, total, c_var, stop, block_indent
+            )
+            self._stmts.insert(before_while, f"{indent}int {flag} = 1;")
         self._emit_line(
             f"if (ZC_RT_LIKELY(zc_rt_i64_sum_fits({acc}, {mags[0]}, {second}, (uint64_t)({stop} - {blk})))) {{"
         )
