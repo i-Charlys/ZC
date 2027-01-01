@@ -34,6 +34,7 @@ from zclang.ast import (
     ComptimeIfTop,
     CondInit,
     ConstDef,
+    StaticDef,
     ContinueStmt,
     ContractDecl,
     ContractMethod,
@@ -522,6 +523,8 @@ class Parser:
                         message=f'unsupported extern ABI `{abi_tok.str_value}`; only `"C"` is supported',
                         span=abi_tok.span,
                     )
+                if self._is_static_start():
+                    return self._parse_static_def(attrs, is_pub=True, extern_c=True, start=pub_tok.span)
                 return self._parse_fn_def(attrs, is_pub=True, extern_abi="C", start_span_override=pub_tok.span)
             if ntok.kind == TokenKind.IDENT and ntok.lexeme == "linear" and self._peek(1).kind in (
                 TokenKind.KW_STRUCT,
@@ -604,10 +607,17 @@ class Parser:
             return self._parse_struct_def(attrs, layout="auto")
         if tok.kind == TokenKind.KW_CONST:
             return self._parse_const_def(attrs)
+        if self._is_static_start():
+            return self._parse_static_def(attrs, is_pub=False, extern_c=False, start=tok.span)
         if tok.kind == TokenKind.KW_EXTERN:
             if self._peek(1).kind == TokenKind.KW_STRUCT:
                 ekw = self._advance()
                 return self._parse_struct_def(attrs, layout="extern", start_span_override=ekw.span)
+            if self._peek(1).kind == TokenKind.STR_LIT and self._peek(2).lexeme == "static":
+                ekw = self._advance()
+                if self._advance().str_value != "C":
+                    raise ZcError.single(code="E1008", message='only `extern "C" static` is supported', span=ekw.span)
+                return self._parse_static_def(attrs, is_pub=False, extern_c=True, start=ekw.span)
             return self._parse_extern_block(attrs)
         if tok.kind == TokenKind.KW_IMPORT:
             return self._parse_import_decl(attrs)
@@ -690,6 +700,44 @@ class Parser:
             init=init,
             span=start_span.merge(end_span),
             is_pub=is_pub,
+        )
+
+    def _is_static_start(self) -> bool:
+        """`static` is a word only at item level: `static name:` or `static mut name:`."""
+        tok = self._cur()
+        if tok.kind != TokenKind.IDENT or tok.lexeme != "static":
+            return False
+        return self._peek(1).kind in (TokenKind.IDENT, TokenKind.KW_MUT)
+
+    def _parse_static_def(
+        self,
+        attrs: Tuple[Attr, ...],
+        *,
+        is_pub: bool,
+        extern_c: bool,
+        start: SourceSpan,
+    ) -> StaticDef:
+        self._advance()  # `static`
+        is_mut = self._at(TokenKind.KW_MUT)
+        if is_mut:
+            self._advance()
+        name_tok = self._expect_ident_like("expected variable name after `static`")
+        self._expect(TokenKind.COLON, "a `static` needs an explicit type")
+        type_expr = self._parse_type()
+        init: Optional[Expr] = None
+        if self._at(TokenKind.COLON_EQ) or self._at(TokenKind.EQ):
+            self._advance()
+            init = self._parse_expr()
+        end_span = self._consume_stmt_term("`static` declaration")
+        return StaticDef(
+            attrs=attrs,
+            name=name_tok.lexeme,
+            type_expr=type_expr,
+            init=init,
+            span=(attrs[0].span if attrs else start).merge(end_span),
+            is_mut=is_mut,
+            is_pub=is_pub,
+            extern_c=extern_c,
         )
 
     def _parse_import_decl(self, attrs: Tuple[Attr, ...]) -> ImportDecl:

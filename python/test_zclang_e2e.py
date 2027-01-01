@@ -3548,7 +3548,7 @@ fn main() -> i32 {
     cold if (60i7 +| 10i7) != 63i7 or (-60i7 -| 10i7) != -64i7 => return 21
     cold if (i64_max +% 1) != i64_min or (i64_min -% 1) != i64_max => return 22
     cold if (i64_max +| 1) != i64_max or (i64_min -| 1) != i64_min => return 23
-    cold if abs(i64_min + 1) != i64_max => return 24 // abs(i64_min) itself traps
+    cold if abs(i64_min + 1) != i64_max => return 24
 
     // 6. u6 zero-BCE on fixed array and guarded slice
     ring64 := [0u32; 64]
@@ -3604,7 +3604,7 @@ fn main() -> i32 {
     // 11. `i1`/`u1` domain normalization + UB-free negative signed left shifts + `i40`
     b_i1: i1 := i1(true)
     cold if b_i1 != -1i1 or i1(false) != 0i1 => return 35
-    cold if (-1i1 +% -1i1) != 0i1 or (-1i1 +| -1i1) != -1i1 => return 36
+    cold if (-1i1 +% -1i1) != 0i1 or (-1i1 +| -1i1) != -1i1 or abs(0i1) != 0i1 => return 36
     cold if (1u1 +| 1u1) != 1u1 or (1u1 +% 1u1) != 0u1 or (~0u1) != 1u1 => return 37
     sh_v: i7 := -1i7
     cold if (sh_v << 1i7) != -2i7 => return 38

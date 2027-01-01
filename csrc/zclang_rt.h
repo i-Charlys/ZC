@@ -2478,6 +2478,35 @@ static inline uint64_t zc_rt_spsc_recv_u64(ZcSpscChan *ch) {
     return v;
 }
 
+/* Scalar pipes of ZC programs (`ZcSpscSlotChan`). */
+static inline bool zc_rt_slot_try_send_u64(ZcSpscSlotChan *ch, uint64_t val) {
+    ZcConcStatus st = zc_spsc_slot_try_push(ch, val);
+    if (st == ZC_CONC_OK) return true;
+    if (st == ZC_CONC_ERR_FULL) return false;
+    zc_rt_trap("spsc_try_send_u64 failed", (uint64_t)(int64_t)st, 0u);
+}
+
+static inline void zc_rt_slot_send_u64(ZcSpscSlotChan *ch, uint64_t val) {
+    while (!zc_rt_slot_try_send_u64(ch, val)) {
+        zc_rt_yield();
+    }
+}
+
+static inline bool zc_rt_slot_try_recv_u64(ZcSpscSlotChan *ch, uint64_t *out_val) {
+    ZcConcStatus st = zc_spsc_slot_try_pop(ch, out_val);
+    if (st == ZC_CONC_OK) return true;
+    if (st == ZC_CONC_ERR_EMPTY) return false;
+    zc_rt_trap("spsc_try_recv_u64 failed", (uint64_t)(int64_t)st, 0u);
+}
+
+static inline uint64_t zc_rt_slot_recv_u64(ZcSpscSlotChan *ch) {
+    uint64_t v = 0u;
+    while (!zc_rt_slot_try_recv_u64(ch, &v)) {
+        zc_rt_yield();
+    }
+    return v;
+}
+
 /* --- 7B. SPSC Composite (<= 4096 B) via ZcPingPongPool + ZcOwnedExtent --- */
 
 static inline void zc_rt_pp_unalloc_local(

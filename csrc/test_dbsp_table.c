@@ -635,7 +635,9 @@ static void test_state_table_and_first_class_time(void) {
         { sizeof(int32_t), 4u }, /* col 2: team */
     };
 
-    ZcStateTable    tbl, forked;
+    ZcStateTable    tbl, forked, before, replica;
+    static uint8_t  before_buf[sizeof(fork_buf)];
+    static uint8_t  replica_buf[sizeof(fork_buf)];
     ZcTableSnapshot snap;
     ZcTablePatch    patch;
 
@@ -694,6 +696,10 @@ static void test_state_table_and_first_class_time(void) {
     dctx.sum_vals = 0;
     assert(zc_table_for_each_dirty(&tbl, 0u, 0u, dirty_visitor_sum, &dctx) == ZC_TABLE_SCAN_DENSE);
     assert(dctx.visited == 100u);
+
+    assert(zc_table_init(&before, 256u, 3u, 3u, cols, before_buf, sizeof(before_buf)) == ZC_TABLE_OK);
+    assert(zc_table_init(&replica, 256u, 3u, 3u, cols, replica_buf, sizeof(replica_buf)) == ZC_TABLE_OK);
+    assert(zc_table_fork(&tbl, &replica) == ZC_TABLE_OK);
 
     /* 6c. 100-tick randomized state transitions, spawns, despawns, snapshot/diff/patch/fork */
     ZcRowHandle tracked[256];
@@ -785,6 +791,29 @@ static void test_state_table_and_first_class_time(void) {
         assert(zc_table_restore(&forked, &snap) == ZC_TABLE_OK);
         assert(zc_table_apply_patch(&forked, &patch) == ZC_TABLE_OK);
         assert(zc_table_equal(&forked, &tbl));
+
+        /* On other rows than the patch's own: refused, and nothing is written. */
+        assert(zc_table_restore(&forked, &snap) == ZC_TABLE_OK);
+        if (forked.states[0].count > 0u) {
+            ZcRowHandle gone = zc_table_dense_handle(&forked, 0u, 0u);
+            assert(zc_table_despawn(&forked, gone) == ZC_TABLE_OK);
+            assert(zc_table_fork(&forked, &before) == ZC_TABLE_OK);
+            assert(zc_table_apply_patch(&forked, &patch) == ZC_TABLE_ERR_WRONG_BASE);
+            assert(zc_table_equal(&forked, &before));
+        }
+        assert(zc_table_restore(&forked, &snap) == ZC_TABLE_OK);
+        if (forked.states[0].count > 0u) {
+            /* Same rows, one value apart. */
+            ZcRowHandle h = zc_table_dense_handle(&forked, 0u, 0u);
+            assert(zc_table_set_i64(&forked, h, 0u, INT64_C(-7)) == ZC_TABLE_OK);
+            assert(zc_table_fork(&forked, &before) == ZC_TABLE_OK);
+            assert(zc_table_apply_patch(&forked, &patch) == ZC_TABLE_ERR_WRONG_BASE);
+            assert(zc_table_equal(&forked, &before));
+        }
+
+        /* Patches chain: `replica` only ever receives them, and stays in step. */
+        assert(zc_table_apply_patch(&replica, &patch) == ZC_TABLE_OK);
+        assert(zc_table_equal(&replica, &tbl));
     }
 
     printf("[PASS] Test 6: ZcStateTable (Handles, MoveState Conservation, Dirty Masks, Snapshot/Diff/Patch/Fork)\n");

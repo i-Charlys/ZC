@@ -247,6 +247,16 @@ class Analyzer:
             self._fn_cost[name] = cost
         return cost
 
+    def is_pure(self, name: str) -> bool:
+        """`name(...)` computes from its arguments only: a conversion or a pure function."""
+        if name in _CONVERSIONS and name not in self.fns:
+            return True
+        try:
+            self.fn_cost(name)
+        except _Reject:
+            return False
+        return True
+
     def plan(self, stmt: ForEachStmt, is_outer: Callable[[str], bool]) -> Tuple[Optional[SituationPlan], str]:
         """`(plan, "")` for a loop that depends only on its row, else `(None, reason)`."""
         if getattr(stmt, "invariants", ()):

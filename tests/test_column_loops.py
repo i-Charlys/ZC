@@ -51,6 +51,71 @@ def build_and_run(src: str, td: str) -> tuple[str, subprocess.CompletedProcess]:
     return c_path.read_text(encoding="utf-8"), subprocess.run([str(exe)], capture_output=True, text=True)
 
 
+def test_direct_stores_keep_values_marks_and_bounds() -> None:
+    # Loops that write columns straight to memory: every row and some rows,
+    # then a diff taken from those writes has to rebuild the same table.
+    src = """
+table T [cap 1024] {
+    state A {
+        t: u32
+        k: i64
+        seen: i64
+    }
+}
+
+fn sum() -> i64 {
+    acc := 0
+    for u in T.A { acc = (acc * 31 + u.k * 3 + u.seen + (u.t as i64)) % 1000003 }
+    return acc
+}
+
+fn step() {
+    for u in T.A {
+        u.k += 7
+        if u.k % 5 == 0 {
+            u.seen += 1
+        }
+        if u.k > 900 { next }
+        u.t = (u.t + 1u32) % 8u32
+    }
+}
+
+fn main() -> i64 {
+    for i in 0..700 {
+        _h := T.spawn_A((i % 8) as u32, i, 0)
+    }
+    before := T.snapshot()
+    work := T.fork()
+    for _r in 0..3 {
+        for u in work.A {
+            u.k += 7
+            if u.k % 5 == 0 { u.seen += 1 }
+        }
+    }
+    p := work.diff(before)
+    step()
+    step()
+    step()
+    after := sum()
+    changes := T.diff(before)
+    T.restore(before)
+    T.apply_patch(changes)
+    if sum() != after { return 1 }
+    T.restore(before)
+    T.apply_patch(p)
+    want := 0
+    for u in work.A { want = (want * 31 + u.k * 3 + u.seen + (u.t as i64)) % 1000003 }
+    if sum() != want { return 2 }
+    return 0
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        c, run = build_and_run(src, td)
+    assert run.returncode == 0, (run.returncode, run.stderr)
+    assert "zc_tbl_T_store_col_" in c and "zc_table_mark_dirty_range(" in c
+    print("[PASS] test_direct_stores_keep_values_marks_and_bounds")
+
+
 def test_check_is_made_once() -> None:
     src = TABLE + SUM + main_fn(
         COSTS
@@ -176,6 +241,7 @@ fn main() -> i64 {
 
 if __name__ == "__main__":
     test_check_is_made_once()
+    test_direct_stores_keep_values_marks_and_bounds()
     test_bad_index_still_traps_on_its_row()
     test_foreign_code_keeps_the_per_row_check()
     test_stale_facts_around_table_loops()
