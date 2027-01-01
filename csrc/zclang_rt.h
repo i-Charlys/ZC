@@ -105,6 +105,17 @@
 #  endif
 #endif
 
+/* Indirect reads asked for a few loop rows ahead (zclang/prefetch.py). A hint only:
+ * tables smaller than ZC_PF_MIN_BYTES are taken to be in cache and left alone. */
+#ifndef ZC_PF_MIN_BYTES
+#  define ZC_PF_MIN_BYTES UINT64_C(4194304)
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)
+#  define ZC_PF(p, w) __builtin_prefetch((const void *)(p), (w), 3)
+#else
+#  define ZC_PF(p, w) ((void)(p))
+#endif
+
 #include "zc_region_dps.h"
 #include "zc_aara_stack.h"
 #define zc_zip_init zc_im_zip_init

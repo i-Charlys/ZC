@@ -2219,6 +2219,7 @@ def compile_source(
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
+    no_prefetch: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     _load_compiler_imports()
@@ -2335,6 +2336,7 @@ def compile_source(
         phase_report=phase_rep,
         phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
+        prefetch=not no_prefetch,
     )
 
     if print_stats:
@@ -2931,6 +2933,12 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "--tiny",
         action="store_true",
         help="Tiny executable mode (`-Os -ffunction-sections -fdata-sections` + GC/dead-strip, or MSVC `/O1 /Gw /Gy /OPT:REF /OPT:ICF`)",
+    )
+    parser.add_argument(
+        "--no-prefetch",
+        dest="no_prefetch",
+        action="store_true",
+        help="Do not ask for a loop's indirect memory reads ahead of time",
     )
     parser.add_argument(
         "-g",
@@ -5409,6 +5417,7 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 defines=ns.defines,
                 dump_fusion=ns.dump_fusion,
                 no_fusion=ns.no_fusion,
+                no_prefetch=ns.no_prefetch,
                 dump_dbsp=ns.dump_dbsp,
                 dump_phases=ns.dump_phases,
                 phase_times=ns.phase_times,
