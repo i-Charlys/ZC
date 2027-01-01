@@ -15,7 +15,12 @@ ELIF = (
     + " ".join(f"else if x == {i} {{ {i} }}" for i in range(1, 400))
     + " else { 1 } }\nfn main() -> i64 { f(300) - 300 }\n"
 )
-LONG_SUM = "fn f(x: i64) -> i64 { " + " + ".join(["x"] * 600) + " }\nfn main() -> i64 { f(1) - 600 }\n"
+
+
+def _long_sum(terms: int) -> str:
+    return "fn f(x: i64) -> i64 { " + " + ".join(["x"] * terms) + f" }}\nfn main() -> i64 {{ f(1) - {terms} }}\n"
+
+
 TOO_DEEP = {
     "parentheses": "fn main() -> i64 { " + "(" * 20000 + "0" + ")" * 20000 + " }\n",
     "unclosed": "fn main() -> i64 { " + "(" * 100000,
@@ -34,9 +39,16 @@ def _zc(src: str, *args: str) -> subprocess.CompletedProcess[str]:
 
 
 def test_long_chains_compile_and_run() -> None:
-    for name, src in (("else-if chain", ELIF), ("long sum", LONG_SUM)):
+    # The sum that runs stays short: Apple Clang's own stack overflows on a few hundred nested calls.
+    for name, src in (("else-if chain", ELIF), ("long sum", _long_sum(200))):
         res = _zc(src, "--run")
         assert res.returncode == 0, (name, res.returncode, res.stderr[:2000])
+
+
+def test_the_compiler_itself_walks_long_chains() -> None:
+    with tempfile.TemporaryDirectory() as td:
+        res = _zc(_long_sum(2000), "--emit-c", str(pathlib.Path(td) / "t.c"))
+    assert res.returncode == 0, (res.returncode, res.stderr[:2000])
 
 
 def test_too_deep_is_a_diagnostic() -> None:
@@ -51,7 +63,7 @@ def test_too_deep_is_a_diagnostic() -> None:
 if __name__ == "__main__":
     tests = [test_too_deep_is_a_diagnostic]
     if sys.version_info >= (3, 12):
-        tests.insert(0, test_long_chains_compile_and_run)
+        tests[:0] = [test_long_chains_compile_and_run, test_the_compiler_itself_walks_long_chains]
     for fn in tests:
         fn()
         print(f"PASS {fn.__name__}")
