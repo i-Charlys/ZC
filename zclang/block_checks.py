@@ -22,12 +22,15 @@ from zclang.ast import (
     BinExpr,
     Block,
     BreakStmt,
+    CastExpr,
     ContinueStmt,
     Expr,
     ExprStmt,
+    FieldExpr,
     ForStmt,
     IdentExpr,
     IfExpr,
+    IndexExpr,
     LetStmt,
     LitExpr,
     Stmt,
@@ -36,9 +39,9 @@ from zclang.ast import (
 )
 
 _MAX = (1 << 63) - 1
-_MAX_BOUND = 1 << 62
-# A bound below this would send ordinary values to the checked copy.
-_MIN_USEFUL_BOUND = 1 << 32
+_MAX_BOUND_EXP = 62
+# A bound below 2**32 would send ordinary values to the checked copy.
+_MIN_USEFUL_EXP = 32
 _ROUNDS = (64, 32, 16, 8)
 _COMPARE = ("==", "!=", "<", "<=", ">", ">=", "&&", "||")
 
@@ -77,7 +80,7 @@ def plan_block_checks(
         bounds: Dict[str, int] = {}
         for group in walk.groups():
             bound = walk.largest_bound(group, rounds)
-            if bound < _MIN_USEFUL_BOUND:
+            if not bound:
                 break
             for name in group:
                 bounds[name] = bound
@@ -138,14 +141,16 @@ class _Walk:
         return list(out.values())
 
     def largest_bound(self, group: List[str], rounds: int) -> int:
-        lo, hi = 0, _MAX_BOUND
+        """Largest useful power of two the group may start from, or 0."""
+        # a power of two is precise enough, and this runs for every loop compiled
+        lo, hi = _MIN_USEFUL_EXP - 1, _MAX_BOUND_EXP
         while lo < hi:
             mid = (lo + hi + 1) // 2
-            if self._fits(group, mid, rounds):
+            if self._fits(group, 1 << mid, rounds):
                 lo = mid
             else:
                 hi = mid - 1
-        return lo
+        return 1 << lo if lo >= _MIN_USEFUL_EXP else 0
 
     def _fits(self, group: List[str], bound: int, rounds: int) -> bool:
         # variables outside the group are zero here: their own group checks them
@@ -293,4 +298,248 @@ def _idents(node: object) -> Set[str]:
         for field in node.__dataclass_fields__:
             if field != "span":
                 out |= _idents(getattr(node, field))
+    return out
+
+
+# -- one test before a whole loop ------------------------------------------------
+#
+# A loop over an array cannot be split into tested blocks as above, but its index
+# arithmetic and counters grow slowly: if the range and the variables it reads are
+# below 2**31 when it starts, no such operation can overflow, however long it runs.
+
+ENTRY_BOUND = 1 << 31
+_TRIPS = 1 << 32
+_UNKNOWN = 1 << 70
+_NARROW = {"u8": 1 << 8, "u16": 1 << 16, "u32": 1 << 32, "i8": 1 << 7, "i16": 1 << 15, "i32": 1 << 31}
+
+
+@dataclass(frozen=True)
+class EntryProof:
+    names: Tuple[str, ...]  # `i64` locals to compare with ENTRY_BOUND before the loop
+    proven: Tuple[int, ...]  # ids of the operations that then cannot overflow
+
+
+def prove_at_entry(
+    stmt: ForStmt,
+    plain_int_local: Callable[[str], Optional[str]],
+    type_name: Callable[[Expr], Optional[str]],
+) -> Optional[EntryProof]:
+    """`plain_int_local` gives the type name of an integer or bool local, else None.
+    `type_name` gives a primitive type name, "array" for arrays and slices, else None."""
+    if stmt.inclusive:
+        return None
+    walk = _Entry(stmt, plain_int_local, type_name)
+    try:
+        walk.run()
+    except _Reject:
+        return None
+    if not walk.indexes or not walk.worth_it:
+        return None
+    return EntryProof(tuple(sorted(walk.names)), tuple(sorted(walk.proven)))
+
+
+class _Entry:
+    def __init__(self, stmt, plain_int_local, type_name) -> None:
+        self.stmt = stmt
+        self.local = plain_int_local
+        self.type_name = type_name
+        self.mutated: Dict[str, int] = {}  # outer variable -> bound during the loop
+        self.steps: Dict[str, int] = {}
+        self.step_names: Dict[str, Set[str]] = {}
+        self.indexes = False
+        self.worth_it = False
+        self.names: Set[str] = set()
+        self.proven: Set[int] = set()
+
+    def run(self) -> None:
+        # first pass: how much each assigned variable can move per iteration
+        assigned = _assigned_names(self.stmt.body)
+        if self.stmt.var in assigned:
+            raise _Reject
+        outer = {n for n in assigned if self.local(n) is not None}
+        self.mutated = {n: _UNKNOWN for n in outer}
+        self.steps = {n: 0 for n in outer}
+        self.step_names = {n: set() for n in outer}
+        self.recording = False
+        self._block(self.stmt.body, {})
+        for n in outer:
+            step = self.steps[n]
+            if self.local(n) == "i64" and step <= 1 << 29:
+                self.mutated[n] = ENTRY_BOUND + _TRIPS * step
+        # second pass: which operations stay in range under those bounds
+        self.recording = True
+        self._block(self.stmt.body, {})
+
+    def _block(self, block: Block, env: Dict[str, Tuple[int, Set[str]]]) -> Tuple[int, Set[str]]:
+        for s in block.stmts:
+            self._stmt(s, env)
+        if block.tail_expr is None:
+            return 0, set()
+        return self._expr(block.tail_expr, env)
+
+    def _stmt(self, s: Stmt, env) -> None:
+        if isinstance(s, (BreakStmt, ContinueStmt)):
+            return
+        if isinstance(s, ExprStmt):
+            self._expr(s.expr, env)
+            return
+        if isinstance(s, IfExpr):
+            self._expr(s, env)
+            return
+        if isinstance(s, LetStmt):
+            name = getattr(s.bind, "name", None)
+            if not isinstance(name, str) or s.attrs or s.init is None:
+                raise _Reject
+            if name == self.stmt.var or self.local(name) is not None:
+                raise _Reject
+            value = self._expr(s.init, env)
+            env[name] = (_UNKNOWN, set()) if name in _assigned_names(self.stmt.body) else value
+            return
+        if isinstance(s, AssignStmt):
+            self._assign(s, env)
+            return
+        raise _Reject
+
+    def _assign(self, s: AssignStmt, env) -> None:
+        target = s.target
+        op = None if s.op in (None, "=") else s.op.rstrip("=")
+        if not isinstance(target, IdentExpr):
+            self._place(target, env)
+            self._expr(s.value, env)
+            return
+        name = target.name
+        if name not in self.mutated:
+            if name not in env:
+                raise _Reject  # assigns something this analysis cannot see
+            self._expr(s.value, env)
+            return
+        # `v = v + e`, `v += e` move `v` by at most |e|
+        delta, value = None, s.value
+        if op in ("+", "-"):
+            delta = value
+        elif op is None and isinstance(value, BinExpr) and value.op in ("+", "-"):
+            if isinstance(value.left, IdentExpr) and value.left.name == name:
+                delta = value.right
+        bound, used = self._expr(value, env)
+        if not self.recording:
+            if delta is None:
+                self.steps[name] = _UNKNOWN
+            else:
+                step, step_names = self._expr(delta, env)
+                self.steps[name] += step
+                self.step_names[name] |= step_names
+        elif op is not None and delta is not None and self.local(name) == "i64":
+            step, step_names = self._expr(delta, env)
+            if self.mutated[name] + step <= _MAX:
+                self._prove(s, {name} | self.step_names[name] | step_names)
+
+    def _place(self, e: Expr, env) -> None:
+        if isinstance(e, IndexExpr):
+            self.indexes = True
+            self._expr(e.index, env)
+            self._place(e.target, env)
+        elif isinstance(e, FieldExpr):
+            self._place(e.target, env)
+        elif not isinstance(e, IdentExpr):
+            raise _Reject
+
+    def _prove(self, node: object, names: Set[str]) -> None:
+        self.proven.add(id(node))
+        self.names |= {n for n in names if n != self.stmt.var and self.local(n) == "i64"}
+        if names - {self.stmt.var}:
+            self.worth_it = True
+
+    def _expr(self, e: Expr, env) -> Tuple[int, Set[str]]:
+        if isinstance(e, LitExpr):
+            if e.kind == "int" and isinstance(e.value, int):
+                return abs(e.value), set()
+            return (1, set()) if e.kind == "bool" else (_UNKNOWN, set())
+        if isinstance(e, IdentExpr):
+            name = e.name
+            if name == self.stmt.var:
+                return ENTRY_BOUND, {name}
+            if name in env:
+                return env[name]
+            ty = self.local(name)
+            if name in self.mutated:
+                return self.mutated[name], {name} | self.step_names[name]
+            if ty in _NARROW:
+                return _NARROW[ty], set()
+            if ty == "i64":
+                return ENTRY_BOUND, {name}
+            return _UNKNOWN, set()
+        if isinstance(e, IndexExpr):
+            self._place(e, env)
+            return _NARROW.get(self.type_name(e) or "", _UNKNOWN), set()
+        if isinstance(e, FieldExpr):
+            self._place(e, env)
+            if e.field == "len" and self.type_name(e.target) == "array":
+                return 1 << 32, set()
+            return _NARROW.get(self.type_name(e) or "", _UNKNOWN), set()
+        if isinstance(e, CastExpr):
+            bound, used = self._expr(e.expr, env)
+            source = self.type_name(e.expr)
+            if source in _NARROW:
+                bound = min(bound, _NARROW[source])
+            elif source not in ("i64", "bool"):
+                bound = _UNKNOWN
+            return bound, used
+        if isinstance(e, UnaryExpr):
+            if e.op not in ("-", "!", "~", "+"):
+                raise _Reject
+            bound, used = self._expr(e.operand, env)
+            return (bound + 1 if e.op == "~" else bound), used
+        if isinstance(e, BinExpr):
+            a, ua = self._expr(e.left, env)
+            b, ub = self._expr(e.right, env)
+            used = ua | ub
+            if e.op in _COMPARE or e.op in ("and", "or"):
+                return 1, set()
+            if e.op in ("+", "-", "*"):
+                value = a * b if e.op == "*" else a + b
+                if value > _MAX:
+                    return _UNKNOWN, used
+                if self.recording and self.type_name(e) == "i64":
+                    self._prove(e, used)
+                return value, used
+            c = e.right.value if isinstance(e.right, LitExpr) and e.right.kind == "int" else None
+            if e.op == "%":
+                return min(a, b), used
+            if e.op == "/":
+                return (a // c if c and c > 0 else a), used
+            if e.op == "&" and c is not None and c >= 0:
+                return c, used
+            if e.op == ">>":
+                return a, used
+            return _UNKNOWN, used
+        if isinstance(e, TernaryExpr):
+            self._expr(e.cond, env)
+            a, ua = self._expr(e.then_expr, env)
+            b, ub = self._expr(e.else_expr, env)
+            return max(a, b), ua | ub
+        if isinstance(e, IfExpr):
+            if e.cond_inits or e.is_bare_decl_cond:
+                raise _Reject
+            self._expr(e.cond, env)
+            results = [(0, set())]
+            for branch in (e.then_block, e.else_branch):
+                if isinstance(branch, Block):
+                    results.append(self._block(branch, dict(env)))
+                elif branch is not None:
+                    results.append(self._expr(branch, env))
+            return max(r[0] for r in results), set().union(*(r[1] for r in results))
+        raise _Reject
+
+
+def _assigned_names(node: object) -> Set[str]:
+    out: Set[str] = set()
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr):
+        out.add(node.target.name)
+    if isinstance(node, tuple):
+        for item in node:
+            out |= _assigned_names(item)
+    elif hasattr(node, "__dataclass_fields__"):
+        for field in node.__dataclass_fields__:
+            if field != "span":
+                out |= _assigned_names(getattr(node, field))
     return out

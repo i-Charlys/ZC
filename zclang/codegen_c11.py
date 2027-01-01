@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
-from zclang.block_checks import BlockPlan, plan_block_checks
+from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
 from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
@@ -838,6 +838,7 @@ class _C11Codegen:
         self._fn_mutated_var_names: Set[str] = set()
         self._loop_frames: List[_LoopFrame] = []
         self._unchecked_i64 = False  # emitting a copy proven unable to overflow
+        self._entry_proven: Set[int] = set()  # operations the same holds for
         self._block_frames: List[_BlockFrame] = []
         self._cur_memo_ctx: Optional[Dict[str, Any]] = None
         self._cur_tce_ctx: Optional[Dict[str, Any]] = None
@@ -11738,6 +11739,64 @@ class _C11Codegen:
         self._emit_line(f"{idx_c_ty} {start_tmp} = {s_val};")
         self._emit_line(f"{idx_c_ty} {end_tmp} = {e_val};")
 
+        proof = self._prove_at_entry(stmt, eff_idx_ty)
+        if proof is None:
+            self._emit_for_from(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
+            return
+        bounded = [start_tmp, end_tmp]
+        for name in proof.names:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            bounded.append(vb.c_name)
+        conds = " && ".join(
+            f"((uint64_t){v} + UINT64_C({ENTRY_BOUND}) <= UINT64_C({2 * ENTRY_BOUND}))" for v in bounded
+        )
+        saved_gs = self._guard_state
+        saved_proven = self._entry_proven
+        for small in (True, False):
+            if small:
+                self._emit_line(f"if (__builtin_expect({conds}, 1)) {{")
+            else:
+                self._emit_line("} else {")
+            self._indent += 1
+            self._guard_state = saved_gs.copy()
+            self._entry_proven = saved_proven | set(proof.proven) if small else saved_proven
+            self._emit_for_from(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
+            self._indent -= 1
+        self._entry_proven = saved_proven
+        self._emit_line("}")
+
+    def _prove_at_entry(self, stmt: ForStmt, var_ty: Type) -> Optional[EntryProof]:
+        """Which checked operations of this loop cannot overflow when what it reads is
+        small at entry; None when there is no such version to emit."""
+        if var_ty != I64_TY:
+            return None
+
+        def _local(name: str) -> Optional[str]:
+            vb = self._lookup_var(name)
+            if vb is None or vb.is_pointer_param or not isinstance(vb.ty, PrimTy):
+                return None
+            return vb.ty.name
+
+        def _type_name(e: Expr) -> Optional[str]:
+            ty = self.tc.expr_types.get(id(e))
+            if isinstance(ty, (FixedArrayTy, VarArrayTy, SliceTy)):
+                return "array"
+            return ty.name if isinstance(ty, PrimTy) else None
+
+        proof = prove_at_entry(stmt, _local, _type_name)
+        if proof is None:
+            return None
+        # ranges already known give the ordinary proofs all they need
+        if self._const_int_expr(stmt.start) is not None and self._const_int_expr(stmt.end) is not None:
+            bounds = [self._guard_state.var_bounds.get(self._lookup_var(n).c_name) for n in proof.names]
+            if all(b is not None and b[0] is not None and b[1] is not None for b in bounds):
+                return None
+        return proof
+
+    def _emit_for_from(
+        self, stmt: ForStmt, eff_idx_ty: Type, idx_c_ty: str, start_tmp: str, end_tmp: str
+    ) -> None:
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
 
@@ -13997,7 +14056,8 @@ class _C11Codegen:
                     lhs_lval,
                     rhs_val,
                     lhs_ty,
-                    no_ovf_proved=lhs_ty == I64_TY and id(stmt) in self._bounded_counter_steps,
+                    no_ovf_proved=lhs_ty == I64_TY
+                    and (id(stmt) in self._bounded_counter_steps or id(stmt) in self._entry_proven),
                 )
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
@@ -14811,9 +14871,8 @@ class _C11Codegen:
                 lhs,
                 rhs,
                 res_ty,
-                no_ovf_proved=self._is_proved_no_signed_overflow(
-                    expr.op, expr.left, expr.right, res_ty
-                ),
+                no_ovf_proved=id(expr) in self._entry_proven
+                or self._is_proved_no_signed_overflow(expr.op, expr.left, expr.right, res_ty),
             )
 
         if isinstance(expr, CastExpr):

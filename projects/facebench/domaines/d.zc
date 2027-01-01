@@ -1,0 +1,242 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+import "std/sort"
+import "std/json"
+
+fn lcg(r: u64) -> u64 { r *% 6364136223846793005u64 +% 1442695040888963407u64 }
+
+fn report(name: cstr, t: u64, v: i64) {
+    print_i64(c"ms", i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn fib(n: i64) -> i64 {
+    if n < 2 { n } else { fib(n - 1) + fib(n - 2) }
+}
+
+fn gcd(x: i64, y: i64) -> i64 {
+    a := x
+    b := y
+    // Euclid's `while b != 0` is refused (E5001): Lame's theorem gives the bound
+    for _k in 0..92 {
+        if b == 0 { break }
+        t := a % b
+        a = b
+        b = t
+    }
+    a
+}
+
+struct Node {
+    l: i32
+    r: i32
+}
+
+// no heap: the nodes of a tree live in one array, freed all at once
+fn build(pool: Node[], used: &i64, d: i64) -> i32 {
+    at := used
+    used += 1
+    if d <= 0 {
+        pool[at] = Node { l: -1i32, r: -1i32 }
+        return i32(at)
+    }
+    l := build(pool, &used, d - 1)
+    r := build(pool, &used, d - 1)
+    pool[at] = Node { l: l, r: r }
+    i32(at)
+}
+
+// recursion over node indices is refused (E5001): the depth is passed down for the proof
+fn count(d: i64, pool: const Node[], n: i32) -> i64 {
+    if d < 0 { return 0 }
+    if n < 0i32 { return 0 }
+    1 + count(d - 1, pool, pool[i64(n)].l) + count(d - 1, pool, pool[i64(n)].r)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 30u64)?
+    n_sort := 4000000
+    src_p := arena_carve_ptr(arena, u64(n_sort) * 8u64, 64u64)?
+    work_p := arena_carve_ptr(arena, u64(n_sort) * 8u64, 64u64)?
+    src: i64[] := raw { raw_slice(src_p, n_sort) }
+    work: i64[] := raw { raw_slice(work_p, n_sort) }
+
+    r := u64(if now_ns() > 0 { 1 } else { 0 })
+    for i in 0..src.len {
+        r = lcg(r)
+        src[i] = i64(r >> 20u64)
+    }
+    t := now_ns()
+    acc := 0
+    for k in 0..3 {
+        for i in 0..src.len { work[i] = src[i] }
+        sort_i64(work)
+        acc += work[1000 + k]
+    }
+    report(c"sort", t, acc)
+
+    slots := 1 << 21
+    n_keys := 1 << 20
+    keys_p := arena_carve_ptr(arena, u64(n_keys) * 8u64, 64u64)?
+    tk_p := arena_carve_ptr(arena, u64(slots) * 8u64, 64u64)?
+    tc_p := arena_carve_ptr(arena, u64(slots) * 8u64, 64u64)?
+    keys: u64[] := raw { raw_slice(keys_p, n_keys) }
+    tk: u64[] := raw { raw_slice(tk_p, slots) }
+    tc: u64[] := raw { raw_slice(tc_p, slots) }
+    for i in 0..keys.len {
+        r = lcg(r)
+        keys[i] = (r >> 8u64) | 1u64
+    }
+    t = now_ns()
+    for _i in 0..20000000 {
+        r = lcg(r)
+        key := keys[i64((r >> 33u64) & u64(n_keys - 1))]
+        s := i64((key *% 11400714819323198485u64) >> 43u64)
+        for _probe in 0..slots {
+            if tk[s] == 0u64 || tk[s] == key { break }
+            s = (s + 1) & (slots - 1)
+        }
+        tk[s] = key
+        tc[s] = tc[s] +% 1u64
+    }
+    acc = 0
+    for i in 0..tc.len { acc += i64(tc[i] * tc[i]) }
+    report(c"hash", t, acc)
+
+    n_text := 1 << 26
+    text_p := arena_carve_ptr(arena, u64(n_text), 64u64)?
+    text: u8[] := raw { raw_slice(text_p, n_text) }
+    for i in 0..text.len {
+        r = lcg(r)
+        text[i] = if (r >> 33u64) % 6u64 == 0u64 { ' ' } else { 'a' + u8((r >> 40u64) % 26u64) }
+    }
+    t = now_ns()
+    words := 0
+    len := 0
+    h := 14695981039346656037u64
+    mix := 0u64
+    for i in 0..text.len {
+        c := text[i]
+        if c == ' ' {
+            if len > 0 {
+                words += 1
+                mix = mix +% h
+            }
+            len = 0
+            h = 14695981039346656037u64
+        } else {
+            len += 1
+            h = (h ^ u64(c)) *% 1099511628211u64
+        }
+    }
+    report(c"split", t, words + i64(mix >> 32u64))
+
+    js_p := arena_carve_ptr(arena, 16u64 << 20u64, 64u64)?
+    js: u8[] := raw { raw_slice(js_p, 16 << 20) }
+    used := 0
+    for i in 0..200000 {
+        r = lcg(r)
+        head := b"{\"id\":"
+        for k in 0..head.len { js[used + k] = head[k] }
+        used += head.len
+        used = put_i64(js, used, i)
+        mid := b",\"v\":"
+        for k in 0..mid.len { js[used + k] = mid[k] }
+        used += mid.len
+        used = put_i64(js, used, i64(r >> 50u64))
+        tail := b",\"name\":\"abc\"}\n"
+        for k in 0..tail.len { js[used + k] = tail[k] }
+        used += tail.len
+    }
+    t = now_ns()
+    acc = 0
+    at2 := 0
+    for _line in 0..200000 {
+        p := at2
+        for _k in 0..1000 {
+            if js[p] == '\n' { break }
+            p += 1
+        }
+        q := at2
+        for _k in 0..1000 {
+            if js[q] == '"' && js[q + 1] == 'v' && js[q + 2] == '"' && js[q + 3] == ':' { break }
+            q += 1
+        }
+        x := 0
+        for k in q + 4..p {
+            if js[k] < '0' || js[k] > '9' { break }
+            x = x * 10 + i64(js[k] - '0')
+        }
+        acc += x
+        at2 = p + 1
+    }
+    report(c"json", t, acc)
+
+    // the same lines through the standard library's parser
+    t = now_ns()
+    acc = 0
+    tape := json_tape_new()
+    at := 0
+    for _line in 0..200000 {
+        end := at
+        for _k in 0..1000 {
+            if js[end] == '\n' { break }
+            end += 1
+        }
+        line := js[at..end]
+        _n := json_parse_tape(line, &tape)?
+        v := json_object_find_key(line, &tape, 0, b"v")
+        tok := tape.tokens[v]
+        x := 0
+        for k in 0..i64(tok.len) {
+            x = x * 10 + i64(line[i64(tok.start) + k] - '0')
+        }
+        acc += x
+        at = end + 1
+    }
+    report(c"jsonlib", t, acc)
+
+    pool_p := arena_carve_ptr(arena, u64(1 << 17) * u64(sizeof(Node)), 64u64)?
+    pool: Node[] := raw { raw_slice(pool_p, 1 << 17) }
+    t = now_ns()
+    acc = 0
+    for _k in 0..40 {
+        n := 0
+        root := build(pool, &n, 16)
+        acc += count(16, pool, root)
+    }
+    report(c"tree", t, acc)
+
+    t = now_ns()
+    report(c"fib", t, fib(if now_ns() > 0 { 35 } else { 34 }))
+
+    t = now_ns()
+    acc = 0
+    for i in 1..3000000 {
+        acc += gcd(i * 7919 + i64(r >> 60u64), 1000003 + i)
+    }
+    report(c"gcd", t, acc)
+    Ok(0i32)
+}
+
+fn put_i64(buf: u8[], at: i64, v: i64) -> i64 {
+    tmp := [0u8; 24]
+    n := 0
+    x := v
+    for _k in 0..20 {
+        tmp[n] = '0' + u8(x % 10)
+        n += 1
+        x = x / 10
+        if x == 0 { break }
+    }
+    for k in 0..n { buf[at + k] = tmp[n - 1 - k] }
+    at + n
+}
+
+fn main() -> i64 {
+    switch run() {
+        Ok(_) => 0,
+        Err(_) => 1,
+    }
+}

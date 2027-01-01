@@ -68,7 +68,7 @@ Mêmes boucles écrites simplement dans `calcul/k.c`, `k.rs`, `go/k.go` et
 | | C gcc | C clang | Rust | Rust avec contrôle | Go | ZC (gcc) | ZC (clang) |
 |---|---:|---:|---:|---:|---:|---:|---:|
 | somme de produits d'entiers | 22 | 24 | 26 | 69 | 46 | 31 | 28 |
-| produit de matrices (flottants) | 6 | 10 | 12 | 12 | 38 | 41 | 6 |
+| produit de matrices (flottants) | 6 | 10 | 12 | 12 | 38 | 10 | 6 |
 | lectures à des places imprévisibles | 49 | 45 | 49 | 49 | 50 | 51 | 49 |
 | histogramme | 114 | 112 | 114 | 114 | 113 | 114 | 112 |
 | suite de Syracuse | 214 | 130 | 135 | 198 | 228 | **46** | **38** |
@@ -94,9 +94,11 @@ Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
 - La somme de produits reste derrière C (28 à 30 ms contre 22 à 24) : c'est le
   prix du contrôle. Trois formes moins chères essayées à la main ne gagnent rien
   avec gcc. Sans `--march native`, la même somme monte à 89 ms.
-- Le produit de matrices garde des contrôles avec gcc. Corrigé dans la
-  [PR 9](https://github.com/i-Charlys/ZC/pull/9), pas encore dans cette branche
-  (6 ms avec elle). Avec clang, 6 ms dès maintenant.
+- Le produit de matrices faisait 41 ms avec gcc : il testait le calcul des
+  positions à chaque tour. Le compilateur teste maintenant une fois, avant la
+  boucle, que les bornes et les variables lues sont sous 2^31, ce qui suffit à
+  prouver ces calculs sans débordement ; sinon la boucle contrôlée s'exécute.
+  Reste 10 contre 6 en C gcc.
 - Compiler la version ZC du banc prend 2,4 s, contre 0,4 s en C, 2,9 s en Go et
   6 s en Rust (compilations propres). ZC passe par gcc : il ne peut pas être
   plus rapide que C ici.
@@ -175,6 +177,50 @@ Depuis 1ecddcb, le compteur de boucle peut être sur 64 bits
 (`par for i in 0..out.len`) s'il ne sert qu'à indexer ; la mesure M1 date
 d'avant, avec un compteur 32 bits. La documentation de cette branche dit quand
 une boucle n'est pas regroupée.
+
+## E. Autres domaines, code simple (ms)
+
+`domaines/d.{c,rs,zc}`, `domaines/go/d.go`, lancés par `domaines/run.sh` :
+mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
+
+| | C gcc | C clang | Rust | Rust avec contrôle | Go | ZC (gcc) | ZC (clang) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| tri de 4 M d'entiers, 3 fois | 1543 | 1519 | 229 | 234 | 1006 | 259 | 239 |
+| table de hachage écrite à la main | 423 | 385 | 402 | 425 | 424 | 463 | 415 |
+| découpage d'un texte de 64 Mio | 125 | 104 | 120 | 144 | 128 | 123 | 110 |
+| 200 000 lignes JSON, champ cherché à la main | 3 | 3 | 6 | 7 | 6 | 6 | 6 |
+| les mêmes avec un analyseur JSON de la bibliothèque | - | - | - | - | 80 | 13 | 11 |
+| 40 arbres de 131 000 nœuds | 93 | 103 | 89 | 97 | 100 | 14 | 28 |
+| `fib` récursif | 13 | 22 | 17 | 41 | 37 | 0 | 0 |
+| 3 M de pgcd | 208 | 161 | 161 | 161 | 207 | 206 | 161 |
+| compilation | 173 | 90 | 520 | 284 | 95 à 1000 | 2032 | 1808 |
+
+- Le tri ZC (gcc) faisait 610 ms : les contrôles de débordement de la boucle
+  de partition, retirés depuis par le test à l'entrée de la boucle.
+- Arbres : ZC les range dans un tableau (pas de tas), les trois autres
+  allouent nœud par nœud. La méthode n'est pas la même.
+- `fib` : le compilateur ZC remplace cette récursion par une boucle.
+- Go garde un cache de compilation, d'où l'écart entre deux mesures.
+- Trois programmes courants sont refusés par ZC : le pgcd d'Euclide écrit avec
+  `while`, le parcours récursif d'un arbre rangé par numéros (il faut passer la
+  profondeur), et un document JSON de plus de 512 éléments avec `std/json`.
+
+### Les défaites, de la pire à la moins grave
+
+1. Compilation : 1,8 à 2,0 s, contre 0,1 à 0,5 s en C et Rust. Le compilateur
+   est écrit en Python (environ 0,85 s) et gcc relit 7 800 lignes de C produit
+   (environ 1 s). La corriger demande un compilateur écrit dans un langage
+   compilé.
+2. Programmes refusés (les trois ci-dessus).
+3. Sans `--march native` : la somme de produits prend 89 ms contre 45 en C.
+4. Table d'un million de lignes : corrigée sur une autre branche, pas fusionnée.
+5. Exécutable : 68 Ko contre 27 en C (ZC embarque son tri).
+6. Champ JSON cherché à la main : 6 ms contre 3 (mesure trop courte pour
+   conclure davantage).
+7. Produit de matrices avec gcc : 10 ms contre 6 (contrôles restants).
+8. Somme de produits : 28 à 30 contre 22 à 24 (prix du contrôle).
+9. Tri : 239 à 259 contre 229 en Rust. Table de hachage : 415 à 463 contre 385
+   à 423 (contrôles de débordement et d'indice).
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 
