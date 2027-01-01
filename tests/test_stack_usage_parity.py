@@ -13,7 +13,8 @@ ZC_BIN = ROOT / "bin" / "zc"
 CSRC_DIR = ROOT / "csrc"
 WIN_DEFAULT_STACK_BYTES = 1024 * 1024  # 1 MiB default MSVC thread stack
 
-SU_LINE_RE = re.compile(r"^(.+?):(\d+):(\d+):([^\t]+)\t(\d+)\t([a-z,]+)$")
+# GCC writes `file:line:col:func`; Apple's `gcc` is Clang and omits the column.
+SU_LINE_RE = re.compile(r"^(.+?):(\d+):(?:(\d+):)?([^\t]+)\t(\d+)\t([a-z,]+)$")
 
 
 def parse_su(text: str) -> list[tuple[str, int, str]]:

@@ -575,6 +575,8 @@ def _classify_portable_skip(test_file: Path, lean_available: bool) -> str | None
         return "requires Lean 4.36.0 toolchain (verified in lean4-parity job)"
 
     if sys.platform == "win32":
+        if "import resource" in txt:
+            return "needs POSIX rlimits (verified on Linux/macOS CI)"
         if "fsanitize" in txt or '"gcc"' in txt or "'gcc'" in txt or '"cc"' in txt or "'cc'" in txt:
             return "invokes POSIX cc/gcc sanitizer flags (verified on Linux/macOS CI)"
     return None
