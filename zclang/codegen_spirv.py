@@ -51,6 +51,7 @@ from zclang.ast import (
     IndexExpr,
     LetStmt,
     LitExpr,
+    ForStmt,
     ParForStmt,
     RawBlockExpr,
     ReturnStmt,
@@ -182,6 +183,7 @@ OP_BITWISE_OR: int = 197
 OP_BITWISE_XOR: int = 198
 OP_BITWISE_AND: int = 199
 OP_NOT: int = 200
+OP_LOOP_MERGE: int = 246
 OP_SELECTION_MERGE: int = 247
 OP_LABEL: int = 248
 OP_BRANCH: int = 249
@@ -377,6 +379,7 @@ _OPCODE_NAMES: Dict[int, str] = {
     OP_BITWISE_XOR: "OpBitwiseXor",
     OP_BITWISE_AND: "OpBitwiseAnd",
     OP_NOT: "OpNot",
+    OP_LOOP_MERGE: "OpLoopMerge",
     OP_SELECTION_MERGE: "OpSelectionMerge",
     OP_LABEL: "OpLabel",
     OP_BRANCH: "OpBranch",
@@ -1375,6 +1378,14 @@ class _Val:
     zc_type: str  # "bool" | "i32" | "u32" | "f32"
 
 
+@dataclass
+class _Var:
+    """A local of the body that is given new values: a Function variable."""
+
+    ptr: int
+    zc_type: str
+
+
 class _SpirvEmitter:
     """Lower a `ParForStmt` into a single-entry SPIR-V 1.3 GLCompute binary."""
 
@@ -1487,8 +1498,10 @@ class _SpirvEmitter:
             )
         )
 
-        self.env: Dict[str, _Val] = {}
+        self.env: Dict[str, Union[_Val, _Var]] = {}
         self._block_terminated = False
+        self._assigned: Set[str] = _assigned_scalars(stmt.body)
+        self._variables: List[int] = []  # OpVariable words, put in the entry block at the end
 
     def _map_type(self, raw_ty: str, span: Optional[SourceSpan]) -> str:
         t = _normalize_scalar_type(raw_ty)
@@ -1587,7 +1600,11 @@ class _SpirvEmitter:
 
         if isinstance(e, IdentExpr):
             if e.name in self.env:
-                return self.env[e.name]
+                held = self.env[e.name]
+                if isinstance(held, _Var):
+                    ty = self.b.scalar_type_id(held.zc_type)
+                    return _Val(self._emit_result(OP_LOAD, ty, held.ptr), held.zc_type)
+                return held
             raise SpirvCodegenError("E5105", f"unknown identifier {e.name!r} inside SPIR-V kernel", e.span)
 
         if isinstance(e, IndexExpr):
@@ -1790,12 +1807,24 @@ class _SpirvEmitter:
             if st.type_expr is not None:
                 tgt = self._map_type(_normalize_scalar_type(st.type_expr), st.span)
                 val = self._coerce(val, tgt, st.span)
-            self.env[st.bind.name] = val
+            if st.bind.name in self._assigned:
+                var = self._new_variable(val.zc_type)
+                self.b.emit_fn(OP_STORE, [var.ptr, val.vid])
+                self.env[st.bind.name] = var
+            else:
+                self.env[st.bind.name] = val
+            return
+        if isinstance(st, ForStmt):
+            self._emit_for(st)
             return
         if isinstance(st, AssignStmt):
-            if not isinstance(st.target, IndexExpr):
+            local = self.env.get(st.target.name) if isinstance(st.target, IdentExpr) else None
+            if isinstance(local, _Var):
+                ptr_id, elem_zct, is_mut = local.ptr, local.zc_type, True
+            elif isinstance(st.target, IndexExpr):
+                ptr_id, elem_zct, is_mut = self._emit_index_ptr(st.target)
+            else:
                 raise SpirvCodegenError("E5105", "outer scalar mutation forbidden inside SPIR-V kernel", st.span)
-            ptr_id, elem_zct, is_mut = self._emit_index_ptr(st.target)
             if not is_mut:
                 tgt_name = st.target.target.name if isinstance(st.target.target, IdentExpr) else "?"
                 raise SpirvCodegenError("E5105", f"cannot write to read-only StorageBuffer {tgt_name!r}", st.span)
@@ -1830,7 +1859,44 @@ class _SpirvEmitter:
             raise SpirvCodegenError("E5105", "`return` inside SPIR-V ParForStmt is forbidden", st.span)
         raise SpirvCodegenError("E5105", f"unsupported statement {type(st).__name__} inside SPIR-V kernel", getattr(st, "span", None))
 
+    def _new_variable(self, zc_type: str) -> _Var:
+        ptr_ty = self.b.t_pointer(SC_FUNCTION, self.b.scalar_type_id(zc_type))
+        var_id = self.b.fresh_id()
+        self._variables.extend(_encode_inst(OP_VARIABLE, [ptr_ty, var_id, SC_FUNCTION]))
+        return _Var(var_id, zc_type)
+
+    def _emit_for(self, st: ForStmt) -> None:
+        start = self._coerce(self.emit_expr(st.start), "u32", st.span)
+        end = self._coerce(self.emit_expr(st.end), "u32", st.span)
+        counter = self._new_variable("u32")
+        self.b.emit_fn(OP_STORE, [counter.ptr, start.vid])
+        header, check, body, step, merge = (self.b.fresh_id() for _ in range(5))
+        self.b.emit_fn(OP_BRANCH, [header])
+        self.b.emit_fn(OP_LABEL, [header])
+        self.b.emit_fn(OP_LOOP_MERGE, [merge, step, 0])
+        self.b.emit_fn(OP_BRANCH, [check])
+        self.b.emit_fn(OP_LABEL, [check])
+        index = _Val(self._emit_result(OP_LOAD, self.t_u32, counter.ptr), "u32")
+        more = self._emit_result(OP_U_LESS_THAN, self.t_bool, index.vid, end.vid)
+        self.b.emit_fn(OP_BRANCH_CONDITIONAL, [more, body, merge])
+        self.b.emit_fn(OP_LABEL, [body])
+        outer = dict(self.env)
+        self.env[st.var] = index
+        self.emit_block(st.body)
+        self.env = outer
+        self.b.emit_fn(OP_BRANCH, [step])
+        self.b.emit_fn(OP_LABEL, [step])
+        following = self._emit_result(OP_I_ADD, self.t_u32, index.vid, self.b.const_u32(1))
+        self.b.emit_fn(OP_STORE, [counter.ptr, following])
+        self.b.emit_fn(OP_BRANCH, [header])
+        self.b.emit_fn(OP_LABEL, [merge])
+
     def emit_block(self, blk: Block) -> None:
+        outer = dict(self.env)
+        self._emit_block_parts(blk)
+        self.env = outer
+
+    def _emit_block_parts(self, blk: Block) -> None:
         for st in blk.stmts:
             self.emit_stmt(st)
         if blk.tail_expr is not None:
@@ -1846,6 +1912,7 @@ class _SpirvEmitter:
 
         self.b.emit_fn(OP_FUNCTION, [self.t_void, self.entry_id, FN_CTRL_NONE, self.fn_ty])
         self.b.emit_fn(OP_LABEL, [entry_lbl])
+        entry_at = len(self.b.functions)
 
         # Load gid = gl_GlobalInvocationID.x (u32)
         gid_ptr = self._emit_result(OP_ACCESS_CHAIN, self.ptr_in_u32, self.gid_var, self.c_u32_0)
@@ -1869,7 +1936,29 @@ class _SpirvEmitter:
         self.b.emit_fn(OP_LABEL, [merge_lbl])
         self.b.emit_fn(OP_RETURN)
         self.b.emit_fn(OP_FUNCTION_END)
+        # Function variables must open the first block.
+        self.b.functions[entry_at:entry_at] = self._variables
         return self.b.finalize_bytes()
+
+
+def _assigned_scalars(node: Any) -> Set[str]:
+    """Names that are given a new value somewhere below `node`."""
+    found: Set[str] = set()
+    todo: List[Any] = [node]
+    while todo:
+        n = todo.pop()
+        if isinstance(n, Block):
+            todo.extend(n.stmts)
+            todo.append(n.tail_expr)
+        elif isinstance(n, IfExpr):
+            todo.extend((n.then_block, n.else_branch))
+        elif isinstance(n, ExprStmt):
+            todo.append(n.expr)
+        elif isinstance(n, ForStmt):
+            todo.append(n.body)
+        elif isinstance(n, AssignStmt) and isinstance(n.target, IdentExpr):
+            found.add(n.target.name)
+    return found
 
 
 # ---------------------------------------------------------------------------

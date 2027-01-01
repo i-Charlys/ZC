@@ -209,6 +209,13 @@ def _mangle_ident(text: str) -> str:
     return "".join(c if (c.isalnum() or c == "_") else "_" for c in text)
 
 
+def _workgroup_size(meta: Any, long_rows: bool) -> int:
+    """The loop's `tile`, 256 when unsaid. Long rows get 64, so that a few
+    thousand of them are enough to measure the device."""
+    tile = meta.tile if meta is not None else 256
+    return 64 if long_rows and tile == 256 else tile
+
+
 def _strip_outer_parens(expr: str) -> str:
     """Strip balanced outermost parentheses so `if (...)` never triggers `-Wparentheses-equality`."""
     s = expr.strip()
@@ -719,6 +726,7 @@ class _C11Codegen:
         self._emit_gpu = emit_gpu
         self._vulkan = vulkan
         self._uses_vk_runtime = False
+        self._uses_reach = False
         self._uses_lanes = False
         self._last_gpu_bundle: Optional[Any] = None
         self._gpu_bundles_sink = gpu_bundles_sink
@@ -3521,6 +3529,10 @@ class _C11Codegen:
 
         if self._par_loop_defs or self._zc20_needs_par_preamble:
             lines.extend(self._par_loop_preamble_lines())
+            if self._uses_reach:
+                from zclang.gpu_vulkan import REACH_HELPERS
+
+                lines.append(REACH_HELPERS)
             if self._uses_lanes:
                 lines.append(LANES_PREAMBLE)
             if self._par_loop_defs:
@@ -19047,6 +19059,7 @@ class _C11Codegen:
             return
         lines, long_body = found
         self._uses_lanes = True
+        self._uses_reach = self._uses_reach or any("zc_reach_" in line for line in lines)
         signature = f"int64_t {pid_name}(int64_t zc_lo, int64_t zc_hi, {ctx_struct_name} *zc_ctx)"
         self._par_loop_defs.append(lanes_function(signature, self._stmts[setup:] + lines, long_body))
         self._emit_line("#ifdef ZC_LANES")
@@ -20444,6 +20457,7 @@ class _C11Codegen:
         reduce_op: Optional[str] = None,
         reduce_ty: Optional[Type] = None,
         spirv: bool = False,
+        long_rows: bool = False,
     ) -> List[str]:
         """Generate & embed OpenCL/MSL/WGSL kernels via `zclang.codegen_gpu`, returning embedded C var names."""
         from zclang.codegen_gpu import (
@@ -20495,7 +20509,7 @@ class _C11Codegen:
                 target_langs=target_langs,
                 kernel_name=kernel_name,
                 params=gpu_params,
-                workgroup_size=(meta.tile if meta is not None else 256),
+                workgroup_size=_workgroup_size(meta, long_rows),
                 halo=(meta.halo if meta is not None else 0),
                 reduce_op=reduce_op,
                 reduce_type=(reduce_ty.pretty() if reduce_ty is not None else None),
@@ -20555,7 +20569,10 @@ class _C11Codegen:
                     f"note: line {stmt.span.start_line}: this `par(gpu)` loop stays on the CPU: {vk_why}",
                     file=sys.stderr,
                 )
-        embedded_vars = self._emit_gpu_kernel_bundle(stmt, kernel_name, spirv=vk_plan is not None)
+        long_rows = vk_plan is not None and bool(vk_plan.loops)
+        embedded_vars = self._emit_gpu_kernel_bundle(
+            stmt, kernel_name, spirv=vk_plan is not None, long_rows=long_rows
+        )
         vk_bundle = self._last_gpu_bundle
 
         ctx_struct_name = f"ZcGpuForCtx_{pid}"
@@ -20667,6 +20684,11 @@ class _C11Codegen:
             self._emit_line(f"zc_vk_all_cpu({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, \"loop not eligible\");")
             return
         words = f"zc_gpu_src_zc_gpu_for_{pid}_spirv_words"
+        from zclang.gpu_vulkan import cost_c, reach_c
+
+        def captured(name: str) -> str:
+            return f"{ctx_var}.cap_{_mangle_ident(name)}"
+
         local = bundle.workgroup_size
         if local not in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024):
             local = 64
@@ -20680,8 +20702,11 @@ class _C11Codegen:
         for b in bindings:
             lo_off, hi_off, written = plan.arrays[b.name]
             slot = f"{ctx_var}.cap_{_mangle_ident(b.name)}"
+            reach = reach_c(plan, b.name, f"{hi_tmp} > 0 ? {hi_tmp} - 1 : 0", captured)
+            self._uses_reach = self._uses_reach or reach is not None
             args.append(
-                f"{{(void *){slot}.data, (uint64_t){slot}.len, {lo_off}, {hi_off}, {int(written)}u}}"
+                f"{{(void *){slot}.data, (uint64_t){slot}.len, {lo_off}, {hi_off}, {int(written)}u, "
+                f"{reach or 0}, {int(b.name in plan.rowless)}u}}"
             )
         kern = self._fresh_tmp("vk_kernel")
         args_var = self._fresh_tmp("vk_args")
@@ -20692,6 +20717,9 @@ class _C11Codegen:
         )
         self._emit_line(f"ZcVkArg {args_var}[] = {{{', '.join(args)}}};")
         self._emit_line(f"uint32_t {push_var}[] = {{{', '.join(push)}}};")
+        if plan.loops:
+            self._uses_reach = True
+            self._emit_line(f"__atomic_store_n(&{kern}.cost, {cost_c(plan, captured)}, __ATOMIC_RELAXED);")
         self._emit_line(
             f"zc_vk_for(&{kern}, {args_var}, {push_var}, {lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var});"
         )

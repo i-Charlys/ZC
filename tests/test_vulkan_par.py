@@ -90,7 +90,92 @@ HAND_KERNELS = {
 }
 
 
-def random_kernel(rng: random.Random) -> str:
+# Loops inside a row. (element, first row, last row, sizes, body)
+INNER_SIZES = (257, 4096, 100003)
+INNER_KERNELS = {
+    "all_pairs": ("u32", "0u32", "n", (1, 33, 257, 4096), """
+        x := a[i]
+        acc := 0u32
+        for j in 0u32..n {
+            d := x -% a[j]
+            acc = acc +% d *% d
+        }
+        out[i] = acc"""),
+    "polynomial": ("u32", "0u32", "n", (1, 31, 32, 33, 100003), """
+        x := a[i] | 1u32
+        acc := k
+        for j in 0u32..17u32 {
+            acc = acc *% x +% j
+            acc ^= acc >> 7u32
+        }
+        out[i] = acc"""),
+    "two_levels": ("u32", "0u32", "n", INNER_SIZES, """
+        acc := a[i]
+        for r in 0u32..5u32 {
+            base := r *% 16u32
+            for j in 0u32..16u32 {
+                acc = (acc *% 31u32) ^ a[base + j]
+            }
+            acc = acc +% b[r] +% i
+        }
+        out[i] = acc"""),
+    "window": ("u32", "0u32", "n - 16u32", INNER_SIZES, """
+        acc := 0u32
+        for j in 0u32..16u32 {
+            acc += a[i + j] *% b[j]
+        }
+        out[i] = acc"""),
+    "strided": ("u32", "0u32", "(n - 32u32) >> 2u32", INNER_SIZES, """
+        row := i * 4u32
+        acc := 0u32
+        for j in 0u32..24u32 {
+            acc += a[row + j] ^ b[j * 3u32 + i]
+        }
+        out[i] = acc"""),
+    "branches": ("u32", "0u32", "n", INNER_SIZES, """
+        x := a[i]
+        acc := 0u32
+        count := 0u32
+        for j in 3u32..40u32 {
+            v := b[j]
+            if v < x {
+                acc += v
+                count += 1u32
+            } else if (v & 1u32) == 1u32 {
+                acc ^= v +% j
+            }
+        }
+        if count > 10u32 {
+            acc = acc *% count
+        }
+        out[i] = acc"""),
+    "store_inside": ("u32", "0u32", "n", INNER_SIZES, """
+        if (a[i] & 1u32) == 0u32 {
+            for j in 0u32..9u32 {
+                out[i] ^= a[j] +% i
+                out[i] *= 2654435761u32
+            }
+        }"""),
+    "signed": ("i32", "0u32", "n", INNER_SIZES, """
+        x := a[i]
+        best := x
+        for j in 0u32..25u32 {
+            d := x -% b[j]
+            if d < best {
+                best = d
+            }
+        }
+        out[i] = best +% k"""),
+    "never_turns": ("u32", "0u32", "n", INNER_SIZES, """
+        acc := a[i]
+        for j in 5u32..5u32 {
+            acc = acc +% b[j + 100000000u32]
+        }
+        out[i] = acc"""),
+}
+
+
+def random_kernel(rng: random.Random, *, inner: bool = False) -> str:
     """Random `u32` kernel using only operations the Vulkan path accepts."""
     names = ["a[i]", "b[i]", "k", "i"]
 
@@ -111,6 +196,21 @@ def random_kernel(rng: random.Random) -> str:
     for j in range(rng.randrange(1, 4)):
         lines.append(f"        v{j} := {expr(3)}")
         names.append(f"v{j}")
+    if inner:
+        turns = rng.randrange(1, 40)
+        lines.append(f"        acc := {expr(2)}")
+        names.append("acc")
+        outside = list(names)
+        lines.append(f"        for j in {rng.randrange(3)}u32..{turns}u32 {{")
+        names.extend(["j", "a[j]", "b[j]", f"a[j * {rng.randrange(1, 5)}u32 + {rng.randrange(9)}u32]"])
+        lines.append(f"            w := {expr(2)}")
+        names.append("w")
+        lines.append(f"            if {cond()} {{")
+        lines.append(f"                acc {rng.choice(['=', '^=', '+=', '*='])} {expr(2)}")
+        lines.append("            }")
+        lines.append(f"            acc = acc *% 31u32 +% {expr(3)}")
+        lines.append("        }")
+        names = outside
     lines.append(f"        if {cond()} {{")
     lines.append(f"            out[i] = {expr(4)}")
     lines.append("        } else {")
@@ -137,7 +237,9 @@ def build(work: pathlib.Path, name: str, source: str, *, vulkan: bool):
     return out, proc.stderr
 
 
-def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, shares=SHARES) -> None:
+def compare(
+    work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, shares=SHARES, pieces: bool = True
+) -> None:
     cpu, _ = build(work, f"{name}", source, vulkan=False) if expect_vulkan else (None, "")
     vk, notes = build(work, name, source, vulkan=True)
     want = None
@@ -163,7 +265,7 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
             raise AssertionError(f"{name} share={share}: got {proc.stdout!r}, CPU says {want!r}\n{proc.stderr}")
         used = "vulkan [" in proc.stderr
         # in auto the device may only get its probe, which can be a single piece
-        if chunk != "0" and share != "auto" and "came back in" not in proc.stderr:
+        if chunk != "0" and share != "auto" and pieces and "came back in" not in proc.stderr:
             raise AssertionError(f"{name} share={share}: expected pieces\n{proc.stderr}")
         if expect_vulkan and share != "auto" and (share == "both" or share >= 50) and "size100003" in name and not used:
             raise AssertionError(f"{name} share={share}: Vulkan was not used\n{proc.stderr}")
@@ -256,6 +358,40 @@ def main() -> int:
             source = program(random_kernel(rng), "u32", "0u32", "n", size=100003)
             compare(work, f"random{n}_size100003", source, expect_vulkan=True, shares=(0, 50, 100, "both", "auto"))
         print(f"[PASS] {ns.random} random kernels (seed {ns.seed}), 100003 rows each")
+
+        for name, (elem, lo, hi, sizes, body) in INNER_KERNELS.items():
+            for size in sizes:
+                # long rows can leave the device fewer rows than one piece
+                compare(work, f"{name}_size{size}", program(body, elem, lo, hi, size=size), expect_vulkan=True,
+                        pieces=False)
+            print(f"[PASS] {name}: a loop inside each row, sizes {sizes}")
+        for n in range(ns.random):
+            source = program(random_kernel(rng, inner=True), "u32", "0u32", "n", size=100003)
+            compare(work, f"inner{n}_size100003", source, expect_vulkan=True, shares=(0, 50, 100, "both", "auto"),
+                    pieces=False)
+        print(f"[PASS] {ns.random} random kernels with an inner loop (seed {ns.seed})")
+
+        # Long work is cut into several sends, with the same bits.
+        elem, lo, hi, _, body = INNER_KERNELS["all_pairs"]
+        vk, _ = build(work, "long_sends", program(body, elem, lo, hi, size=4096), vulkan=True)
+        want = run([vk], ZC_VK_SHARE="0").stdout
+        for budget in ("1000000", "100000", "1"):
+            proc = run([vk], ZC_VK_SHARE="100", ZC_VK_BUDGET=budget, ZC_VK_TRACE="1")
+            if proc.returncode != 0 or proc.stdout != want or "vulkan [" not in proc.stderr:
+                raise AssertionError(f"long sends {budget}: {proc.stdout!r} for {want!r}\n{proc.stderr}")
+        print("[PASS] a long loop cut into several sends gives the same bits")
+
+        # A read past the end inside the inner loop stops the program as on the CPU.
+        past = program("""        acc := 0u32
+        for j in 0u32..5000u32 {
+            acc = acc +% a[j]
+        }
+        out[i] = acc""", "u32", "0u32", "n", size=4096)
+        vk, _ = build(work, "inner_past_end", past, vulkan=True)
+        proc = run([vk], ZC_VK_SHARE="100", ZC_VK_TRACE="1")
+        if proc.returncode == 0 or "out of bounds" not in proc.stderr + proc.stdout or "vulkan [" in proc.stderr:
+            raise AssertionError(f"inner_past_end: expected a CPU stop, got {proc.returncode}\n{proc.stderr}")
+        print("[PASS] an out-of-bounds read in an inner loop stops the program on the CPU")
 
         # A computation that changes sides between rounds ends on the same bits.
         vk, _ = build(work, "rounds", ROUNDS, vulkan=True)

@@ -16,7 +16,7 @@ import sys
 import tempfile
 
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
-from test_vulkan_par import HAND_KERNELS, ZC, program, random_kernel, run  # noqa: E402
+from test_vulkan_par import HAND_KERNELS, INNER_KERNELS, ZC, program, random_kernel, run  # noqa: E402
 
 SIZES = (1, 15, 16, 17, 31, 32, 33, 257, 4096, 100003)
 
@@ -114,6 +114,20 @@ def main() -> int:
                 source = source.replace("par(gpu) for", "par for")
             compare(work, f"random{n}", source, ns.cc)
         print(f"[PASS] {ns.random} random kernels (seed {ns.seed})")
+
+        for name, (elem, lo, hi, sizes, body) in INNER_KERNELS.items():
+            for size in sizes:
+                source = program(body, elem, lo, hi, size=size)
+                if size % 2:
+                    source = source.replace("par(gpu) for", "par for")
+                compare(work, f"{name}_{size}", source, ns.cc)
+            print(f"[PASS] {name}: a loop inside each row")
+        for n in range(ns.random):
+            source = program(random_kernel(rng, inner=True), "u32", "0u32", "n", size=100003)
+            if n % 2:
+                source = source.replace("par(gpu) for", "par for")
+            compare(work, f"inner{n}", source, ns.cc)
+        print(f"[PASS] {ns.random} random kernels with an inner loop (seed {ns.seed})")
 
         # Loops that may trap are left alone.
         signed = program("        out[i] = a[i] + 1", "i32", "0u32", "n", size=4096)

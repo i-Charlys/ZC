@@ -15,8 +15,20 @@ from __future__ import annotations
 from types import SimpleNamespace
 from typing import Any, Callable, List, Optional, Tuple
 
-from zclang.ast import AssignStmt, BinExpr, Block, ExprStmt, IdentExpr, IfExpr, IndexExpr, LetStmt, LitExpr, UnaryExpr
-from zclang.gpu_vulkan import plan_vulkan_loop
+from zclang.ast import (
+    AssignStmt,
+    BinExpr,
+    Block,
+    ExprStmt,
+    ForStmt,
+    IdentExpr,
+    IfExpr,
+    IndexExpr,
+    LetStmt,
+    LitExpr,
+    UnaryExpr,
+)
+from zclang.gpu_vulkan import plan_vulkan_loop, reach_c
 from zclang.typesys import BOOL_TY, I32_TY, I64_TY, U32_TY, U64_TY, SliceTy
 
 # Bodies longer than this are compiled at -O1: gcc's time grows with the square of
@@ -62,6 +74,20 @@ class _Unsupported(Exception):
     pass
 
 
+def _row_step(tree: Any) -> str:
+    """How an index moves from one row to the next: "none", "one" or "other"."""
+    if tree[0] == "row":
+        return "one"
+    if tree[0] in ("lit", "val", "inner"):
+        return "none"
+    a, b = _row_step(tree[1]), _row_step(tree[2])
+    if a == b == "none":
+        return "none"
+    if tree[0] == "+" and {a, b} == {"one", "none"}:
+        return "one"
+    return "other"
+
+
 def _written_names(blk: Any, out: set) -> None:
     if blk is None:
         return
@@ -75,13 +101,17 @@ def _written_names(blk: Any, out: set) -> None:
                 out.add(st.target.target.name)
         elif isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
             _written_names(st.expr, out)
+        elif isinstance(st, ForStmt):
+            _written_names(st.body, out)
     if isinstance(blk.tail_expr, IfExpr):
         _written_names(blk.tail_expr, out)
 
 
 class _Writer:
-    def __init__(self, tc: Any, loop_var: str, cname: Callable[[str], str]) -> None:
+    def __init__(self, tc: Any, loop_var: str, cname: Callable[[str], str], plan: Any) -> None:
         self.tc = tc
+        self.plan = plan
+        self.inner: dict = {}  # inner loop number -> its C counter
         self.loop_var = loop_var
         self.cname = cname
         self.lines: List[str] = []
@@ -121,8 +151,48 @@ class _Writer:
             off = int(e.index.right.value) * (1 if e.index.op in ("+", "+%") else -1)
         return f"(uint8_t *){self.cname(e.target.name)}.data + 4u * (size_t)(zc_lo + INT64_C({off}))"
 
+    def index_c(self, tree: Any, row: str) -> str:
+        if tree[0] == "lit":
+            return f"{tree[1]}u"
+        if tree[0] == "val":
+            return f"(uint32_t){self.cname(tree[1])}"
+        if tree[0] == "inner":
+            return self.inner[tree[1]]
+        if tree[0] == "row":
+            return row
+        return f"({self.index_c(tree[1], row)} {tree[0]} {self.index_c(tree[2], row)})"
+
+    def element(self, e: IndexExpr, index: str) -> str:
+        return f"(uint8_t *){self.cname(e.target.name)}.data + 4u * (size_t){index}"
+
+    def general_load(self, e: IndexExpr, tree: Any, kind: str) -> Tuple[str, str]:
+        tmp = self.fresh("r")
+        vec = "zc_vu" if kind == "u" else "zc_vi"
+        word = "uint32_t" if kind == "u" else "int32_t"
+        step = _row_step(tree)
+        if step == "none":  # every row reads the same element
+            one = self.fresh("s")
+            self.line(f"{word} {one};")
+            self.line(f"memcpy(&{one}, {self.element(e, self.index_c(tree, ''))}, 4u);")
+            self.line(f"{vec} {tmp} = {'ZC_LANES_U' if kind == 'u' else 'ZC_LANES_I'}({one});")
+        elif step == "one":  # neighbouring rows read neighbouring elements
+            self.line(f"{vec} {tmp};")
+            self.line(f"memcpy(&{tmp}, {self.element(e, self.index_c(tree, '(uint32_t)zc_lo'))}, sizeof({tmp}));")
+        else:
+            at = self.index_c(tree, "((uint32_t)zc_lo + (uint32_t)zl_l)")
+            self.line(f"{vec} {tmp};")
+            self.line("for (int zl_l = 0; zl_l < ZC_LANES; ++zl_l) {")
+            self.line(f"    {word} zl_one;")
+            self.line(f"    memcpy(&zl_one, {self.element(e, at)}, 4u);")
+            self.line(f"    {tmp}[zl_l] = zl_one;")
+            self.line("}")
+        return tmp, kind
+
     def load(self, e: IndexExpr) -> Tuple[str, str]:
         kind = self.kind_of(self.tc.expr_types[id(e.target)].elem)
+        tree = self.plan.trees.get(id(e))
+        if tree is not None:
+            return self.general_load(e, tree, kind)
         tmp = self.fresh("r")
         self.line(f"{'zc_vu' if kind == 'u' else 'zc_vi'} {tmp};")
         self.line(f"memcpy(&{tmp}, {self.slot(e)}, sizeof({tmp}));")
@@ -194,11 +264,12 @@ class _Writer:
         return tmp, value[1]
 
     def assign(self, st: AssignStmt, mask: Optional[str]) -> None:
-        kind = self.kind_of(self.tc.expr_types[id(st.target.target)].elem)
+        local = self.locals[st.target.name] if isinstance(st.target, IdentExpr) else None
+        kind = local[1] if local else self.kind_of(self.tc.expr_types[id(st.target.target)].elem)
         value = self.as_kind(self.expr(st.value), kind)
         old = None
         if st.op is not None or mask is not None:
-            old = self.load(st.target)[0]
+            old = local[0] if local else self.load(st.target)[0]
         if st.op is not None:
             if st.op in ("&", "|", "^"):
                 value = f"({old} {st.op} ({value}))"
@@ -208,6 +279,9 @@ class _Writer:
         if mask is not None:
             chosen = f"(({mask}) & ({self.as_kind((value, kind), 'i')})) | (~({mask}) & ({self.as_kind((old, kind), 'i')}))"
             value = self.as_kind((chosen, "i"), kind)
+        if local:
+            self.line(f"{local[0]} = {value};")
+            return
         tmp = self.hold((value, kind))[0]
         self.line(f"memcpy({self.slot(st.target)}, &{tmp}, sizeof({tmp}));")
 
@@ -228,16 +302,36 @@ class _Writer:
         else:
             self.block(e.else_branch, else_mask)
 
+    def for_loop(self, st: ForStmt, mask: Optional[str]) -> None:
+        """An inner loop turns the same number of times for every row."""
+        number = self.plan.loop_ids[id(st)]
+        bounds = self.plan.loops[number]
+        start, end = (
+            f"{t[1]}u" if t[0] == "lit" else f"(uint32_t){self.cname(t[1])}" for t in (bounds.start, bounds.end)
+        )
+        counter = self.fresh("j")
+        self.inner[number] = counter
+        self.line(f"for (uint32_t {counter} = {start}; {counter} < {end}; ++{counter}) {{")
+        outer = dict(self.locals)
+        self.locals[st.var] = (f"ZC_LANES_U({counter})", "u")
+        self.block(st.body, mask)
+        self.locals = outer
+        self.line("}")
+
     def block(self, blk: Block, mask: Optional[str]) -> None:
+        outer = dict(self.locals)
         for st in blk.stmts:
             if isinstance(st, LetStmt):
                 self.locals[st.bind.name] = self.hold(self.expr(st.init))
             elif isinstance(st, AssignStmt):
                 self.assign(st, mask)
+            elif isinstance(st, ForStmt):
+                self.for_loop(st, mask)
             else:
                 self.branch(st.expr, mask)
         if isinstance(blk.tail_expr, IfExpr):
             self.branch(blk.tail_expr, mask)
+        self.locals = outer
 
 
 def lanes_prefix(
@@ -262,7 +356,7 @@ def lanes_prefix(
     if plan is None:
         return None
 
-    writer = _Writer(tc, stmt.var, lambda name: bindings[name].c_name)
+    writer = _Writer(tc, stmt.var, lambda name: bindings[name].c_name, plan)
     try:
         writer.block(stmt.body, None)
     except _Unsupported:
@@ -271,7 +365,12 @@ def lanes_prefix(
     checks = []
     for name, (low, high, _w) in plan.arrays.items():
         c = bindings[name].c_name
-        checks.append(f"{c}.data != NULL && zc_lo + INT64_C({low}) >= 0 && zc_hi + INT64_C({high}) <= (int64_t){c}.len")
+        checks.append(f"{c}.data != NULL")
+        if name not in plan.rowless:
+            checks.append(f"zc_lo + INT64_C({low}) >= 0 && zc_hi + INT64_C({high}) <= (int64_t){c}.len")
+        reach = reach_c(plan, name, "zc_hi - 1", writer.cname)
+        if reach is not None:
+            checks.append(f"zc_lo >= 0 && {reach} <= (uint64_t){c}.len")
     for name, (_low, _high, is_written) in plan.arrays.items():
         if not is_written:
             continue
