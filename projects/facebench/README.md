@@ -60,6 +60,30 @@ lui dit où le fichier a changé, et la modification ne déplace pas les octets
 il faut construire son arbre (plus de 200 ms) et comparer directement (17 ms)
 vaut mieux.
 
+## C. Calcul et accès dispersés, face à C seul (ms)
+
+`calcul/k.zc` et `calcul/k.c`, mêmes boucles, mêmes réponses, 3 passages.
+`gcc -O3 -march=native -o kc k.c` et `zc k.zc -o kz --march native`.
+
+| | C | ZC |
+|---|---:|---:|
+| somme de produits d'entiers | 21 | 29 |
+| produit de matrices (flottants) | 6 | 37 |
+| lectures à des places imprévisibles | 48 | 49 |
+| histogramme | 114 | 114 |
+| suite de Syracuse | 214 | 237 |
+
+- ZC arrête le programme sur un dépassement d'entier, C non. La somme de
+  produits était à 58 ms ; elle est vérifiée par blocs de 1024 depuis. Avec
+  `+%` et `*%` (sans vérification), ZC fait 21 ms comme C.
+- Le produit de matrices garde des contrôles d'index dans la boucle intérieure
+  (9 ms avec `i *% n +% j`). Pas encore corrigé.
+- Compiler la version ZC du banc prend 3,0 s, contre 0,4 s en C, 2,9 s en Go et
+  6 s en Rust (compilations propres). ZC passe par gcc : il ne peut pas être
+  plus rapide que C ici.
+- Exécutable sans symboles : C 27 Ko, ZC 68 Ko (il embarque son tri), Rust
+  470 Ko, Go 1,7 Mo. La mémoire est la même dans les quatre.
+
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 
 Deux vues déclarées (`count()` filtré et groupé), 16 470 268 lignes : changer une
