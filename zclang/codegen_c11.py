@@ -619,6 +619,8 @@ class _ScopeCleanup:
     c_expr: str
     extra: str = ""
     body: Optional[Block] = None
+    # Bindings in scope where a `defer` was written; its body names those.
+    scopes: Optional[List[Dict[str, Any]]] = None
 
 
 @dataclass
@@ -2636,6 +2638,18 @@ class _C11Codegen:
     def _emit_line(self, line: str) -> None:
         self._stmts.append(("    " * self._indent) + line)
 
+    def _emit_deferred_body(self, cl: _ScopeCleanup) -> None:
+        """Emit a `defer` body at an exit, with the names it had where it was written:
+        a later declaration of the same name must not capture them."""
+        assert cl.body is not None
+        exit_scopes = self._scopes
+        if cl.scopes is not None:
+            self._scopes = [dict(sc) for sc in cl.scopes]
+        try:
+            self._emit_block_expr(cl.body, expect_unit=True)
+        finally:
+            self._scopes = exit_scopes
+
     def _emit_cleanup_list(
         self,
         cleanups: List[_ScopeCleanup],
@@ -2675,20 +2689,20 @@ class _C11Codegen:
             elif cl.kind == "defer_block" and cl.body is not None:
                 self._emit_line("{")
                 self._indent += 1
-                self._emit_block_expr(cl.body, expect_unit=True)
+                self._emit_deferred_body(cl)
                 self._indent -= 1
                 self._emit_line("}")
             elif cl.kind == "errdefer_block" and cl.body is not None:
                 if is_err:
                     self._emit_line("{")
                     self._indent += 1
-                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._emit_deferred_body(cl)
                     self._indent -= 1
                     self._emit_line("}")
                 elif err_cond is not None:
                     self._emit_line(f"if ({err_cond}) {{")
                     self._indent += 1
-                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._emit_deferred_body(cl)
                     self._indent -= 1
                     self._emit_line("}")
             elif cl.kind == "region":
@@ -6476,6 +6490,7 @@ class _C11Codegen:
                     kind="errdefer_block" if stmt.is_errdefer else "defer_block",
                     c_expr="",
                     body=stmt.body,
+                    scopes=[dict(sc) for sc in self._scopes],
                 )
             )
             return
