@@ -260,6 +260,13 @@ fn main() -> i32 { return sneaky(1) }
         assert d_clean["total_boundaries"] == 0, d_clean
         assert d_clean["contracted_fns"] == 1, d_clean
 
+        p_ffi = Path(td) / "ffi.zc"
+        p_ffi.write_text('extern "C" {\n    fn puts(s: cstr) -> i32\n}\nfn main() -> i32 { return 0 }\n', encoding="utf-8")
+        d_ffi = json.loads(_run_zc("query", str(p_ffi), "axioms", "--json").stdout)
+        assert [e["fn"] for e in d_ffi["extern_fns"]] == ["puts"], d_ffi
+        d_add = _run_zc("diff-contracts", str(p_clean), str(p_ffi))
+        assert d_add.returncode != 0 and "extern" in d_add.stdout, d_add.stdout
+
         p_unsafe = Path(td) / "unsafe.zc"
         p_unsafe.write_text(unsafe_src, encoding="utf-8")
         r_u = _run_zc("query", str(p_unsafe), "trust")

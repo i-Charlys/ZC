@@ -838,6 +838,17 @@ def cmd_arxiv(argv: Sequence[str], *, prog: str = "zc") -> int:
     return 0
 
 
+def _items_with_externs(parsed: Any) -> List[Any]:
+    """Top-level items, with the declarations of each `extern "C" { }` block in place of it."""
+    items: List[Any] = []
+    for item in parsed.items:
+        if type(item).__name__ == "ExternBlock":
+            items.extend(item.fns)
+        else:
+            items.append(item)
+    return items
+
+
 def _collect_trust_axioms(path: Path) -> Dict[str, Any]:
     """List every trusted assumption in a `.zc` file (inspired by Rattle's `.verdict.axioms`)."""
     repo_root = Path(__file__).resolve().parent.parent
@@ -856,7 +867,7 @@ def _collect_trust_axioms(path: Path) -> Dict[str, Any]:
     extern_fns: List[Dict[str, Any]] = []
     total_fns = 0
     contracted_fns = 0
-    for item in parsed.items:
+    for item in _items_with_externs(parsed):
         if isinstance(item, FnDef):
             total_fns += 1
             if item.requires or item.ensures:
@@ -865,7 +876,7 @@ def _collect_trust_axioms(path: Path) -> Dict[str, Any]:
                 extern_fns.append({"fn": item.name, "line": item.span.start_line, "abi": item.extern_abi})
             elif _has_raw_block(item.body):
                 raw_blocks.append({"fn": item.name, "line": item.span.start_line})
-        elif type(item).__name__ == "ExternFnDecl":
+        elif type(item).__name__ == "ExternFn":
             extern_fns.append({"fn": getattr(item, "name", "?"), "line": item.span.start_line, "abi": getattr(item, "abi", "C")})
 
     shortcuts = _scan_shortcuts(path)
@@ -955,14 +966,14 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
     top_defs: Dict[str, Any] = {}
     dup_fns: List[str] = []
     seen_fns: Set[str] = set()
-    for item in parsed.items:
+    for item in _items_with_externs(parsed):
         nm = getattr(item, "name", None)
         if isinstance(nm, str) and nm:
-            if isinstance(item, FnDef) or type(item).__name__ == "ExternFnDecl":
+            if isinstance(item, FnDef) or type(item).__name__ == "ExternFn":
                 if nm in seen_fns:
                     dup_fns.append(nm)
                 seen_fns.add(nm)
-            if type(item).__name__ in ("ConstDef", "ConstDecl", "StructDef", "EnumDef", "FlagsDef", "FnDef", "ExternFnDecl", "ContractDef", "TypeAlias", "TypeAliasDef"):
+            if type(item).__name__ in ("ConstDef", "ConstDecl", "StructDef", "EnumDef", "FlagsDef", "FnDef", "ExternFn", "ContractDef", "TypeAlias", "TypeAliasDef"):
                 top_defs[nm] = item
 
     def _transitive_hash(fdef: Any, raw_params: Any, raw_ret: Any, raw_reqs: Any, raw_enss: Any) -> Tuple[str, List[str]]:
@@ -995,7 +1006,7 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
         return hashlib.sha256(blob).hexdigest(), sorted(closure_nodes.keys())
 
     snap: Dict[str, Dict[str, Any]] = {}
-    for item in parsed.items:
+    for item in _items_with_externs(parsed):
         if isinstance(item, FnDef):
             params = [
                 f"{p.name}: {_canonical_slice_lines(lines, p.type_expr.span.start_line, p.type_expr.span.end_line)}"
@@ -1033,7 +1044,7 @@ def _extract_fn_spec_snapshot(path: Path) -> Dict[str, Dict[str, Any]]:
                 "transitive_deps": t_deps,
                 "duplicate_fn": item.name in dup_fns,
             }
-        elif type(item).__name__ == "ExternFnDecl":
+        elif type(item).__name__ == "ExternFn":
             nm = getattr(item, "name", "?")
             t_hash, t_deps = _transitive_hash(item, getattr(item, "params", ()), getattr(item, "return_type", None), (), ())
             snap[nm] = {

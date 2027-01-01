@@ -2856,8 +2856,9 @@ class _ContractVerifier:
     def _value_facts(self, expr: Expr, st: _PathState, value: _Aff) -> List[_Ineq]:
         """What is known about `value`, the result of an expression too rich to linearize.
 
-        Covers a call with `ensures`, `min`, and unsigned `%`, `&`, `>>`, `/` by a
-        constant. Bit casts keep these facts only when the value provably fits.
+        Covers a call with `ensures`, `min`, unsigned `%` and `&` by anything, and
+        unsigned `>>`, `/` by a constant. Bit casts keep these facts only when the
+        value provably fits.
         """
         if isinstance(expr, CallExpr):
             ct = self.tc.call_targets.get(id(expr))
@@ -2879,14 +2880,38 @@ class _ContractVerifier:
             return []
         if not isinstance(expr, BinExpr) or expr.op not in ("%", "&", ">>", "/"):
             return []
-        ty = self.tc.expr_types.get(id(expr))
+        # `x &= y` is rebuilt here as `x & y`: its type is the one of `x`.
+        ty = self.tc.expr_types.get(id(expr)) or self.tc.expr_types.get(id(expr.left))
         if ty is None or not is_unsigned_int_type(ty):
             return []
         left = _linearize_arith(expr.left, st.env, tc=self.tc, premises=st.premises)
         right = _linearize_arith(expr.right, st.env, tc=self.tc, premises=st.premises)
         if expr.op == "&":
-            masks = [m.const for m in (left, right) if m is not None and m.is_const() and m.const >= 0]
-            return [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(min(masks)))] if masks else []
+            # `a & b` is at most `a` and at most `b`.
+            bounds = [_Ineq.le(value, side) for side in (left, right) if side is not None]
+            # `x & (x - k)` with `x >= k` does not wrap, so it is at most `x - k`.
+            # A `u64` has no upper bound here, which hides this from `left` / `right`.
+            sub = expr.right
+            if (
+                left is not None
+                and isinstance(sub, BinExpr)
+                and sub.op == "-"
+                and isinstance(sub.left, IdentExpr)
+                and isinstance(expr.left, IdentExpr)
+                and sub.left.name == expr.left.name
+                and isinstance(sub.right, LitExpr)
+                and isinstance(sub.right.value, int)
+                and sub.right.value >= 0
+            ):
+                k = sub.right.value
+                below = [*st.premises, _Ineq.le(left, _Aff.lit(k - 1))]
+                if _prove_system_infeasible_with_cg(below)[0] == "UNSAT":
+                    bounds.append(_Ineq.le(value, left.sub(_Aff.lit(k))))
+            return [_Ineq.ge(value, _Aff.zero()), *bounds] if bounds else []
+        if expr.op == "%" and right is not None and not right.is_const():
+            # A zero divisor traps, so the remainder is below it.
+            out = [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, right.sub(_Aff.lit(1)))]
+            return out + [_Ineq.le(value, left)] if left is not None else out
         if right is None or not right.is_const() or right.const <= 0:
             return []
         k = right.const
@@ -3459,6 +3484,8 @@ class _ContractVerifier:
                             else None
                         )
                         nst = self._havoc_var_in_state(ps, stmt.target.name)
+                        if not call_muts:
+                            nst = self._bind_value_facts(nst, rhs_e, ps, stmt.target.name)
                         if poly_val is not None:
                             nst = nst.clone_with(set_poly=(stmt.target.name, poly_val))
                             havoc_aff = nst.env.get(stmt.target.name)
