@@ -83,6 +83,7 @@ from zclang.ast import (
 from zclang.errors import RelatedSpan, SourceSpan, ZcError
 from zclang.qtt_regions import QttRegionReport
 from zclang.typesys import (
+    BOOL_TY,
     ZC_IM_CELL_BYTES,
     ChanTy,
     EnumTy,
@@ -3091,6 +3092,79 @@ def _counter_can_stall(tc: Any, cond: Expr, body: Block, vname: str, direction: 
     return True
 
 
+_REPEATABLE_NODES = (
+    AssignStmt,
+    BinExpr,
+    Block,
+    BreakStmt,
+    CastExpr,
+    ChainedCmpExpr,
+    ContinueStmt,
+    ExprStmt,
+    FieldExpr,
+    ForStmt,
+    IdentBind,
+    IdentExpr,
+    IfExpr,
+    IndexExpr,
+    LetStmt,
+    LitExpr,
+    ReturnStmt,
+    SizeofExpr,
+    TernaryExpr,
+    UnaryExpr,
+)
+
+
+def _repeat_state(tc: Any, stmt: WhileStmt) -> Optional[Tuple[IdentExpr, ...]]:
+    """The variables a `decreases(_)` loop changes, or None if they do not make
+    up its whole state.
+
+    A run-time repeat check is exact only if the next state depends on those
+    variables and on memory the loop never writes: no call, no inner `while`,
+    and every assignment goes to a plain integer or `bool` variable.
+    """
+    if stmt.cond_inits:
+        return None
+    state: Dict[str, IdentExpr] = {}
+
+    def _scalar(e: Expr) -> bool:
+        ty = tc.type_of(e)
+        return ty is not None and (is_int_type(ty) or ty == BOOL_TY)
+
+    def _walk(node: Any, local: Set[str]) -> bool:
+        if isinstance(node, (tuple, list)):
+            return all(_walk(c, local) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return True
+        if not isinstance(node, _REPEATABLE_NODES):
+            return False
+        if isinstance(node, Block):
+            inner = set(local)
+            return _walk(node.stmts, inner) and _walk(node.tail_expr, inner)
+        if isinstance(node, LetStmt):
+            if not isinstance(node.binding, IdentBind) or not _walk(node.init, local):
+                return False
+            local.add(node.binding.name)
+            return True
+        if isinstance(node, ForStmt):
+            return _walk((node.start, node.end), local) and _walk(node.body, local | {node.var})
+        if isinstance(node, UnaryExpr) and node.op in ("&", "&mut"):
+            return False
+        if isinstance(node, AssignStmt):
+            target = node.target
+            if not isinstance(target, IdentExpr) or not _scalar(target):
+                return False
+            if target.name not in local:
+                state.setdefault(target.name, target)
+            return _walk(node.value, local)
+        return all(_walk(getattr(node, f.name), local) for f in fields(node))
+
+    if not _walk(stmt.cond, set()) or not _walk(stmt.body, set()) or not state:
+        return None
+    return tuple(state.values())
+
+
 def _variant_candidates(cond: Expr) -> List[Expr]:
     """Rank functions suggested by the comparisons of a loop condition."""
     if isinstance(cond, BinExpr) and cond.op == "&&":
@@ -4614,7 +4688,7 @@ class _FnBodyWalker:
             all(nv.is_zero() for nv in t_body.net_vecs)
             and not self._block_has_rec_call(stmt.body)
         )
-        self._wrap_guard: Optional[Tuple[Expr, bool]] = None
+        self._wrap_guard: Optional[Expr] = None
         variant = self._check_while_variant(
             stmt.cond,
             stmt.body,
@@ -4628,6 +4702,11 @@ class _FnBodyWalker:
             self._invalidate_vars(mut_outer)
             self.pos_vars |= (preserved_pos & mut_outer)
             self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
+        if stmt.repeat_guard and zero_net_body and not self._runs_on_gpu():
+            state = _repeat_state(self.tc, stmt)
+            if state is not None:
+                object.__setattr__(stmt, "repeat_state", state)
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
         if variant is not None and stmt.decreases is None and self._wrap_guard is not None:
             if self._runs_on_gpu():
                 variant = None  # a shader cannot trap, so the counter must be safe
@@ -4656,10 +4735,16 @@ class _FnBodyWalker:
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if self.unbounded_loop_span is None:
                 cond_str = _format_expr_short(stmt.cond)
+                why = (
+                    "; `decreases(_)` needs a loop that changes only plain integer or bool "
+                    "variables, with no call and no inner `while`"
+                    if stmt.repeat_guard
+                    else ""
+                )
                 self.unbounded_loop_span = stmt.span
                 self.unbounded_loop_expr = cond_str
                 self.unbounded_loop_reason = (
-                    f"unbounded `while {cond_str}` loop without provably decreasing variant"
+                    f"unbounded `while {cond_str}` loop without provably decreasing variant{why}"
                 )
                 self.unbounded_loop_fix = (
                     "Fix: rewrite as a statically bounded 'for i in 0..min(count, MAX_CAP)' "
@@ -4728,6 +4813,8 @@ class _FnBodyWalker:
             object.__setattr__(stmt, "decreases", cand)
             try:
                 proved = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
+            except ZcError:
+                continue  # the candidate is false
             finally:
                 object.__setattr__(stmt, "decreases", None)
             if all(id(e) in proved for e in (cand, *stmt.invariants)):
@@ -4911,7 +4998,7 @@ class _FnBodyWalker:
             )
             if res is not None and res != "BAD":
                 if _counter_can_stall(self.tc, cond, body, vname, direction):
-                    self._wrap_guard = (_counter_expr(cond, vname), direction == "up")
+                    self._wrap_guard = _counter_expr(cond, vname)
                 return (vname, res, bpoly)
 
         # Fallback: Asymmetric Multi-Branch Weighted Potential Ranking (`_synthesize_decoupled_ranking`)

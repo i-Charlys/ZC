@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""A `while` accepted without `decreases` must stop: its unsigned counter may not wrap."""
+"""A `while` accepted without `decreases` must stop: its counter may not turn back."""
 
 from __future__ import annotations
 
@@ -25,6 +25,12 @@ CASES = {
     "stride_past_max": (program("u8", "0", "i < n", "i += 2", "255"), None),
     "countdown_past_zero": (program("u32", "n", "i >= 0", "i -= 1", "3"), None),
     "halving_stuck_at_zero": (program("i32", "n", "i >= 0", "i /= 2", "9"), None),
+    "step_wraps_to_countdown": (
+        "fn f(step: u32) -> u32\n    requires(step > 0)\n{\n    let mut j: u32 = 5\n"
+        "    while j < 16 {\n        j += step\n    }\n    return j\n}\n"
+        "fn main() -> i32 { return (f(4294967295) == 4294967295) as i32 }\n",
+        1,
+    ),
     "inclusive_below_max": (program("u8", "0", "i <= n", "i += 1", "100"), 101),
     "stride_with_room": (program("u64", "0", "i < n", "i += 4", "1000"), 1000 & 127),
     "countdown": (program("u32", "n", "i > 0", "i -= 1", "9"), 0),

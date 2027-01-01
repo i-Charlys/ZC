@@ -1787,6 +1787,7 @@ class _ComptimeLowerer:
                 attrs=stmt.attrs,
                 invariants=new_invs,
                 decreases=new_dec,
+                repeat_guard=stmt.repeat_guard,
             )
         if isinstance(stmt, ForEachStmt):
             new_iter = self._lower_expr(stmt.iterable)

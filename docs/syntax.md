@@ -461,6 +461,10 @@ fn sum_to(n: i64) -> i64
   - **`VIOLATED` (`E5201`–`E5204`):** compile error with exact integer counterexample.
   - **`RUNTIME_CHECKED` (`W5205`, or `E5205` with `--strict`):** degrades to checked runtime assertion.
 - `requires`, `ensures`, `invariant`, `decreases`, `result` are contextual (not reserved keywords).
+- A `while` must be shown to end. In order of preference:
+  - no clause, when the counter's updates or a measure read off the condition (`hi - lo`, `x`) settle it statically. An unsigned counter that is not obviously safe is checked at run time: it must keep moving in one direction (`loop counter progress failed`);
+  - `decreases(e)`: proved, or else checked at each iteration (`loop decreases failed`);
+  - `decreases(_)`: no measure. Allowed when the loop changes only integer and `bool` variables, makes no call and has no inner `while`; it traps (`loop repeats a state`) exactly when it would never end, with no bound on how long that takes to notice. Memory the loop reads must not be written by another thread.
 - The solver knows integer constants, the range of a `for` variable whose bounds do not change in the body, what a callee's `ensures` says about its result, and unsigned `%`, `&`, `>>`, `/` by a constant and `min`. Constant bounds from `ensures` also remove array bounds checks at the caller.
 - **`ghost` statements (0 B runtime cost):** `ghost x := ...` and `ghost { ... }` are type-checked normally but completely erased from emitted C11 code.
 

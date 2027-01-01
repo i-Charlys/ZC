@@ -6,7 +6,10 @@ arithmetic, then compiled with `zc`. A loop that provably runs forever on some
 input (its state repeats) must be rejected at compile time. An accepted program
 must also stop and return the interpreter's value.
 
-Usage: python3 scripts/zc_termination_fuzz.py [--count N] [--seed S] [--jobs J]
+With `--guard` each loop carries `decreases(_)`: it must then trap exactly when
+the run never ends.
+
+Usage: python3 scripts/zc_termination_fuzz.py [--count N] [--seed S] [--jobs J] [--guard]
 Exit code 1 if any finding.
 """
 
@@ -88,7 +91,7 @@ def show(s: tuple, ind: str) -> list[str]:
     return [f"{ind}{s[1]} {k} {s[2]}"]
 
 
-def render(p: dict) -> str:
+def render(p: dict, guard: bool = False) -> str:
     ty = f"u{p['width']}"
     cond = " and ".join(f"{c[1]} {c[0]} {c[2]}" for c in p["conds"])
     lines = [
@@ -99,7 +102,7 @@ def render(p: dict) -> str:
         f"fn f(x: {ty}, y: {ty}) -> u64 {{",
         f"    let mut a: {ty} = {p['init']['a']}",
         f"    let mut b: {ty} = {p['init']['b']}",
-        f"    while {cond} {{",
+        f"    while {cond}{' decreases(_)' if guard else ''} {{",
     ]
     for s in p["body"]:
         lines += show(s, "        ")
@@ -212,9 +215,9 @@ TOP = (1 << 64) - 1
 INPUTS = ((0, 0), (1, 0), (0, 1), (1, 1), (3, 9), (9, 3), (5, 5), (TOP, TOP), (TOP - 1, TOP), (TOP, 1), (2, TOP), (100, 7))
 
 
-def one(seed: int) -> tuple[int, str, str]:
+def one(seed: int, guard: bool = False) -> tuple[int, str, str]:
     p = generate(random.Random(seed))
-    src = render(p)
+    src = render(p, guard)
     with tempfile.TemporaryDirectory(prefix="zc_tz_") as td:
         d = Path(td)
         (d / "p.zc").write_text(src)
@@ -239,8 +242,14 @@ def one(seed: int) -> tuple[int, str, str]:
                 )
             except subprocess.TimeoutExpired:
                 return seed, "NONTERMINATION", f"(x,y)=({x},{y}) still running after 10 s\n{src}"
-            # A counter the compiler relied on may not wrap: the program traps,
-            # also in the odd case where it would have stopped later.
+            # With `decreases(_)`, an endless run must trap and no other run may.
+            if "loop repeats a state failed" in got.stderr:
+                if want != "forever":
+                    return seed, "FALSE_TRAP", f"(x,y)=({x},{y}): {want} {value}\n{src}"
+                guarded += 1
+                continue
+            # A counter the compiler relied on may not turn back: the program
+            # traps, also in the odd case where it would have stopped later.
             if "loop counter progress failed" in got.stderr and wrapped:
                 guarded += 1
                 continue
@@ -254,12 +263,13 @@ def main() -> int:
     ap.add_argument("--count", type=int, default=300)
     ap.add_argument("--seed", type=int, default=1)
     ap.add_argument("--jobs", type=int, default=8)
+    ap.add_argument("--guard", action="store_true", help="write `decreases(_)` on every loop")
     ap.add_argument("--show", type=int, default=1, help="examples to print per finding kind")
     args = ap.parse_args()
     tally: dict[str, int] = {}
     examples: dict[str, list[tuple[int, str]]] = {}
     with concurrent.futures.ThreadPoolExecutor(args.jobs) as ex:
-        for seed, kind, detail in ex.map(one, range(args.seed, args.seed + args.count)):
+        for seed, kind, detail in ex.map(lambda n: one(n, args.guard), range(args.seed, args.seed + args.count)):
             tally[kind] = tally.get(kind, 0) + 1
             if detail:
                 examples.setdefault(kind, []).append((seed, detail))

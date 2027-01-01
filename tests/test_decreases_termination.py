@@ -86,7 +86,11 @@ def main() -> None:
             assert "E5204" in cc.stderr or "E5001" in cc.stderr, (name, cc.stderr)
         else:
             assert "loop decreases failed" in run.stderr, (name, run)
-    cc, _ = compile_and_run("fn main() -> i32 {\n    let mut x: u32 = 5\n    while x != 0 { x &= x - 1 }\n    return 0\n}\n")
+    # No `decreases`: the measure `x` is read off the condition and proved.
+    cc, run = compile_and_run("fn main() -> i32 {\n    let mut x: u32 = 5\n    while x != 0 { x &= x - 1 }\n    return 0\n}\n")
+    assert run is not None and run.returncode == 0 and "W5205" not in cc.stderr, cc.stderr
+    # Nothing provable: still refused.
+    cc, _ = compile_and_run("fn main() -> i32 {\n    let mut x: u32 = 5\n    while x != 0 { x = (x + 1) & 7 }\n    return 0\n}\n")
     assert "E5001" in cc.stderr, cc.stderr
     print("ALL DECREASES TERMINATION TESTS PASSED!")
 

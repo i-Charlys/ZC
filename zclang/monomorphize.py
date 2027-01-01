@@ -920,6 +920,7 @@ def _subst_stmt(
             attrs=stmt.attrs,
             invariants=tuple(_subst_expr(inv, type_subst, const_subst, self_target, w_shadow) for inv in stmt.invariants),
             decreases=_subst_expr(stmt.decreases, type_subst, const_subst, self_target, w_shadow) if stmt.decreases is not None else None,
+            repeat_guard=stmt.repeat_guard,
         )
     if isinstance(stmt, ForEachStmt):
         new_it = _subst_expr(stmt.iterable, type_subst, const_subst, self_target, shadowed)
@@ -2413,6 +2414,7 @@ class _Monomorphizer:
                 attrs=stmt.attrs,
                 invariants=new_invs,
                 decreases=new_dec,
+                repeat_guard=stmt.repeat_guard,
             )
         if isinstance(stmt, ForEachStmt):
             new_it, _ = self._rewrite_expr(stmt.iterable, env, fn_ret)

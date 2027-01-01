@@ -2832,6 +2832,9 @@ class Parser:
         start_span = attrs[0].span if attrs else (start_span_override or kw.span)
         cond_inits, cond, is_bare = self._parse_cond_with_inits()
         invariants, decreases = self._parse_loop_contracts()
+        repeat_guard = isinstance(decreases, IdentExpr) and decreases.name == "_"
+        if repeat_guard:
+            decreases = None
         body = self._parse_block()
         return WhileStmt(
             cond=cond,
@@ -2843,6 +2846,7 @@ class Parser:
             attrs=attrs,
             invariants=invariants,
             decreases=decreases,
+            repeat_guard=repeat_guard,
         )
 
     def _parse_for_stmt(
