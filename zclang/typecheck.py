@@ -482,6 +482,7 @@ _EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
     ("zc_std_umem_", "net"),
     ("zc_std_af_xdp_", "net"),
     ("zc_std_time_", "time"),
+    ("zc_task_", "time"),  # the wait point of `#[task]` (csrc/zc_task.h)
     ("zc_std_now_", "time"),
     ("zc_std_env_", "env"),
     ("zc_std_cpu_", "env"),
@@ -10354,6 +10355,17 @@ class TypeChecker:
                             kind="unknown_capability",
                             facts={"fn": item.name, "attribute": attr.name},
                         )
+                if attr.name == "sandbox" and not (
+                    item.name == "main" and any(a.name == "caps" for a in item.attrs)
+                ):
+                    self.errors.error(
+                        code="E5302",
+                        message=f"`#[sandbox]` goes on `main`, next to `#[caps(...)]`, not on `{item.name}`",
+                        span=attr.span,
+                        hint="`#[caps(...)]` on `main` says what the kernel must allow",
+                        kind="capability_not_declared",
+                        facts={"fn": item.name},
+                    )
                 if attr.name == "deterministic":
                     self._check_fn_caps(item, frozenset({"stdout"}), deterministic=True)
                 elif attr.name == "caps":
@@ -11530,7 +11542,27 @@ class TypeChecker:
                 message=f"duplicate nested loop label `{stmt.label}`",
                 span=stmt.span,
             )
-        iter_ty = self._synth_expr(stmt.iterable)
+        upto_view: Optional[str] = None
+        it = stmt.iterable
+        if isinstance(it, CallExpr) and isinstance(it.callee, FieldExpr) and it.callee.field == "upto":
+            recv = self._synth_expr(it.callee.target)
+            if is_error_type(recv):
+                return
+            if isinstance(recv, ViewRefTy):
+                upto_view = recv.view_name
+        if upto_view is not None:
+            vinfo = self.incremental_views[upto_view]
+            if vinfo.agg_op != "min" or vinfo.ast_node.group_by_expr is not None or len(it.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{upto_view}.upto(limit)` needs a `min` view without `group_by`, and one limit",
+                    span=it.span,
+                    hint=f"declare it as `incremental view {upto_view} := from Table.State min(column)`",
+                )
+            self._check_expr(it.args[0], I64_TY)
+            iter_ty: Type = TableRefTy(vinfo.source_table, vinfo.source_state)
+        else:
+            iter_ty = self._synth_expr(stmt.iterable)
         if is_error_type(iter_ty):
             return
         if not isinstance(iter_ty, TableRefTy):
@@ -11553,6 +11585,7 @@ class TypeChecker:
             table_name=tinfo.name,
             state_name=st_name,
             is_instance=iter_ty.is_instance,
+            upto_view=upto_view,
         )
         self._push_scope()
         before_assigned = set(self._assigned)
@@ -11655,6 +11688,17 @@ class TypeChecker:
                 enum_name=tinfo.name,
             )
             return self._record_expr(expr, I64_TY)
+
+        # Written only by the `#[task]` lowering: the number the kernel is given for a
+        # waiting row, and the way back from that number to the row.
+        if m in ("zc_key", "zc_wake") and expr.span.file.startswith("<task"):
+            if m == "zc_key":
+                self._check_expr(expr.args[0], RowHandleTy(tinfo.name))
+            else:
+                for arg in expr.args:
+                    self._check_expr(arg, I64_TY)
+            self.call_targets[id(expr)] = CallTargetInfo(kind="table_method", name=m, enum_name=tinfo.name)
+            return self._record_expr(expr, I64_TY if m == "zc_key" else UNIT_TY)
 
         # 3. `get` / `get_<State>`
         get_state: Optional[str] = None

@@ -537,6 +537,8 @@ fn convert(path: const u8[]) -> i32 { ... }
 
 Capabilities: `fs`, `net`, `time`, `env` (arguments, CPU topology, pinning), `stdin`, `stdout` (stderr too) and `ffi` (`raw { ... }` and any other C function; libm and `mem*` are free). A limited function cannot take a function value as a parameter, even inside a struct, unless it declares `ffi`.
 
+`#[sandbox]` on `main`, next to its `#[caps]`, makes the kernel enforce the same list (Linux seccomp, x86-64 and AArch64): without `net` no socket can be opened, without `fs` no file, without `ffi` no `execve`, including from `raw {}` and C code the compiler cannot check. It is a deny list, descriptors already open stay usable, and it limits the whole process, so code that needs different rights goes in different processes.
+
 A project can limit code it did not write, without editing it, under `[caps]` in `zc.toml`:
 
 ```toml
@@ -586,6 +588,10 @@ ZC replaces heap-allocated OOP object graphs with four flat, contextual primitiv
 | `state` | Disjoint partition inside a `table` (zero-branch iteration, O(1) `move_state`, per-column `invariant`). |
 | `incremental view` | O(\|Δ\|) DBSP-maintained query (`from`, `where`, `group_by`, `join`, `fixpoint reach ... via`). |
 | `phase` | Unit of parallel work with explicit `reads(...)` / `writes(...)` / `transitions(...)` effects (`E5401`–`E5404`). |
+
+A `for` over a state may delete or move rows: each row present when the loop starts, and still in that state when reached, is visited once. After removing the current row, do not use it again.
+
+A `min` view without `group_by` is also an index: `for t in NextDue.upto(now) { ... }` visits only the rows whose value is `<= now` (unordered; call `.sync()` first).
 
 ```zc
 // 1. State-partitioned SoA table:
@@ -653,6 +659,72 @@ fn main() -> i64 {
 The rule is Esterel's ban on instantaneous loops and Lustre's "every cycle goes through a delay", applied to table states.
 
 ---
+
+### Functions that wait: `#[task]`
+
+A `#[task]` function is written like any function and waits with `task_sleep(ms)` or `task_readable(fd)`. The compiler turns it into one table row per started task, so thousands of them need no thread and no stack:
+
+```zc
+#[task(cap = 64)]
+fn blink(id: i64, times: i64) {
+    for i in 0..times {
+        task_sleep(10)
+        report(id, i)
+    }
+}
+```
+
+`blink_spawn(id, times)` adds a row, `blink_run()` runs until none is left (one blocking call for all of them), `blink_run_virtual()` does the same on a clock that jumps to the next deadline, and `blink_pending()` counts the rows left. Variables that live across a wait must be numbers or bools, with an explicit type. Waits go in the task itself, not in a function it calls.
+
+`task_readable(fd)` returns when `poll(fd, POLLIN)` would report something: data, end of file, a broken stream or a bad number. A regular file is ready at once. Several rows may wait on the same descriptor. Each row is woken from its own event, so rows that keep waiting cost nothing (`epoll` on Linux, `poll` elsewhere). A descriptor closed, or closed and reused, while a row waits on it is noticed within 100 ms. At most 65536 rows wait on descriptors at once, numbered below 65536, in at most 16 task functions.
+
+A task may receive values with `task_recv()`. It is accepted when the compiler can drop the task altogether, because the values can be counted in any order:
+
+```zc
+table Out [cap 1] { state One { totals: [i64; 8] } }
+
+#[task]
+fn source(id: i64, each: i64) {
+    sum: i64 := 0
+    for _ in 0..each {
+        v: i64 := task_recv()
+        sum += v
+    }
+    for r in Out.One {
+        r.totals[usize(id & 7)] += sum
+    }
+}
+```
+
+Accepted shapes, each for values and totals that are `i64`:
+
+| in the task | as written |
+| :--- | :--- |
+| sum, count | `sum += f(v, id)`, `n += 1`, then `r.column += sum` |
+| maximum, minimum | `best = max(best, v)` or `if v > best { best = v }`, then `r.column = max(r.column, best)` |
+| filter | `if test(v, id) { ... }` around any of the above, without `else` |
+| by a key | `for r in T.S { r.column[key(v, id)] += v }` inside the loop |
+| two stages | `next_send(key(id), sum)` at the end, when `next` only adds up (or only takes the maximum of) what it receives, with the same operation |
+
+A test on a running total, a value compared with another value, or a subtotal that is used any other way is refused: it needs all its values first. Overflow checks may trap in a different order when signs are mixed.
+
+`source_spawn(id, each)` only counts the values expected, `source_send(id, v)` adds `v` into `Out` at once, and `source_pending()` is the number of values still expected. The totals are complete only when it is 0: that is the wall, and reading them earlier sees partial sums. A value is not checked against its own source's count. `zc file.zc --walls` says for each wait whether it is a wall, and why. A table column holds at most 64 bytes.
+
+### New code, same tables: `zc_reload`
+
+```zc
+cimport "zc_reload.h"
+
+fn main() -> i32 {
+    if !zc_reloaded() {
+        // set the tables up, once
+    }
+    // ... and when new code is ready, between two batches of work:
+    why := zc_reload("./program-v2") // returns only if it did not happen
+}
+```
+
+The program becomes the new file with every table as it was: rows, handles, views, waiting `#[task]` rows and received totals. Open files and sockets stay open. The new file is read before it is run: if its tables differ in name, capacity, states, column names or types, or if a task's waits are cut differently, `zc_reload` returns 2 and the old code goes on (1: unreadable, 3: could not hand over). Locals of `main`, memory owned by C code, threads and program arguments are not carried: call it from `main`, not from inside a task, once buffered input has been consumed. A waiting task resumes at the wait with the same number, in the new code. POSIX only; under `#[sandbox]` it needs `ffi` among the capabilities of `main`.
 
 ## 12. Toolchain CLI
 
