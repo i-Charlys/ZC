@@ -1,0 +1,104 @@
+// std/col.zc — i64 columns that only pay for the bytes their values need.
+//
+// Rows are cut in blocks of one page of rows. A block stores `base + delta`
+// on 0, 1, 2, 4 or 8 bytes and widens by itself when a value no longer fits.
+// A column of small or constant values is read like a u8 array; a few large
+// values only widen their own blocks. Reading single rows at random costs more
+// than a plain array. Figures: benchmarks/colonnes_adaptatives/LISEZMOI.md.
+//
+// `sum` and `count_gt` run over the whole column in one call. Every call takes
+// the column's lock, so prefer them to a loop of `col_get`.
+
+pub opaque Col
+
+extern "C" {
+    fn zc_std_col_open(max_rows: u64, out_err: *i32) -> Col
+    fn zc_std_col_is_valid(c: Col) -> bool
+    fn zc_std_col_push(c: Col, v: i64) -> i32
+    fn zc_std_col_set(c: Col, row: u64, v: i64) -> i32
+    fn zc_std_col_get(c: Col, row: u64, out_err: *i32) -> i64
+    fn zc_std_col_len(c: Col) -> u64
+    fn zc_std_col_sum(c: Col, out_err: *i32) -> i64
+    fn zc_std_col_count_gt(c: Col, t: i64) -> u64
+    fn zc_std_col_add_all(c: Col, d: i64) -> i32
+    fn zc_std_col_bytes(c: Col) -> u64
+    fn zc_std_col_close(c: Col)
+}
+
+/// Reserve room for `max_rows` rows. Only address space is taken.
+pub fn col_open(max_rows: u64) -> Col ! i32 {
+    err_buf := [0i32; 1]
+    c := zc_std_col_open(max_rows, as_ptr(err_buf))
+    if zc_std_col_is_valid(c) {
+        Ok(c)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+pub fn col_push(c: Col, v: i64) -> i32 ! i32 {
+    rc := zc_std_col_push(c, v)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn col_set(c: Col, row: u64, v: i64) -> i32 ! i32 {
+    rc := zc_std_col_set(c, row, v)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+pub fn col_get(c: Col, row: u64) -> i64 ! i32 {
+    err_buf := [0i32; 1]
+    v := zc_std_col_get(c, row, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        Ok(v)
+    }
+}
+
+pub fn col_len(c: Col) -> u64 {
+    zc_std_col_len(c)
+}
+
+/// Checked sum of every row.
+pub fn col_sum(c: Col) -> i64 ! i32 {
+    err_buf := [0i32; 1]
+    v := zc_std_col_sum(c, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        Err(err_buf[0])
+    } else {
+        Ok(v)
+    }
+}
+
+/// Rows greater than `t`.
+pub fn col_count_gt(c: Col, t: i64) -> u64 {
+    zc_std_col_count_gt(c, t)
+}
+
+/// Add `d` to every row, or to none if one of them would overflow.
+pub fn col_add_all(c: Col, d: i64) -> i32 ! i32 {
+    rc := zc_std_col_add_all(c, d)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc)
+    }
+}
+
+/// Bytes of value storage in use.
+pub fn col_bytes(c: Col) -> u64 {
+    zc_std_col_bytes(c)
+}
+
+pub fn col_close(c: Col) {
+    zc_std_col_close(c)
+}
