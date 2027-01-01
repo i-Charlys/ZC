@@ -93,7 +93,9 @@ Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
   `i64`, une boucle intérieure à nombre de tours maximal fixe, et des sommes.
 - La somme de produits reste derrière C (28 à 30 ms contre 22 à 24) : c'est le
   prix du contrôle. Trois formes moins chères essayées à la main ne gagnent rien
-  avec gcc. Sans `--march native`, la même somme monte à 89 ms.
+  avec gcc. Sans `--march native`, la même somme montait à 89 ms : ZC compile
+  maintenant en plus une copie AVX2 des fonctions qui parcourent un tableau et
+  la choisit à l'exécution, ce qui donne 47 ms (C sans `-march` : 45).
 - Le produit de matrices faisait 41 ms avec gcc : il testait le calcul des
   positions à chaque tour. Le compilateur teste maintenant une fois, avant la
   boucle, que les bornes et les variables lues sont sous 2^31, ce qui suffit à
@@ -213,14 +215,13 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
    écrit en Python, et 0,9 s de gcc sur 7 800 lignes de C produit, dont le tri
    et l'analyseur JSON de la bibliothèque, recompilés à chaque fois.
 2. Programmes refusés (les trois ci-dessus).
-3. Sans `--march native` : la somme de produits prend 89 ms contre 45 en C.
-4. Table d'un million de lignes : corrigée sur une autre branche, pas fusionnée.
-5. Exécutable : 68 Ko contre 27 en C (ZC embarque son tri).
-6. Champ JSON cherché à la main : 6 ms contre 3 (mesure trop courte pour
+3. Table d'un million de lignes : corrigée sur une autre branche, pas fusionnée.
+4. Exécutable : 68 Ko contre 27 en C (ZC embarque son tri).
+5. Champ JSON cherché à la main : 6 ms contre 3 (mesure trop courte pour
    conclure davantage).
-7. Produit de matrices avec gcc : 10 ms contre 6 (contrôles restants).
-8. Somme de produits : 28 à 30 contre 22 à 24 (prix du contrôle).
-9. Tri : 239 à 259 contre 229 en Rust. Table de hachage : 415 à 463 contre 385
+6. Produit de matrices avec gcc : 10 ms contre 6 (contrôles restants).
+7. Somme de produits : 28 à 30 contre 22 à 24 (prix du contrôle).
+8. Tri : 239 à 259 contre 229 en Rust. Table de hachage : 415 à 463 contre 385
    à 423 (contrôles de débordement et d'indice).
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)

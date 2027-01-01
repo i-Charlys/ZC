@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
+from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param
 from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
@@ -807,6 +808,7 @@ class _C11Codegen:
         self._refill_id = 0
         self._refill_preamble_done = False
         self._fn_protos: List[str] = []
+        self._uses_simd_clones = False
         self._fn_defs: List[str] = []
 
         # Per-function / per-closure generation state
@@ -3465,6 +3467,8 @@ class _C11Codegen:
         if self._zc20_phase_protos:
             lines.extend(self._zc20_phase_protos)
             lines.append("")
+        if self._uses_simd_clones:
+            lines.extend(SIMD_PREAMBLE)
         if self._fn_protos:
             lines.extend(self._fn_protos)
             lines.append("")
@@ -4988,8 +4992,41 @@ class _C11Codegen:
             combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
-            fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            trip = self._simd_clone_trip(fdef, param_vbs, use_inline)
+            if trip is not None:
+                self._uses_simd_clones = True
+                fn_def_c = clone_definitions(
+                    ret_c, f"zc_fn_{_mangle_ident(fdef.name)}", c_params, self._stmts, trip
+                )
+            else:
+                fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
             self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+
+    def _simd_clone_trip(
+        self, fdef: FnDef, param_vbs: List["_VarBinding"], use_inline: bool
+    ) -> Optional[str]:
+        """C length of the loop that earns `fdef` an AVX2 copy, or None."""
+        if (
+            self.lib_mode
+            or self.backend != "c11"
+            or self._cur_is_recursive
+            or fdef.name == "main"
+            or fdef.extern_abi is not None
+            or fdef.name in self._first_class_fns
+        ):
+            return None
+        found = loop_length_param(fdef)
+        if found is None:
+            return None
+        name, is_len = found
+        for vb in param_vbs:
+            if vb.zc_name != name:
+                continue
+            if is_len and isinstance(vb.ty, SliceTy) and vb.slice_c_type is not None:
+                return f"{vb.c_name}.len"
+            if not is_len and isinstance(vb.ty, PrimTy) and not vb.is_pointer_param:
+                return vb.c_name
+        return None
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:

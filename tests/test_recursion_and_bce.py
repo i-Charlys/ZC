@@ -48,6 +48,13 @@ def _check_zc(
     return _run(ZC_BIN + [str(f), "--check-only", "--strict-syntax"] + (extra or []))
 
 
+def _definition_start(c_code: str, sig: str) -> int:
+    """Where the code of function `sig` (`zc_fn_name(`) is defined. A function
+    with an AVX2 copy keeps it in `name__body`; otherwise it follows the prototype."""
+    body = c_code.find(sig[:-1] + "__body(")
+    return body if body >= 0 else c_code.find(sig, c_code.find(sig) + 1)
+
+
 def _compile_and_run_zc(
     src: str,
     tmp: Path,
@@ -450,8 +457,7 @@ fn main() -> i64 {
     assert "const int64_t zc_sl_a_" in ctxt
     assert "ZC_ASSUME(" in ctxt
     # Verify matmul has NO `else` byte-memcpy fallback (guaranteed-typed slice params!)
-    idx = ctxt.find("zc_fn_matmul(")
-    idx = ctxt.find("zc_fn_matmul(", idx + 1)
+    idx = _definition_start(ctxt, "zc_fn_matmul(")
     end = ctxt.find("\n}\n", idx)
     mm_body = ctxt[idx:end]
     assert "memcpy(" not in mm_body, f"matmul unexpectedly kept byte memcpy fallback:\n{mm_body}"
@@ -486,8 +492,7 @@ fn main() -> i64 {
     r_va, c_va, _ = _compile_and_run_zc(va_src, tmp, "va_slice_safe", opt="O3", sanitize="ubsan")
     assert r_va.returncode == 0, f"VarArray slice safety failed: rc={r_va.returncode}\n{r_va.stderr}"
     va_c = c_va.read_text(encoding="utf-8")
-    idx_s = va_c.find("zc_fn_sum_slice(")
-    idx_s = va_c.find("zc_fn_sum_slice(", idx_s + 1)
+    idx_s = _definition_start(va_c, "zc_fn_sum_slice(")
     end_s = va_c.find("\n}\n", idx_s)
     assert "!= NULL" in va_c[idx_s:end_s], "VarArray-backed slice param MUST retain alignment guard!"
     print("[PASS] GCC <-> LLVM parity (`ZC_RESTRICT` function hoisting, `ZC_ASSUME`, guaranteed-typed elision, VarArray safety)")
@@ -548,8 +553,7 @@ fn main() -> i64 {
     r_pos, c_pos, _ = _compile_and_run_zc(pos_src, tmp, "subind_pos", opt="O3", sanitize="ubsan")
     assert r_pos.returncode == 0, f"clean 2x Lomuto failed: rc={r_pos.returncode}\n{r_pos.stderr}"
     pos_c = c_pos.read_text(encoding="utf-8")
-    i0 = pos_c.find("zc_fn_part_2x(")
-    i0 = pos_c.find("zc_fn_part_2x(", i0 + 1)
+    i0 = _definition_start(pos_c, "zc_fn_part_2x(")
     i1 = pos_c.find("\n}\n", i0)
     part_body = pos_c[i0:i1]
     assert "zc_rt_check_idx(" not in part_body, f"clean 2x Lomuto unexpectedly emitted check_idx:\n{part_body}"
@@ -631,8 +635,7 @@ fn main() -> i64 {
     for stem, neg_src, fn_sig in neg_cases:
         r_neg, c_neg, _ = _compile_and_run_zc(neg_src, tmp, stem, opt="O3", sanitize="ubsan")
         neg_c = c_neg.read_text(encoding="utf-8")
-        j0 = neg_c.find(fn_sig)
-        j0 = neg_c.find(fn_sig, j0 + 1)
+        j0 = _definition_start(neg_c, fn_sig)
         j1 = neg_c.find("\n}\n", j0)
         neg_body = neg_c[j0:j1]
         assert "zc_rt_check_idx(" in neg_body, f"{stem} MUST retain zc_rt_check_idx!\n{neg_body}"
