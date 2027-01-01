@@ -203,6 +203,22 @@ fn main() -> i32 { i32(sneaky()) }
         self.assertIn("E5205", res.stderr)
         self.traps(code, "ensures")
 
+    def test_ram_budget_counts_nested_arrays(self) -> None:
+        self.rejected("""
+#[ram_budget(1024)]
+fn leaky(c: bool) -> i64 {
+    if c {
+        big := [0u8; 65536]
+        return i64(big[0])
+    }
+    0i64
+}
+fn main() -> i32 { i32(leaky(true)) }
+""", "E5601")
+
+    def test_misspelt_guarantee_is_rejected(self) -> None:
+        self.rejected("#[ram_budgt(64)]\nfn f() -> i64 { 0i64 }\nfn main() -> i32 { i32(f()) }\n", "E5302")
+
 
 if __name__ == "__main__":
     unittest.main()

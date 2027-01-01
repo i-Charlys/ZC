@@ -1070,6 +1070,13 @@ class _BranchGuardState:
 _LINK_SECTION_RE = re.compile(r"^[A-Za-z0-9_.$@-]+$")
 
 
+# Attributes that promise or restrict something, and every other attribute the compiler reads.
+_CHECKED_ATTRS = ("caps", "deterministic", "sandbox", "ram_budget", "aara", "may_not_end")
+_KNOWN_ATTRS = frozenset(_CHECKED_ATTRS) | {
+    "gpu_kernel", "link_section", "memo", "memo_ring", "storage", "task", "weak", "wire",
+    "no_fuse", "repr", "inline", "noinline", "always_inline", "pymodule", "no_mangle", "must_use", "derive",
+}
+
 class TypeChecker:
     """Bidirectional type checker and static validator for ZcLang."""
 
@@ -11299,9 +11306,9 @@ class TypeChecker:
             if not isinstance(item, (FnDef, PhaseDef)):
                 continue
             for attr in item.attrs:
-                if attr.name not in ("caps", "deterministic"):
-                    # A misspelt restriction must not be silently ignored.
-                    close = get_close_matches(attr.name, ("caps", "deterministic"), n=1, cutoff=0.75)
+                if attr.name not in _KNOWN_ATTRS:
+                    # A misspelt restriction or guarantee must not be silently ignored.
+                    close = get_close_matches(attr.name, _CHECKED_ATTRS, n=1, cutoff=0.75)
                     if close:
                         self.errors.error(
                             code="E5302",
