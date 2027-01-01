@@ -1308,7 +1308,7 @@ def build_project(
     cache_hits = 0
     compiled_units = 0
     compiled_objs: List[Path] = []
-    unit_keys: List[Tuple[str, str]] = []
+    unit_keys: List[Tuple[str, str, bool]] = []
     raw_extra_objs: List[Path] = []
 
     # 1. Compile generated ZC C11 unit (cached by SHA-256)
@@ -1655,6 +1655,7 @@ class _DiscoveredTest:
     zc_file: Path
     harness_fn: Optional[str]  # None => run file's `fn main`; str => synthesize harness calling `harness_fn()`
     harness_ret_type: str = "i32"
+    seeded: bool = False
 
 
 @dataclass(frozen=True)
@@ -1666,28 +1667,40 @@ class TestOutcome:
     detail: str = ""
 
 
-def _is_test_fn(item: TopItem) -> Optional[Tuple[str, str]]:
-    """Return `(fn_name, ret_type_name)` if `item` is a zero-arg `fn test_*()` function."""
+def _is_seeded_test_fn(item: FnDef) -> bool:
+    """`fn test_*(seed: u64)`: run once per seed (idea from Blood, MIT)."""
+    return (
+        len(item.params) == 1
+        and isinstance(item.params[0].type_expr, PrimType)
+        and item.params[0].type_expr.name == "u64"
+    )
+
+
+def _is_test_fn(item: TopItem) -> Optional[Tuple[str, str, bool]]:
+    """Return `(fn_name, ret_type_name, seeded)` for a `fn test_*()` or `fn test_*(seed: u64)`."""
     if not isinstance(item, FnDef):
         return None
     if not item.name.startswith("test_"):
         return None
-    if item.is_comptime or item.generic_params or item.params:
+    if item.is_comptime or item.generic_params:
+        return None
+    seeded = _is_seeded_test_fn(item)
+    if item.params and not seeded:
         return None
     if item.return_type is None:
-        return item.name, "unit"
+        return item.name, "unit", seeded
     if isinstance(item.return_type, PrimType) and item.return_type.name in ("i32", "i64", "unit"):
-        return item.name, item.return_type.name
+        return item.name, item.return_type.name, seeded
     return None
 
 
 def _collect_test_fns_and_main(
     parsed: Program, target_info: TargetInfo
-) -> Tuple[bool, List[Tuple[str, str]]]:
+) -> Tuple[bool, List[Tuple[str, str, bool]]]:
     """Collect `(has_main, test_fns)` from top-level items, evaluating file-local `comptime if` blocks."""
     evaluator = ComptimeEvaluator(target_info)
     has_main = False
-    test_fns: List[Tuple[str, str]] = []
+    test_fns: List[Tuple[str, str, bool]] = []
 
     def _walk(items: Sequence[TopItem]) -> None:
         nonlocal has_main
@@ -1756,7 +1769,7 @@ def _discover_project_tests(
                 discovered.append(_DiscoveredTest(name=rel_sf, zc_file=sf, harness_fn=None))
             continue
         _has_main, src_test_fns = _collect_test_fns_and_main(parsed, target_info)
-        for fn_name, ret_ty in src_test_fns:
+        for fn_name, ret_ty, seeded in src_test_fns:
             tname = f"{rel_sf}::{fn_name}"
             if filter_substr is None or filter_substr in tname:
                 discovered.append(
@@ -1765,6 +1778,7 @@ def _discover_project_tests(
                         zc_file=sf,
                         harness_fn=fn_name,
                         harness_ret_type=ret_ty,
+                        seeded=seeded,
                     )
                 )
 
@@ -1775,7 +1789,7 @@ def _discover_project_tests(
             rtf = tf.resolve()
             rel_tf = _rel_display(rtf, project_root)
             has_main = False
-            test_fns: List[Tuple[str, str]] = []
+            test_fns = []
             try:
                 tf_parsed = parse_source(rtf.read_text(encoding="utf-8"), filename=str(rtf))
                 has_main, test_fns = _collect_test_fns_and_main(tf_parsed, target_info)
@@ -1787,7 +1801,7 @@ def _discover_project_tests(
                 if filter_substr is None or filter_substr in rel_tf:
                     discovered.append(_DiscoveredTest(name=rel_tf, zc_file=rtf, harness_fn=None))
             else:
-                for fn_name, ret_ty in test_fns:
+                for fn_name, ret_ty, seeded in test_fns:
                     tname = f"{rel_tf}::{fn_name}"
                     if filter_substr is None or filter_substr in tname:
                         discovered.append(
@@ -1796,35 +1810,53 @@ def _discover_project_tests(
                                 zc_file=rtf,
                                 harness_fn=fn_name,
                                 harness_ret_type=ret_ty,
+                                seeded=seeded,
                             )
                         )
 
     return discovered
 
 
+# Appended to a seeded test's C unit: the harness reads the seed at run time, so
+# one compiled binary serves every seed.
+_TEST_SEED_C = """
+#include <stdlib.h>
+uint64_t zc_test_seed(void);
+uint64_t zc_test_seed(void) {
+    const char *s = getenv("ZC_TEST_SEED");
+    return s ? (uint64_t)strtoull(s, NULL, 10) : 0u;
+}
+"""
+
+DEFAULT_TEST_SEEDS = range(0, 8)
+
+
 def _inject_test_harness_main(
-    prog: Program, fn_name: str, ret_ty: str, *, module_filename: str
+    prog: Program, fn_name: str, ret_ty: str, *, module_filename: str, seeded: bool = False
 ) -> Program:
     """Replace any existing `fn main` in `prog` with a zero-malloc harness calling `fn_name()`.
 
     Normalizes non-zero return values so multiples of 256 (or 64-bit values) cannot wrap to POSIX exit code 0.
     """
+    arg = "zc_test_seed()" if seeded else ""
     if ret_ty == "i32":
         harness_src = (
             "fn main() -> i32 {\n"
-            f"    let _zc_rc: i32 = {fn_name}();\n"
+            f"    let _zc_rc: i32 = {fn_name}({arg});\n"
             "    if _zc_rc == 0i32 { 0i32 } else { if (_zc_rc % 256i32) == 0i32 { 1i32 } else { _zc_rc } }\n"
             "}\n"
         )
     elif ret_ty == "i64":
         harness_src = (
             "fn main() -> i32 {\n"
-            f"    let _zc_rc: i64 = {fn_name}();\n"
+            f"    let _zc_rc: i64 = {fn_name}({arg});\n"
             "    if _zc_rc == 0i64 { 0i32 } else { 1i32 }\n"
             "}\n"
         )
     else:
-        harness_src = f"fn main() -> i32 {{ {fn_name}(); 0i32 }}\n"
+        harness_src = f"fn main() -> i32 {{ {fn_name}({arg}); 0i32 }}\n"
+    if seeded:
+        harness_src = 'extern "C" {\n    fn zc_test_seed() -> u64\n}\n' + harness_src
 
     harness_prog = parse_source(harness_src, filename=module_filename)
     filtered_items = [
@@ -1859,6 +1891,7 @@ def _run_single_discovered_test(
     sanitize: str,
     cimport_pre: bool,
     strict_syntax: bool = False,
+    seeds: Sequence[int] = DEFAULT_TEST_SEEDS,
 ) -> TestOutcome:
     t0 = time.monotonic()
     compiler = cc_prefix[0]
@@ -1897,6 +1930,7 @@ def _run_single_discovered_test(
                 test.harness_fn,
                 test.harness_ret_type,
                 module_filename=str(test.zc_file),
+                seeded=test.seeded,
             )
 
         prog = monomorphize_program(prog)
@@ -1938,6 +1972,9 @@ def _run_single_discovered_test(
             phase_report=phase_rep,
             ram_budget_rep=ram_budget_rep_t,
         )
+
+        if test.seeded:
+            c_code += _TEST_SEED_C
 
         manifest_c_sources: List[str] = []
         for rel_cs in manifest.c_sources_for_os(target_info.os):
@@ -2084,18 +2121,27 @@ def _run_single_discovered_test(
                     message=f"C11 linker `{compiler}` failed (rc={l_proc.returncode}):\n{err_msg}",
                     exit_code=EXIT_C11_BACKEND,
                 )
-            r_proc = subprocess.run(
-                [str(exe_path)],
-                cwd=project_root,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            failed_seed: Optional[int] = None
+            for seed in seeds if test.seeded else (None,):
+                env = None if seed is None else {**os.environ, "ZC_TEST_SEED": str(seed)}
+                r_proc = subprocess.run(
+                    [str(exe_path)],
+                    cwd=project_root,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if r_proc.returncode != 0:
+                    failed_seed = seed
+                    break
             dt = time.monotonic() - t0
             if r_proc.returncode == 0:
                 return TestOutcome(name=test.name, passed=True, duration_s=dt, aara_status=aara_status)
             out_detail = "\n".join(s for s in (r_proc.stdout.strip(), r_proc.stderr.strip()) if s)
             detail = f"exit code {r_proc.returncode}" + (f"\n{out_detail}" if out_detail else "")
+            if failed_seed is not None:
+                detail += f"\nfailed with seed {failed_seed}; replay: zc test --filter {test.name} --seed {failed_seed}"
             return TestOutcome(
                 name=test.name,
                 passed=False,
@@ -2142,6 +2188,7 @@ def test_project(
     target_arch: str = "auto",
     cimport_preprocess_override: Optional[bool] = None,
     strict_syntax_override: Optional[bool] = None,
+    seeds: Sequence[int] = DEFAULT_TEST_SEEDS,
     stream: TextIO = sys.stdout,
 ) -> Tuple[int, List[TestOutcome]]:
     """Discover and run all project tests (`tests/*.zc` and `src/*.zc` `fn test_*()`)."""
@@ -2199,6 +2246,7 @@ def test_project(
             sanitize=sanitize,
             cimport_pre=cimport_pre,
             strict_syntax=strict_syntax,
+            seeds=seeds,
         )
         outcomes.append(outcome)
         status = "PASS" if outcome.passed else "FAIL"
@@ -2464,6 +2512,22 @@ def cmd_run(argv: Sequence[str], *, prog: str = "zc") -> int:
     return proc.returncode
 
 
+def _parse_seed(text: str) -> int:
+    value = int(text, 10)
+    if not 0 <= value < 2**64:
+        raise argparse.ArgumentTypeError("seed must fit in u64")
+    return value
+
+
+def _parse_seed_range(text: str) -> range:
+    start_s, sep, count_s = text.rpartition(":")
+    start = _parse_seed(start_s) if sep else 0
+    count = int(count_s, 10)
+    if count < 1 or start + count > 2**64:
+        raise argparse.ArgumentTypeError("expected [START:]COUNT with COUNT >= 1")
+    return range(start, start + count)
+
+
 def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser = argparse.ArgumentParser(
         prog=f"{prog} test",
@@ -2471,6 +2535,15 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
     )
     _add_common_build_flags(parser, allow_lib=False)
     parser.add_argument("--filter", default=None, help="Run only tests whose name contains this substring")
+    seed_group = parser.add_mutually_exclusive_group()
+    seed_group.add_argument("--seed", type=_parse_seed, default=None, help="Run seeded tests with this one seed")
+    seed_group.add_argument(
+        "--seeds",
+        type=_parse_seed_range,
+        default=None,
+        metavar="[START:]COUNT",
+        help="Seeds for `fn test_*(seed: u64)` (default: 0:8)",
+    )
     try:
         ns = parser.parse_args(list(argv))
     except SystemExit as exc:
@@ -2497,6 +2570,7 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
             target_arch=ns.target_arch,
             cimport_preprocess_override=ns.cimport_preprocess,
             strict_syntax_override=ns.strict_syntax,
+            seeds=(ns.seed,) if ns.seed is not None else (ns.seeds or DEFAULT_TEST_SEEDS),
         )
         return rc
     except ZcError as err:

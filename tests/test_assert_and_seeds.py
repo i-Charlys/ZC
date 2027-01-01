@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Tests for the `assert` builtin."""
+"""Tests for the `assert` builtin and seeded `fn test_*(seed: u64)` in `zc test`."""
 
 from __future__ import annotations
 
@@ -69,5 +69,47 @@ fn main() -> i32 {
     print("[PASS] assert: operand values, source location, single evaluation, user override")
 
 
+def test_seeded() -> None:
+    src = """import "std/rand"
+
+fn test_fails_on_five(seed: u64) {
+    assert(seed != 5u64)
+}
+
+fn test_rand_is_reproducible(seed: u64) {
+    a := rand_seeded(seed)
+    b := rand_seeded(seed)
+    assert(rand_next(&a) == rand_next(&b))
+    assert(rand_below(&a, 10u64) < 10u64)
+}
+
+fn test_splitmix_reference(seed: u64) {
+    r := rand_seeded(seed - seed)
+    assert(rand_next(&r) == 0xE220A8397B1DCDAFu64)
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        d = pathlib.Path(td)
+        r = run_zc(["init", "p"], d)
+        assert r.returncode == 0, r.stderr
+        proj = d / "p"
+        (proj / "tests" / "prop_test.zc").write_text(src, encoding="utf-8")
+
+        r = run_zc(["test"], proj)
+        assert r.returncode == 1, r.stdout + r.stderr
+        assert "failed with seed 5; replay: zc test --filter tests/prop_test.zc::test_fails_on_five --seed 5" in r.stdout, r.stdout
+        assert "test_rand_is_reproducible ... PASS" in r.stdout, r.stdout
+        assert "test_splitmix_reference ... PASS" in r.stdout, r.stdout
+
+        r = run_zc(["test", "--filter", "five", "--seed", "4"], proj)
+        assert r.returncode == 0, r.stdout + r.stderr
+        r = run_zc(["test", "--filter", "five", "--seeds", "6:10"], proj)
+        assert r.returncode == 0, r.stdout + r.stderr
+        r = run_zc(["test", "--filter", "five", "--seeds", "0"], proj)
+        assert r.returncode != 0, r.stdout
+    print("[PASS] zc test: seeded tests, failing seed report, --seed / --seeds")
+
+
 if __name__ == "__main__":
     test_assert()
+    test_seeded()

@@ -404,15 +404,23 @@ fn peek(p: const *u8) -> u8 {
 
 ---
 
-### 7.1 `assert`
+### 7.1 `assert` & Seeded Tests
 
 ```zc
-fn check_ring(head: u32, cap: u32) {
-    assert(head < cap, "head out of range")
+import "std/rand"
+
+fn page_count(rows: u64) -> u64 { (rows + 24u64) / 25u64 }
+
+fn test_pages_fit(seed: u64) {
+    rng := rand_seeded(seed)
+    rows := rand_below(&rng, 1000u64)
+    assert(page_count(rows) * 25u64 >= rows, "every row has a page")
 }
 ```
 
-`assert(cond)` / `assert(cond, "message")` is always checked. On failure it prints `file:line:col` and aborts; when `cond` compares two scalars of the same type, both values are printed too. Each side is evaluated once. Defining your own `fn assert` replaces the builtin. The operand report is an idea from [Blood](https://github.com/anomalyco/blood) (MIT), written from scratch for ZC.
+- `assert(cond)` / `assert(cond, "message")` is always checked. On failure it prints `file:line:col` and aborts; when `cond` compares two scalars of the same type, both values are printed too. Each side is evaluated once. Defining your own `fn assert` replaces the builtin.
+- `zc test` runs `fn test_*(seed: u64)` once per seed (default `0..8`) and reports the first failing one with the command that replays it. `--seed N` runs one seed, `--seeds [START:]COUNT` runs a range. `std/rand` turns a seed into a reproducible sequence (`rand_next`, `rand_below`).
+- Both ideas come from [Blood](https://github.com/anomalyco/blood) (MIT); the implementation here is written from scratch for ZC.
 
 ---
 
