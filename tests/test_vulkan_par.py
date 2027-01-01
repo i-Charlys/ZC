@@ -129,7 +129,8 @@ def build(work: pathlib.Path, name: str, source: str, *, vulkan: bool):
     src = work / f"{name}.zc"
     src.write_text(source, encoding="utf-8")
     out = work / (f"{name}.vk" if vulkan else f"{name}.cpu")
-    extra = ["--vulkan", "--emit-c", work / f"{name}.c"] if vulkan else []
+    # The CPU reference runs rows one by one (`zclang/lanes.py` off).
+    extra = ["--vulkan", "--emit-c", work / f"{name}.c"] if vulkan else ["--cflag=-DZC_NO_LANES"]
     proc = run([*ZC, src, "-o", out, *extra])
     if proc.returncode != 0:
         raise AssertionError(f"{name}: build failed\n{proc.stdout}{proc.stderr}")

@@ -356,7 +356,7 @@ fn main() -> i32 {
     )
 
     # `par for` worker inherits proven disjointness -> ZERO `zc_rt_disjoint_ranges` inside worker!
-    m_pf = re.search(r"static ZC_RT_UNUSED void zc_par_for_fn_\d+\b.*?^\}", c_code, flags=re.MULTILINE | re.DOTALL)
+    m_pf = re.search(r"static (?:ZC_RT_UNUSED|ZC_LANES_FN(?: ZC_LANES_LIGHT)?) void zc_par_for_fn_\d+\b.*?^\}", c_code, flags=re.MULTILINE | re.DOTALL)
     assert m_pf is not None
     pf_body = m_pf.group(0)
     assert "zc_rt_disjoint_ranges" not in pf_body, f"unexpected runtime disjoint check in par for worker:\n{pf_body}"

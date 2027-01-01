@@ -84,6 +84,7 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.errors import SourceSpan, ZcError
+from zclang.lanes import PREAMBLE as LANES_PREAMBLE, lanes_prefix
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
     FbipArmDecision,
@@ -718,6 +719,7 @@ class _C11Codegen:
         self._emit_gpu = emit_gpu
         self._vulkan = vulkan
         self._uses_vk_runtime = False
+        self._uses_lanes = False
         self._last_gpu_bundle: Optional[Any] = None
         self._gpu_bundles_sink = gpu_bundles_sink
         self.uses_gpu_runtime = bool(getattr(tc, "gpu_loops", None))
@@ -3519,6 +3521,8 @@ class _C11Codegen:
 
         if self._par_loop_defs or self._zc20_needs_par_preamble:
             lines.extend(self._par_loop_preamble_lines())
+            if self._uses_lanes:
+                lines.append(LANES_PREAMBLE)
             if self._par_loop_defs:
                 lines.extend(self._par_loop_defs)
             lines.append("")
@@ -19025,6 +19029,22 @@ class _C11Codegen:
                 )
             )
 
+    def _emit_lanes_prefix(self, stmt: ParForStmt, idx_ty: Type, captures: List[Tuple[str, Any]]) -> str:
+        """Groups of rows at once at the head of a range function (`zclang/lanes.py`).
+        Returns the attributes the function gets."""
+        if stmt.inclusive:
+            return "ZC_RT_UNUSED "
+        bound = [(name, self._lookup_var(name)) for name, _vb in captures]
+        if any(vb is None for _name, vb in bound):
+            return "ZC_RT_UNUSED "
+        found = lanes_prefix(stmt, self.tc, idx_ty, bound)
+        if found is None:
+            return "ZC_RT_UNUSED "
+        lines, long_body = found
+        self._uses_lanes = True
+        self._stmts.extend(lines)
+        return "ZC_LANES_FN ZC_LANES_LIGHT " if long_body else "ZC_LANES_FN "
+
     def _emit_par_for_stmt(self, stmt: ParForStmt) -> None:
         if stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
             self._emit_gpu_par_for_stmt(stmt)
@@ -19142,6 +19162,8 @@ class _C11Codegen:
                 pair_w = (wvb1.c_name, wvb2.c_name) if wvb1.c_name < wvb2.c_name else (wvb2.c_name, wvb1.c_name)
                 self._guard_state.disjoint_pairs.add(pair_w)
 
+        lanes_attr = self._emit_lanes_prefix(stmt, idx_ty, captures)
+
         # Emit chunk loop through `_emit_for_stmt` so Farkas BCE, SIMD BCE, and `ZC_RESTRICT`
         # hoisting automatically eliminate per-iteration bounds checks inside parallel workers!
         lo_bound_c = "zc_lo"
@@ -19175,7 +19197,7 @@ class _C11Codegen:
             self.tc.expr_types.pop(id(hi_ident), None)
 
         self._par_loop_defs.append(
-            f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
+            f"static {lanes_attr}void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
             + "\n".join(self._stmts)
             + "\n}"
         )
@@ -20568,6 +20590,7 @@ class _C11Codegen:
         self._unpack_par_loop_captures(captures, include_env=include_env)
         # Lower the body as an ordinary `for` over [lo, hi), as `par for` does, so that
         # nothing in it (a trailing `if`, a `defer`) is treated differently.
+        lanes_attr = self._emit_lanes_prefix(stmt, idx_ty, captures)
         lo_c = self._fresh_tmp("gpu_lo_t")
         hi_c = self._fresh_tmp("gpu_hi_t")
         self._emit_line(f"{idx_c_ty} {lo_c} = ({idx_c_ty})zc_lo;")
@@ -20587,7 +20610,7 @@ class _C11Codegen:
             self.tc.expr_types.pop(id(hi_ident), None)
 
         self._par_loop_defs.append(
-            f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
+            f"static {lanes_attr}void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
             + "\n".join(self._stmts)
             + "\n}"
         )
