@@ -12767,11 +12767,19 @@ class _C11Codegen:
                 )
             return False
 
-        if not _check_pure_rhs(rhs) or not (has_hoisted_idx and has_i64_mul and uses_iv):
+        if not _check_pure_rhs(rhs) or not (has_hoisted_idx and uses_iv):
             return False
 
         iv_vb = self._lookup_var(stmt.var)
         if iv_vb is None or iv_vb.c_name != c_var:
+            return False
+
+        if acc_vb.ty == I64_TY:
+            factors = self._bounded_sum_factors(rhs, acc_name, stmt.var)
+            if factors is not None:
+                self._emit_bounded_i64_sum(factors, acc_vb, is_sub, idx_c_ty, c_var, start_tmp, end_tmp)
+                return True
+        if not has_i64_mul:
             return False
 
         lit_macro = "INT64_C" if eff_var_ty == I64_TY else "UINT64_C"
@@ -12827,6 +12835,90 @@ class _C11Codegen:
         self._indent -= 1
         self._emit_line("}")
         return True
+
+    def _bounded_sum_factors(self, rhs: Expr, acc_name: str, iv: str) -> Optional[List[Expr]]:
+        """`x` or `x * y`, where each factor is an array element, a loop-invariant or a literal."""
+
+        def _factor(e: Expr) -> bool:
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                return e.name not in (acc_name, iv)
+            if isinstance(e, IndexExpr):
+                return isinstance(e.target, IdentExpr) and isinstance(e.index, IdentExpr) and e.index.name == iv
+            # not casts: a sum of widened narrow values is often proven not to overflow already
+            return False
+
+        parts = [rhs.left, rhs.right] if isinstance(rhs, BinExpr) and rhs.op == "*" else [rhs]
+        if all(_factor(p) and self.tc.type_of(p) == I64_TY for p in parts):
+            return parts
+        return None
+
+    def _emit_bounded_i64_sum(
+        self,
+        factors: List[Expr],
+        acc_vb: "_VarBinding",
+        is_sub: bool,
+        idx_c_ty: str,
+        c_var: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> None:
+        """Checked signed reduction that stays vectorizable.
+
+        Each block is summed with wrapping arithmetic while OR-ing `x ^ (x + x)` over each
+        factor, whose highest set bit bounds the largest magnitude. If the largest possible partial sum of the block still fits in i64, no
+        term of the source loop could have trapped and the wrapped total is the exact one.
+        Otherwise the block is redone term by term, trapping where the source loop would:
+        the loop has no other effect, so redoing it is unobservable.
+        """
+        acc = acc_vb.c_name
+        blk = self._fresh_tmp("blk")
+        stop = self._fresh_tmp("stop")
+        total = self._fresh_tmp("sum")
+        mags = [self._fresh_tmp(f"mag{k}") for k in range(len(factors))]
+        vals = [self._fresh_tmp(f"val{k}") for k in range(len(factors))]
+        self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+        self._emit_line(f"while ({c_var} < {end_tmp}) {{")
+        self._indent += 1
+        self._emit_line(f"{idx_c_ty} {blk} = {c_var};")
+        self._emit_line(
+            f"{idx_c_ty} {stop} = ((uint64_t){end_tmp} - (uint64_t){c_var} > UINT64_C(1024)) "
+            f"? ({idx_c_ty})({c_var} + 1024) : {end_tmp};"
+        )
+        self._emit_line(f"uint64_t {total} = UINT64_C(0);")
+        for m in mags:
+            self._emit_line(f"uint64_t {m} = UINT64_C(0);")
+        self._emit_line(f"for (; {c_var} < {stop}; ++{c_var}) {{")
+        self._indent += 1
+        for f, v, m in zip(factors, vals, mags):
+            self._emit_line(f"int64_t {v} = (int64_t)({self._emit_expr(f)});")
+            self._emit_line(f"{m} |= (uint64_t){v} ^ ((uint64_t){v} + (uint64_t){v});")
+        term = " * ".join(f"(uint64_t){v}" for v in vals)
+        self._emit_line(f"{total} += {term};")
+        self._indent -= 1
+        self._emit_line("}")
+        second = mags[1] if len(mags) > 1 else "UINT64_C(0)"
+        comb = "-" if is_sub else "+"
+        self._emit_line(
+            f"if (ZC_RT_LIKELY(zc_rt_i64_sum_fits({acc}, {mags[0]}, {second}, (uint64_t)({stop} - {blk})))) {{"
+        )
+        self._indent += 1
+        self._emit_line(f"{acc} = (int64_t)((uint64_t){acc} {comb} {total});")
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._emit_line(f"for ({c_var} = {blk}; {c_var} < {stop}; ++{c_var}) {{")
+        self._indent += 1
+        exact = [self._emit_expr(f) for f in factors]
+        e_term = self._emit_bin_c_expr("*", exact[0], exact[1], I64_TY) if len(exact) > 1 else exact[0]
+        self._emit_line(f"{acc} = {self._emit_bin_c_expr(comb, acc, e_term, I64_TY)};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
 
     def _analyze_sub_induction_var(self, body: Block, var_name: str) -> Optional[Tuple[int, int]]:
         """Detect a monotone 0/1-incrementing sub-induction variable inside a `for` loop body.

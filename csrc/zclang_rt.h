@@ -3373,6 +3373,29 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
  * 9B. Portable First-Class 256-Bit SIMD Value Types (AVX2 / Dual-NEON / C11)
  * ========================================================================= */
 
+/* True when `acc` plus or minus `n` products `x*y` cannot leave int64 at any step (n <= 1024).
+ * `bx` and `by` are the OR of `v ^ (v + v)` over each factor: no |v| exceeds the highest
+ * power of two in it (1 when it is zero, so a missing factor is passed as 0).
+ * Without 128-bit integers the caller takes its checked loop. */
+static inline uint64_t zc_rt_mag_bound(uint64_t bits) {
+    bits |= bits >> 1; bits |= bits >> 2; bits |= bits >> 4;
+    bits |= bits >> 8; bits |= bits >> 16; bits |= bits >> 32;
+    uint64_t top = bits - (bits >> 1);
+    return top ? top : 1u;
+}
+
+static inline int zc_rt_i64_sum_fits(int64_t acc, uint64_t bx, uint64_t by, uint64_t n) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 zc_u128;
+    zc_u128 term = (zc_u128)zc_rt_mag_bound(bx) * (zc_u128)zc_rt_mag_bound(by);
+    uint64_t mag = (uint64_t)(acc ^ (acc >> 63)) + 1u;
+    return term <= (zc_u128)INT64_MAX && term * n + mag <= (zc_u128)INT64_MAX;
+#else
+    (void)acc; (void)bx; (void)by; (void)n;
+    return 0;
+#endif
+}
+
 /* 64 trailing zeros for 0, so every input has an answer. */
 static inline uint32_t zc_rt_u64_trailing_zeros(uint64_t x) {
     if (x == 0u) return 64u;
