@@ -98,6 +98,66 @@ def _compile_zc(source: str, work: Path) -> subprocess.CompletedProcess[str]:
     return _zc(["--emit-lib", "--emit-c", str(work / "m.c"), str(work / "m.zc")])
 
 
+ARRAYS_C = r"""
+typedef unsigned int u32; typedef unsigned char u8;
+struct pt { int x, y; };
+struct box { struct pt a, b; char name[6]; u32 v[4]; };
+static u32 rot(u32 x, int n) { return (x << n) | (x >> (32 - n)); }
+static u32 mix(const u32 *in)
+{
+	u32 w[16];
+	u32 acc[4] = { 1, 2, 3 };
+	int i;
+	for (i = 0; i < 16; i++)
+		w[i] = in[i & 3] + i;
+	for (i = 0; i < (int)(sizeof(w) / sizeof(w[0])); i++)
+		acc[i & 3] ^= rot(w[i], (i & 7) + 1);
+	return acc[0] + 3 * acc[1] + 5 * acc[2] + 7 * acc[3];
+}
+unsigned long run(struct box *bx, u32 seed)
+{
+	char tag[] = "hey";
+	u32 in[4] = { seed, seed * 3, seed ^ 0xff, 7 };
+	const u32 *p = in;
+	const char *names[2] = { tag, bx->name };
+	struct pt tmp[2] = { 0 };
+	struct pt q;
+	int j = 0;
+	unsigned long h = mix(p);
+	q = bx->a;
+	bx->a = bx->b;
+	bx->b = q;
+	tmp[1] = bx->a;
+	bx->v[seed & 3] += tmp[1].x + tmp[0].y;
+	bx->name[j++] = tag[1];
+	in[j++] += 2;
+	h = h * 31 + bx->a.x + bx->a.y * 3 + bx->b.x * 5 + bx->v[seed & 3] + in[1] + names[0][0] + names[1][0] + sizeof(bx->v) + sizeof(tag) + *&in[2] + j;
+	return h;
+}
+"""
+
+ARRAYS_MAIN_C = r"""
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+struct pt { int x, y; };
+struct box { struct pt a, b; char name[6]; unsigned v[4]; };
+unsigned long run(struct box *bx, unsigned seed);
+int main(void) {
+	unsigned long h = 0;
+	srand(5);
+	for (int i = 0; i < 2000; i++) {
+		struct box b;
+		for (unsigned k = 0; k < sizeof b; k++) ((unsigned char *)&b)[k] = rand();
+		h = h * 20003 + run(&b, rand());
+		for (unsigned k = 0; k < sizeof b; k++) h = h * 31 + ((unsigned char *)&b)[k];
+	}
+	printf("%lx\n", h);
+	return 0;
+}
+"""
+
+
 class TestCFunctionPointers(unittest.TestCase):
     def test_call_outside_raw_is_rejected(self) -> None:
         with tempfile.TemporaryDirectory() as d:
@@ -393,6 +453,27 @@ class TestNative64Zc(unittest.TestCase):
                 exe = work / lib.replace(".c", "")
                 subprocess.run(
                     [CC, "-std=gnu11", "-O2", f"-I{REPO_ROOT / 'csrc'}", "-o", str(exe),
+                     str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
+                    capture_output=True, text=True, timeout=120, check=True,
+                )
+                out.append(subprocess.run([str(exe)], capture_output=True, text=True,
+                                          timeout=60, check=True).stdout)
+        self.assertEqual(out[0], out[1])
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_local_arrays_struct_copies_and_members(self) -> None:
+        src = ARRAYS_C
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(src), source=src), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "orig.c").write_text(src, encoding="utf-8")
+            (work / "main.c").write_text(ARRAYS_MAIN_C, encoding="utf-8")
+            out = []
+            for lib in ("orig.c", "m.c"):
+                exe = work / lib.replace(".c", "")
+                subprocess.run(
+                    [CC, "-std=gnu11", "-O2", "-fno-strict-aliasing", f"-I{REPO_ROOT / 'csrc'}", "-o", str(exe),
                      str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
                     capture_output=True, text=True, timeout=120, check=True,
                 )

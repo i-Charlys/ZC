@@ -60,6 +60,7 @@ class Ty:
     params: Tuple["Ty", ...] = ()
     ret: Optional["Ty"] = None
     volatile: bool = False  # what the pointer points at; ZC has no such type, only accesses
+    count: int = 0  # a local array of `count` such elements
 
     @property
     def is_int(self) -> bool:
@@ -240,6 +241,13 @@ _RAW_ONLY = r"\b(?:raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_pt
 _PLAIN_NAME_RE = re.compile(r"[A-Za-z_]\w*")
 
 
+def _has_side_effect(e: CExpr) -> bool:
+    return any(
+        isinstance(n, (CCall, CAssign, CStmtExpr)) or isinstance(n, CUnaryOp) and n.op in ("++", "--")
+        for n in _walk(e)
+    )
+
+
 def _ident(name: str) -> str:
     return name + "_" if name in _ZC_RESERVED else name
 
@@ -341,10 +349,16 @@ class _Fn:
             ty = self.ctype(e.target_type)
         else:
             named = e.expr
+            array = self.local_array(named)
+            if array is not None:
+                return array.count * self.size_of(CSizeof(expr=CIndex(base=named, index=CIntLit(value=0, raw="0"))))
             if isinstance(named, CIdent) and named.name not in self.scope:
                 g = self.tr.globals.get(named.name)
                 if g is not None and g.type.array_dims:
-                    raise ZC64Error(f"`sizeof` of an array is not supported yet (in `{self.fn.name}`)")
+                    var = self.tr.use_global(named.name)
+                    if not var.length:
+                        raise ZC64Error(f"`sizeof` of an array of unknown size in `{self.fn.name}`")
+                    return var.length * _INT_BITS[var.ty.base][0] // 8
             saved = list(self.pre)
             if isinstance(named, CMember):  # a whole array or struct member
                 _, struct_name, _ = self.member_base(named)
@@ -438,6 +452,10 @@ class _Fn:
         if isinstance(e, CIdent):
             if e.name in self.scope:
                 ty = self.scope[e.name]
+                if ty.count:  # decays to a pointer to its first element
+                    first = Ty(ty.base, ty.ptr + 1, False, ty.name)
+                    s = f"as_ptr({_ident(e.name)})"
+                    return (f"({s} as {first.zc()})" if ty.is_address else s), first, None
                 if e.name in self.struct_locals:  # the ZC name is a pointer to it
                     return f"raw_read({_ident(e.name)})", ty, None
                 return _ident(e.name), ty, None
@@ -470,6 +488,11 @@ class _Fn:
         if isinstance(e, CStmtExpr):
             return self.statement_expr(e)
         if isinstance(e, CIndex):
+            array = self.local_array(e.base)
+            if array is not None:
+                ty = replace(array, count=0)
+                read = self.slot(e)
+                return (f"({read} as {ty.zc()})" if ty.is_address else read), ty, None
             s, t = self.element(e.base, e.index)
             return self.load(s, t), t.deref(), None
         if isinstance(e, CMember):
@@ -647,6 +670,20 @@ class _Fn:
             return v, t2, lit
         raise ZC64Error(f"unary `{e.op}` is not supported in `{self.fn.name}`")
 
+    def evaluate_once(self, t: CExpr) -> CExpr:
+        """`a[i++] += v` reads and writes the same slot: compute it a single time."""
+        if isinstance(t, CIndex) and not _has_side_effect(t.base):
+            part = "index"
+        elif isinstance(t, CUnaryOp) and t.op == "*":
+            part = "operand"
+        else:
+            raise ZC64Error(f"side effect in the target of a compound assignment in `{self.fn.name}`")
+        s, ty, _ = self.expr(getattr(t, part))
+        name = self.tr.fresh("_at")
+        self.pre.append(f"{name} := {s}")
+        self.scope[name] = ty
+        return replace(t, **{part: CIdent(name=name)})
+
     def address_of(self, e: CExpr) -> Tuple[str, Ty, Optional[int]]:
         def pointer_to(t: Ty) -> Ty:
             if t.is_fnptr:
@@ -673,6 +710,8 @@ class _Fn:
 
     def assign(self, e: CAssign) -> str:
         """Queue the store in `self.pre`; return the expression that reads the target back."""
+        if e.op != "=" and _has_side_effect(e.target):
+            e = replace(e, target=self.evaluate_once(e.target))
         value: CExpr = e.value
         if e.op != "=":
             value = CBinOp(op=e.op[:-1], left=e.target, right=e.value)
@@ -692,6 +731,12 @@ class _Fn:
             else:
                 self.pre.append(f"{_ident(t.name)} = {v}")
             return read
+        if isinstance(t, CIndex) and self.local_array(t.base) is not None:
+            ty = replace(self.local_array(t.base), count=0)
+            v = self.value(value, ty)
+            target = self.slot(t)
+            self.pre.append(f"{target} = {f'({v}) as u64' if ty.is_address else v}")
+            return f"({target} as {ty.zc()})" if ty.is_address else target
         if isinstance(t, CUnaryOp) and t.op == "*":
             ptr, pty, _ = self.expr(t.operand)
         elif isinstance(t, CIndex):
@@ -699,8 +744,8 @@ class _Fn:
             ptr = s
         elif isinstance(t, CMember):
             ptr, field_ty, count = self.field_ptr(t)
-            if count is not None or field_ty.base == "struct" and not field_ty.ptr:
-                raise ZC64Error(f"assigning a whole struct or array member is not supported yet (in `{self.fn.name}`)")
+            if count is not None:
+                raise ZC64Error(f"assigning a whole array member is not supported (in `{self.fn.name}`)")
             if field_ty.is_address:
                 v = self.value(value, field_ty)
                 self.pre.append(f"raw_write({ptr}, ({v}) as u64)")
@@ -783,8 +828,6 @@ class _Fn:
             if ty.is_address:
                 return f"({ptr} as *{ty.zc()})", Ty(ty.base, ty.ptr + 1, ty.const, ty.name), None
             return ptr, Ty(ty.base, 1, ty.const, ty.name), None
-        if ty.base == "struct" and not ty.ptr:
-            raise ZC64Error(f"copying a struct member is not supported yet (in `{self.fn.name}`)")
         read = f"{'volatile' if ty.volatile and not ty.ptr else 'raw'}_read({ptr})"
         if ty.is_address:
             return f"({read} as {ty.zc()})", ty, None
@@ -863,6 +906,9 @@ class _Fn:
     def declare(self, st: CVarDecl) -> None:
         if st.is_static:
             raise ZC64Error(f"static local `{st.name}` in `{self.fn.name}` is not supported yet")
+        if st.type.array_dims:
+            self.declare_array(st)
+            return
         if st.type.kind == "struct" and not st.type.name and st.type.inline_fields:
             ty = self.tr.anonymous_struct(st.type, st.span.line)
         else:
@@ -880,6 +926,60 @@ class _Fn:
         self.flush()
         self.scope[st.name] = ty
         self.emit(f"{name}: {ty.zc()} := {init}")
+
+    def declare_array(self, st: CVarDecl) -> None:
+        dims = st.type.array_dims
+        if len(dims) != 1:
+            raise ZC64Error(f"multi-dimensional arrays are not supported yet (`{st.name}`)")
+        elem = self.ctype(replace(st.type, array_dims=()))
+        name = _ident(st.name)
+        items: List[CExpr] = []
+        if isinstance(st.init, CStrLit):
+            items = [CIntLit(value=b, raw=str(b)) for b in list(st.init.value.encode("latin-1")) + [0]]
+        elif isinstance(st.init, CInitList):
+            if any(st.init.designators):
+                raise ZC64Error(f"designated initializers are not supported yet (`{st.name}`)")
+            items = list(st.init.items)
+        elif st.init is not None:
+            raise ZC64Error(f"array `{st.name}` needs a brace initializer")
+        count = dims[0] if isinstance(dims[0], int) else len(items) if dims[0] is None else 0
+        if not count:
+            raise ZC64Error(f"array `{st.name}` needs a constant size")
+        if elem.base == "struct" and not elem.ptr:
+            if any(not (isinstance(i, CIntLit) and i.value == 0) for i in items):
+                raise ZC64Error(f"initialized struct arrays are not supported yet (`{st.name}`)")
+            agg = self.tr.aggregate(elem.name)
+            if agg.align > 8:
+                raise ZC64Error(f"local array `{st.name}` needs more than 8-byte alignment: not supported yet")
+            words = max((agg.size * count + 7) // 8, 1)
+            self.scope[st.name] = Ty("struct", 1, False, elem.name)
+            self.emit(f"{name}_mem: u64[{words}] := [0u64; {words}]")
+            self.emit(f"{name} := as_ptr({name}_mem) as *{elem.name}")
+            return
+        stored = U64 if elem.is_address else elem
+        zero = "false" if stored.base == "bool" else _lit(0, stored)
+        values = []
+        for item in items[:count]:
+            v = self.value(item, elem)
+            values.append(f"({v}) as u64" if elem.is_address else v)
+        self.flush()
+        self.scope[st.name] = replace(elem, count=count)
+        if all(v == zero for v in values):
+            init = f"[{zero}; {count}]"
+        else:
+            init = "[" + ", ".join(values + [zero] * (count - len(values))) + "]"
+        self.emit(f"{name}: [{stored.zc()}; {count}] := {init}")
+
+    def local_array(self, e: CExpr) -> Optional[Ty]:
+        if isinstance(e, CIdent) and e.name in self.scope and self.scope[e.name].count:
+            return self.scope[e.name]
+        return None
+
+    def slot(self, e: CIndex) -> str:
+        """`a[i]` on a local array, which ZC bounds-checks."""
+        i, it, lit = self.expr(e.index)
+        index = f"{lit}usize" if lit is not None and lit >= 0 else f"usize({i})"
+        return f"{_ident(e.base.name)}[{index}]"
 
     def declare_struct(self, st: CVarDecl, ty: Ty) -> None:
         struct_fields = self.tr.struct_fields(ty.name)
@@ -1499,13 +1599,16 @@ class Translator:
                 raise ZC64Error(f"the initializer of global `{name}` is not supported yet")
             length = ct.array_dims[0] if isinstance(ct.array_dims[0], int) else None
             if length is None:
-                if not items:
+                if items:
+                    length = len(items)
+                elif defined:
                     raise ZC64Error(f"global `{name}`: an array of unknown size is not supported yet")
-                length = len(items)
+                else:
+                    length = 0  # defined elsewhere: only its address is known
             if items:
                 items = (items + [0] * length)[:length]  # C zero-fills and drops the extra NUL
                 value = "[" + ", ".join(_lit(v, ty) for v in items) + "]"
-            zc_type = f"{ty.base}[{length}]"
+            zc_type = f"{ty.base}[{length}]" if length else ty.base
         elif ct.kind in ("struct", "union") and not ct.ptr_depth:
             raise ZC64Error(f"global {ct.kind} `{name}` is not supported yet")
         else:

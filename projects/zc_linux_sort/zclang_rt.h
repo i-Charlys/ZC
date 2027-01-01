@@ -21,6 +21,12 @@ static inline void zc_rt_trap(const char *msg, unsigned int line, unsigned int c
 	__builtin_trap();
 }
 
+static inline void zc_rt_check_idx(unsigned long long idx, unsigned long long len, const char *msg)
+{
+	if (ZC_RT_UNLIKELY(idx >= len))
+		zc_rt_trap(msg, (unsigned int)idx, (unsigned int)len);
+}
+
 static inline long long zc_rt_sext_i64(unsigned long long v, unsigned int bits)
 {
 	unsigned long long sign, mask;
