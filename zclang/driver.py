@@ -2856,6 +2856,11 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print ZC 2.0 DBSP algebraic auto-differentiation plan (operators, complexity, invertibility)",
     )
     parser.add_argument(
+        "--walls",
+        action="store_true",
+        help="List every wait of each `#[task]` and whether it is a wall (stops the program) or not",
+    )
+    parser.add_argument(
         "--dump-phases",
         dest="dump_phases",
         action="store_true",
@@ -5336,6 +5341,17 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
             file=sys.stderr,
         )
         return EXIT_CLI_IO
+
+    if ns.walls:
+        from zclang.parser import parse_source
+        from zclang.tasks import walls
+
+        try:
+            print("\n".join(walls(parse_source(source, filename=str(zc_path)))))
+        except ZcError as exc:
+            print(exc.format_human(), file=sys.stderr)
+            return exc.exit_code
+        return 0
 
     run_tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     out_bin = ns.out_bin
