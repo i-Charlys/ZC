@@ -109,6 +109,18 @@ const MAGIC: u32 := 0x5A43_4D34   // typed constant
 (a, b) := pair                    // tuple destructuring
 ```
 
+### Global variables
+
+```zc
+static lookup: u8[4] := [1u8, 2u8, 3u8, 4u8]   // private, read-only
+static mut calls: u64                           // private, zero-initialised
+pub extern "C" static mut counter: i32 := 5     // C symbol `counter`
+extern "C" static mut jiffies: u64              // defined elsewhere
+```
+
+A `static` needs an explicit type and a constant initializer. Reading or writing a
+`mut` or foreign global is only allowed inside `raw { ... }` (`E2008`).
+
 - Strict C-style `{ ... }` block scope. Newlines end statements (`;` is optional).
 - **Definite assignment (`E2015`):** reading a declared local if any control-flow path skipped assignment is a compile error.
 - **Unused local (`W2002`):** never reading a local warns; prefix with `_` (`_tmp`) to silence.
@@ -405,6 +417,13 @@ extern "C" {
 
 fn peek(p: const *u8) -> u8 {
     return raw { raw_read(p) }               // raw pointer deref confined to `raw { ... }`
+}
+
+fn poll(reg: *u32) {
+    raw {
+        volatile_write(reg, 1u32)            // one store, never removed or merged
+        _ := volatile_read(reg)              // one load, never cached
+    }
 }
 ```
 
@@ -849,3 +868,32 @@ Run `zc explain <CODE>` (or `zc explain --list`) for full details and quick fixe
 | `E5601`–`E5604` | Ultra-Memory Engine | `E5601` `#[ram_budget]` exceeded, `E5602`–`E5604` `@virtual` / catalytic constraints |
 | `E6001`–`E6003` | C11 Backend | Unsupported codegen, missing C compiler, link failure |
 | `W2001`–`W5205` | Warnings | `W2001` unreachable arm, `W2002` unused local, `W2003` boolean blindness, `W4001` PackedCompact fallback, `W4002` legacy hint, `W5205` runtime-checked contract |
+
+## Inline assembly
+
+Inside `raw`, `asm(...)` and `asm_volatile(...)` are GCC extended asm. The
+template is passed through unchanged. Whatever the instructions write goes
+through a pointer, and operands are listed in GCC order (outputs, inputs,
+clobbers), so `%0`, `%1` mean what they mean in C.
+
+```zc
+raw {
+    asm_volatile("btsq %1,%0", asm_mem("m", words), asm_in("Ir", bit), asm_clobber("memory"))
+    asm("rep; bsf %1,%0", asm_out("=r", as_ptr(x)), asm_in("rm", x))
+}
+```
+
+## The address of a field
+
+Inside `raw`, `as_ptr(p.field)` with `p: *S` is C's `&p->field`. Read and write
+a field through it with `raw_read` / `raw_write`.
+
+## Addresses in data
+
+`addr_of(x)` is the address of a function, a `static` or a string literal, as
+`u64`. `addr_of(x, n)` adds `n` bytes. It is a link-time constant, so a
+`static` may hold it; in code it needs `raw`.
+
+```zc
+static TABLE: [u64; 2] := [addr_of(compare), addr_of("name")]
+```

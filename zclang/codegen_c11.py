@@ -750,6 +750,26 @@ class _BlockFrame:
     end_used: bool = False
 
 
+_LINK_SECTION_RE = re.compile(r"^[A-Za-z0-9_.$@-]+$")
+
+
+def _cannot_trap(e: Any) -> bool:
+    """True if `e` may be evaluated even when the source would skip it.
+
+    Checked `+ - * / %`, shifts, negation and casts trap, so a branch or a
+    `&&` / `||` right side holding one has to be lowered behind its condition.
+    """
+    if isinstance(e, (LitExpr, IdentExpr)):
+        return True
+    if isinstance(e, UnaryExpr) and e.op in ("!", "~", "not"):
+        return _cannot_trap(e.operand)
+    if isinstance(e, BinExpr) and e.op in (
+        "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "+%", "-%", "*%", "&&", "||", "and", "or",
+    ):
+        return _cannot_trap(e.left) and _cannot_trap(e.right)
+    return False
+
+
 class _C11Codegen:
     """Deterministic ISO C11 emitter consuming M1-M3 typed/colored/AARA IR."""
 
@@ -948,6 +968,9 @@ class _C11Codegen:
         self._type_names: Dict[str, str] = {}
         self._registered_type_keys: Set[str] = set()
         self._const_defs: List[str] = []
+        self._late_static_defs: List[str] = []
+        self.uses_mmu_arena: bool = False
+        self.uses_bit_helpers: bool = False
         self._bytes_defs: List[str] = []
         self._bytes_literals: Dict[bytes, str] = {}
         self._const_bindings: Dict[str, _VarBinding] = {}
@@ -2970,10 +2993,14 @@ class _C11Codegen:
                 return "const char *"
         if isinstance(ty, OpaqueTy):
             return f"ZcOpaque_{_mangle_ident(ty.name)}"
+        if isinstance(ty, PtrTy) and isinstance(ty.elem, FnTy):
+            return self._c_fn_ptr_typedef(ty.elem)
         if isinstance(ty, PtrTy):
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
                 return f"{qual}void *"
+            if isinstance(ty.elem, PtrTy):  # the qualifier follows the `*` it belongs to
+                return f"{self._c_type(ty.elem)} {qual}*"
             return f"{qual}{self._c_type(ty.elem)} *"
         if isinstance(ty, EnumTy):
             if ty.name in self.fbip_enums:
@@ -3221,6 +3248,18 @@ class _C11Codegen:
             f"typedef struct {{\n    bool is_ok;\n    union {{\n        {ok_c} ok;\n        {err_c} err;\n    }} u;\n}} {cname};"
         )
 
+    def _c_fn_ptr_typedef(self, ty: FnTy) -> str:
+        """`*fn(A) -> R` is one machine word, unlike the closure struct used for `fn(A) -> R`."""
+        key = "C" + self._type_key(ty)
+        cname = f"Zc_{key}"
+        if key not in self._registered_type_keys:
+            self._registered_type_keys.add(key)
+            self._type_names[key] = cname
+            ret_c = self._c_type(ty.return_type)
+            p_str = ", ".join(self._c_val_type(p) for p in ty.params) or "void"
+            self._type_defs.append(f"typedef {ret_c} (*{cname})({p_str});")
+        return cname
+
     def _register_fn_type(self, ty: FnTy, key: str) -> None:
         self._registered_type_keys.add(key)
         cname = f"Zc_{key}"
@@ -3322,6 +3361,8 @@ class _C11Codegen:
 
     def _const_scalar_lit_c(self, expr: Expr, expected_ty: Type) -> Optional[str]:
         """Return C11 constant initializer expression for a pure scalar literal, or None."""
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr) and expr.callee.name == "addr_of":
+            return self._addr_of_c(expr)
         if isinstance(expr, LitExpr):
             if expr.kind in ("int", "byte") and isinstance(expr.value, int):
                 return self._emit_int_lit_c(expr.value, expected_ty)
@@ -3354,6 +3395,94 @@ class _C11Codegen:
         if ic is not None and not ic.is_option and self._enum_is_int_backed(ic.enum_name):
             return f"ZC_TAG_{_mangle_ident(ic.enum_name)}_{_mangle_ident(ic.ctor_name)}"
         return None
+
+    def _addr_of_c(self, expr: Any) -> str:
+        target = expr.args[0]
+        if not isinstance(target, IdentExpr):
+            plain = getattr(target, "str_value", None)
+            symbol = _c_string_literal(str(target.value) if plain is None else plain)
+        elif target.name in self.tc.statics:
+            item = self.tc.statics[target.name][1]
+            symbol = "&" + (target.name if item.extern_c else f"zc_static_{_mangle_ident(target.name)}")
+        elif target.name not in self.tc.fns:  # declared by an `extern "C"` block
+            symbol = f"&{target.name}"
+        else:
+            finfo = self.tc.fns[target.name]
+            if finfo.extern_abi != "C":
+                symbol = f"&zc_fn_{_mangle_ident(target.name)}"
+            else:
+                symbol = f"&{target.name}"
+                # The public wrapper is defined last: declare it before it is named.
+                if any(isinstance(i, FnDef) and i.name == target.name for i in self.prog.items):
+                    params = ", ".join(self._c_val_type(p.ty) for p in finfo.params) or "void"
+                    ret = "void" if is_unit_or_void(finfo.return_type) else self._c_val_type(finfo.return_type)
+                    proto = f"{ret} {target.name}({params});"
+                    if proto not in self._const_defs:
+                        self._const_defs.append(proto)
+        offset = expr.args[1].value if len(expr.args) == 2 else 0
+        base = f"(const char *){symbol} + {offset}" if offset else symbol
+        return f"((uint64_t)(uintptr_t)({base}))"
+
+    @staticmethod
+    def _holds_address(expr: Any) -> bool:
+        if isinstance(expr, CallExpr):
+            return True  # `addr_of` is the only call a static initializer may hold
+        if isinstance(expr, ArrayLitExpr):
+            return any(_C11Codegen._holds_address(e) for e in expr.elems)
+        return isinstance(expr, ArrayRepeatExpr) and _C11Codegen._holds_address(expr.value)
+
+    def _emit_statics(self) -> None:
+        """Emit `static` globals with C storage and bind their names for function bodies."""
+        for name, (ty, item) in self.tc.statics.items():
+            external = item.extern_c
+            declared_elsewhere = external and not item.is_pub
+            c_name = name if external else f"zc_static_{_mangle_ident(name)}"
+            c_ty = self._c_val_type(ty)
+            words = []
+            if declared_elsewhere:
+                words.append("extern")
+            elif not external:
+                words.append("static ZC_MAYBE_UNUSED")
+            section = self._get_link_section_attr(item.attrs)
+            if section is not None and self.backend != "compcert":
+                # Data placed in a section is there to be found: keep it, and do not
+                # let the compiler raise its alignment and leave holes in the section.
+                elem = ty
+                while isinstance(elem, FixedArrayTy):
+                    elem = elem.elem
+                words.append(f"ZC_LINK_SECTION({_c_string_literal(section)})")
+                words.append(f"__attribute__((__used__, __aligned__(_Alignof({self._c_val_type(elem)}))))")
+            if not item.is_mut:
+                words.append("const")
+            init_c = ""
+            if item.init is not None:
+                value = (
+                    self._const_fixed_array_init_c(item.init, ty)
+                    if isinstance(ty, FixedArrayTy)
+                    else self._const_scalar_lit_c(item.init, ty)
+                )
+                if value is None:
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"initializer of `static {name}` is not supported yet",
+                        span=item.span,
+                    )
+                init_c = f" = {value}"
+            definition = " ".join([*words, c_ty, c_name]) + init_c + ";"
+            if item.init is not None and self._holds_address(item.init):
+                # Functions are declared later: define after them, name it here.
+                self._late_static_defs.append(definition)
+                definition = " ".join([*words, c_ty, c_name]) + ";"
+            self._const_defs.append(definition)
+            self._const_bindings[name] = _VarBinding(
+                zc_name=name,
+                c_name=c_name,
+                ty=ty,
+                mult=Mult.MANY,
+                storage=None,
+                is_mut=item.is_mut,
+                is_fixed_array_const=isinstance(ty, FixedArrayTy) and not item.is_mut,
+            )
 
     def _const_fixed_array_init_c(self, init_expr: Expr, ty: FixedArrayTy) -> Optional[str]:
         """Return C11 static-const initializer `{ .data = { ... } }` if `init_expr` is purely constant."""
@@ -3451,6 +3580,8 @@ class _C11Codegen:
             else:
                 self._emit_enum_def(self.tc.enums[name])
 
+        self._emit_statics()
+
         # Emit top-level `const` fixed arrays and byte slices as file-scope `static const` data (0 ns runtime init)
         for cname, cinfo in self.tc.consts.items():
             if isinstance(cinfo.ty, FixedArrayTy):
@@ -3530,14 +3661,17 @@ class _C11Codegen:
             "#  define ZC_MAYBE_UNUSED __attribute__((unused))",
             "#  define ZC_COLD_NOINLINE __attribute__((cold, noinline))",
             "#  define ZC_NOINLINE __attribute__((noinline))",
+            "#  define ZC_LINK_SECTION(s) __attribute__((__section__(s)))",
             "#elif defined(_MSC_VER)",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE __declspec(noinline)",
             "#  define ZC_NOINLINE __declspec(noinline)",
+            "#  define ZC_LINK_SECTION(s)",
             "#else",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE",
             "#  define ZC_NOINLINE",
+            "#  define ZC_LINK_SECTION(s)",
             "#endif",
             "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L && !defined(__cplusplus)",
             "#  define ZC_RESTRICT restrict",
@@ -3576,6 +3710,113 @@ class _C11Codegen:
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
         lines.append('#include "zclang_rt.h"')
+        if self.uses_bit_helpers:
+            lines.append("ZC_MAYBE_UNUSED static inline uint64_t zc_f64_to_bits(double x) { uint64_t b = 0u; memcpy(&b, &x, sizeof(b)); return b; }")
+            lines.append("ZC_MAYBE_UNUSED static inline double zc_f64_from_bits(uint64_t b) { double x = 0.0; memcpy(&x, &b, sizeof(x)); return x; }")
+            lines.extend(
+                [
+                    "#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "#  include <intrin.h>",
+                    "#endif",
+                    "ZC_MAYBE_UNUSED static inline uint64_t zc_popcount_u64(uint64_t x) {",
+                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                    "    return (uint64_t)__builtin_popcountll((unsigned long long)x);",
+                    "#elif defined(_MSC_VER) && defined(_M_X64)",
+                    "    return (uint64_t)__popcnt64(x);",
+                    "#else",
+                    "    x = x - ((x >> 1u) & UINT64_C(0x5555555555555555));",
+                    "    x = (x & UINT64_C(0x3333333333333333)) + ((x >> 2u) & UINT64_C(0x3333333333333333));",
+                    "    x = (x + (x >> 4u)) & UINT64_C(0x0F0F0F0F0F0F0F0F);",
+                    "    return (x * UINT64_C(0x0101010101010101)) >> 56u;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_ctz_u64(uint64_t x) {",
+                    "    if (x == UINT64_C(0)) return 64u;",
+                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                    "    return (uint32_t)__builtin_ctzll((unsigned long long)x);",
+                    "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "    unsigned long idx = 0;",
+                    "    _BitScanForward64(&idx, x);",
+                    "    return (uint32_t)idx;",
+                    "#else",
+                    "    uint32_t n = 0u;",
+                    "    if ((x & UINT64_C(0xFFFFFFFF)) == UINT64_C(0)) { n += 32u; x >>= 32u; }",
+                    "    if ((x & UINT64_C(0xFFFF)) == UINT64_C(0)) { n += 16u; x >>= 16u; }",
+                    "    if ((x & UINT64_C(0xFF)) == UINT64_C(0)) { n += 8u; x >>= 8u; }",
+                    "    if ((x & UINT64_C(0xF)) == UINT64_C(0)) { n += 4u; x >>= 4u; }",
+                    "    if ((x & UINT64_C(0x3)) == UINT64_C(0)) { n += 2u; x >>= 2u; }",
+                    "    if ((x & UINT64_C(0x1)) == UINT64_C(0)) { n += 1u; }",
+                    "    return n;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_clz_u64(uint64_t x) {",
+                    "    if (x == UINT64_C(0)) return 64u;",
+                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                    "    return (uint32_t)__builtin_clzll((unsigned long long)x);",
+                    "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "    unsigned long idx = 0;",
+                    "    _BitScanReverse64(&idx, x);",
+                    "    return (uint32_t)(63u - idx);",
+                    "#else",
+                    "    uint32_t n = 0u;",
+                    "    if ((x & UINT64_C(0xFFFFFFFF00000000)) == UINT64_C(0)) { n += 32u; x <<= 32u; }",
+                    "    if ((x & UINT64_C(0xFFFF000000000000)) == UINT64_C(0)) { n += 16u; x <<= 16u; }",
+                    "    if ((x & UINT64_C(0xFF00000000000000)) == UINT64_C(0)) { n += 8u; x <<= 8u; }",
+                    "    if ((x & UINT64_C(0xF000000000000000)) == UINT64_C(0)) { n += 4u; x <<= 4u; }",
+                    "    if ((x & UINT64_C(0xC000000000000000)) == UINT64_C(0)) { n += 2u; x <<= 2u; }",
+                    "    if ((x & UINT64_C(0x8000000000000000)) == UINT64_C(0)) { n += 1u; }",
+                    "    return n;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint64_t zc_mulhi_u64(uint64_t a, uint64_t b) {",
+                    "#if defined(__SIZEOF_INT128__) && !defined(__COMPCERT__)",
+                    "    __extension__ typedef unsigned __int128 zc_u128_t;",
+                    "    return (uint64_t)(((zc_u128_t)a * (zc_u128_t)b) >> 64u);",
+                    "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "    return __umulh(a, b);",
+                    "#else",
+                    "    uint64_t a0 = a & UINT64_C(0xFFFFFFFF), a1 = a >> 32u;",
+                    "    uint64_t b0 = b & UINT64_C(0xFFFFFFFF), b1 = b >> 32u;",
+                    "    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;",
+                    "    uint64_t mid = (p00 >> 32u) + (p01 & UINT64_C(0xFFFFFFFF)) + (p10 & UINT64_C(0xFFFFFFFF));",
+                    "    return p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline bool zc_has_hw_crc32_ieee(void) {",
+                    "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                    "    return true;",
+                    "#else",
+                    "    return false;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_crc32_ieee_u8(uint32_t crc, uint8_t b) {",
+                    "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                    '    __asm__("crc32b %w0, %w0, %w1" : "+r"(crc) : "r"((uint32_t)b));',
+                    "    return crc;",
+                    "#else",
+                    "    crc ^= (uint32_t)b;",
+                    "    for (int i = 0; i < 8; ++i) {",
+                    "        uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));",
+                    "        crc = (crc >> 1u) ^ (UINT32_C(0xEDB88320) & mask);",
+                    "    }",
+                    "    return crc;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_crc32_ieee_u64(uint32_t crc, uint64_t v) {",
+                    "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                    '    __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v));',
+                    "    return crc;",
+                    "#else",
+                    "    for (int i = 0; i < 8; ++i) {",
+                    "        crc = zc_crc32_ieee_u8(crc, (uint8_t)((v >> (uint32_t)(i * 8)) & UINT64_C(0xFF)));",
+                    "    }",
+                    "    return crc;",
+                    "#endif",
+                    "}",
+                ]
+            )
+        if self.uses_mmu_arena:
+            lines.append('#include "zc_mmu_arena.h"')
         if self._sandbox_mask() is not None:
             lines.append('#include "zc_sandbox.h"')
         if self.uses_dag_wire_validator:
@@ -3721,6 +3962,10 @@ class _C11Codegen:
             lines.extend(self._emit_exported_c_abi_wrappers())
             lines.append("")
 
+        if self._late_static_defs:
+            lines.extend(self._late_static_defs)
+            lines.append("")
+
         if "main" in self.tc.fns and not self.lib_mode:
             lines.extend(self._emit_c_main())
 
@@ -3763,10 +4008,14 @@ class _C11Codegen:
                     return f"{ty.name} *"
                 return ty.name
             return f"ZcOpaque_{_mangle_ident(ty.name)}"
+        if isinstance(ty, PtrTy) and isinstance(ty.elem, FnTy):
+            return self._c_fn_ptr_typedef(ty.elem)
         if isinstance(ty, PtrTy):
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
                 return f"{qual}void *"
+            if isinstance(ty.elem, PtrTy):
+                return f"{self._pub_c_type(ty.elem, for_header=for_header)} {qual}*"
             return f"{qual}{self._pub_c_type(ty.elem, for_header=for_header)} *"
         if isinstance(ty, FlagsTy):
             return self._pub_c_type(ty.underlying, for_header=for_header) if for_header else f"ZcFlags_{_mangle_ident(ty.name)}"
@@ -3959,7 +4208,15 @@ class _C11Codegen:
                     else:
                         fwd_args.append(pname)
             p_str = ", ".join(c_params) if c_params else "void"
-            lines.append(f"ZC_LIB_EXPORT {ret_pub} {item.name}({p_str}) {{")
+            # The public symbol is the one callers jump to: it needs the section too.
+            wrap_sec = self._get_link_section_attr(item.attrs)
+            sec_kw = (
+                f"ZC_LINK_SECTION({_c_string_literal(wrap_sec)}) "
+                if (wrap_sec is not None and self.backend != "compcert")
+                else ""
+            )
+            weak_kw = "__attribute__((__weak__)) " if any(a.name == "weak" for a in item.attrs) else ""
+            lines.append(f"ZC_LIB_EXPORT {weak_kw}{sec_kw}{ret_pub} {item.name}({p_str}) {{")
             if fn_needs_env:
                 lines.append("    ZcRtEnv zc_env;")
                 lines.append("    zc_rt_tls_enter(&zc_env);")
@@ -4712,6 +4969,16 @@ class _C11Codegen:
         self._last_line_directive = key
         self._stmts.append(directive)
 
+    @staticmethod
+    def _get_link_section_attr(attrs: Any) -> Optional[str]:
+        for a in attrs or ():
+            if a.name == "link_section" and len(a.args) == 1:
+                arg = a.args[0]
+                if arg.key in (None, "section") and isinstance(arg.value, str):
+                    if _LINK_SECTION_RE.fullmatch(arg.value):
+                        return arg.value
+        return None
+
     def _emit_fn(self, fdef: FnDef) -> None:
         finfo = self.tc.fns[fdef.name]
         fn_qr = self.qr.functions[fdef.name]
@@ -4925,7 +5192,13 @@ class _C11Codegen:
             if (fdef.name == "main" and not self.lib_mode and self.backend != "compcert")
             else ""
         )
-        sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
+        link_sec = self._get_link_section_attr(fdef.attrs)
+        sec_kw = (
+            f"ZC_LINK_SECTION({_c_string_literal(link_sec)}) "
+            if (link_sec is not None and self.backend != "compcert")
+            else ""
+        )
+        sig = f"ZC_MAYBE_UNUSED static {sec_kw}{noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
         self._fn_protos.append(sig + ";")
 
         self._push_scope()
@@ -6519,7 +6792,10 @@ class _C11Codegen:
                 else:
                     val = self._emit_expr(block.tail_expr, fbip_reuse=fbip_reuse)
                 if not expect_unit and not is_unit_or_void(tail_ty):
-                    if res_tmp is not None:
+                    if self._block_exits_beyond(block, set()):
+                        if val is not None:  # every path already left: no value to discard
+                            self._emit_line(f"(void){val};")
+                    elif res_tmp is not None:
                         self._emit_line(f"{res_tmp} = {val};")
                     else:
                         res_tmp = self._fresh_tmp("blk")
@@ -15065,20 +15341,10 @@ class _C11Codegen:
             res_ty = self.tc.type_of(expr)
             res_c = self._c_val_type(res_ty)
             suf = self._scalar_select_suffix(res_ty)
-            def _is_cheap_pure_branch(e: Expr) -> bool:
-                if isinstance(e, (LitExpr, IdentExpr)):
-                    return True
-                if isinstance(e, UnaryExpr):
-                    return _is_cheap_pure_branch(e.operand)
-                if isinstance(e, CastExpr):
-                    return _is_cheap_pure_branch(e.expr)
-                if isinstance(e, BinExpr) and e.op not in ("/", "%", "&&", "||", "??"):
-                    return _is_cheap_pure_branch(e.left) and _is_cheap_pure_branch(e.right)
-                return False
             c_val = self._emit_expr(expr.cond)
             tc_tmp = self._fresh_tmp("terc")
             self._emit_line(f"bool {tc_tmp} = {_strip_outer_parens(c_val)};")
-            if suf is not None and _is_cheap_pure_branch(expr.then_expr) and _is_cheap_pure_branch(expr.else_expr):
+            if suf is not None and _cannot_trap(expr.then_expr) and _cannot_trap(expr.else_expr):
                 t_val = self._emit_expr(expr.then_expr)
                 e_val = self._emit_expr(expr.else_expr)
                 ta_tmp = self._fresh_tmp("tera")
@@ -15190,17 +15456,7 @@ class _C11Codegen:
                 self._emit_line("}")
                 return res_tmp
             if expr.op in ("&&", "||"):
-                def _is_pure_simple_bool(e: Expr) -> bool:
-                    if isinstance(e, (LitExpr, IdentExpr)):
-                        return True
-                    if isinstance(e, UnaryExpr):
-                        return _is_pure_simple_bool(e.operand)
-                    if isinstance(e, CastExpr):
-                        return _is_pure_simple_bool(e.expr)
-                    if isinstance(e, BinExpr) and e.op not in ("/", "%", "??"):
-                        return _is_pure_simple_bool(e.left) and _is_pure_simple_bool(e.right)
-                    return False
-                if _is_pure_simple_bool(expr.right):
+                if _cannot_trap(expr.right):
                     lhs = self._emit_expr(expr.left)
                     saved_gs = self._guard_state
                     rhs_gs = saved_gs.copy()
@@ -17148,6 +17404,18 @@ class _C11Codegen:
                 cm()
             return tmp
 
+        ct = self.tc.call_targets.get(id(expr))
+        if ct is not None and ct.kind == "cfnptr":
+            target = self._emit_expr(expr.callee)
+            args = ", ".join(self._emit_expr(a) for a in expr.args)
+            ret_ty = self.tc.type_of(expr)
+            if is_unit_or_void(ret_ty):
+                self._emit_line(f"({target})({args});")
+                return "0u"
+            tmp = self._fresh_tmp("cfncall")
+            self._emit_line(f"{self._c_type(ret_ty)} {tmp} = ({target})({args});")
+            return tmp
+
         # Closure / local callable invocation
         callee_val = self._emit_expr(expr.callee)
         callee_ty = self.tc.type_of(expr.callee)
@@ -18018,6 +18286,223 @@ class _C11Codegen:
 
         if bname == "span_computed":
             return self._emit_span_computed(expr)
+        if bname == "volatile_read":
+            p_val = self._emit_expr(expr.args[0])
+            res_ty = self.tc.type_of(expr)
+            res_c = self._c_val_type(res_ty)
+            out = self._fresh_tmp("vread")
+            self._emit_line(f"{res_c} {out} = *(const volatile {res_c} *)({p_val});")
+            return out
+
+        if bname == "volatile_write":
+            p_val = self._emit_expr(expr.args[0])
+            v_val = self._emit_expr(expr.args[1])
+            val_c = self._c_val_type(self.tc.type_of(expr.args[1]))
+            self._emit_line(f"*(volatile {val_c} *)({p_val}) = {v_val};")
+            return "0u"
+
+        if bname in ("asm", "asm_volatile"):
+            def text(node: Any) -> str:
+                plain = getattr(node, "str_value", None)
+                return str(node.value) if plain is None else plain
+
+            outputs: List[str] = []
+            inputs: List[str] = []
+            clobbers: List[str] = []
+            for op in expr.args[1:]:
+                kind = op.callee.name
+                constraint = text(op.args[0])
+                if kind == "asm_clobber":
+                    clobbers.append(_c_string_literal(constraint))
+                    continue
+                label = ""
+                if constraint.startswith("["):
+                    sym, constraint = constraint[1:].split("]", 1)
+                    label = f"[{sym}] "
+                value = self._emit_expr(op.args[1])
+                ty = self.tc.type_of(op.args[1])
+                if kind != "asm_in":
+                    value = f"*({value})"
+                else:
+                    # The operand's width picks the register name, so keep it exact.
+                    value = f"({self._c_val_type(ty)})({value})"
+                target = outputs if constraint.startswith(("=", "+")) else inputs
+                target.append(f"{label}{_c_string_literal(constraint)} ({value})")
+            qualifier = " __volatile__" if bname == "asm_volatile" else ""
+            sections = [", ".join(outputs), ", ".join(inputs), ", ".join(clobbers)]
+            template = _c_string_literal(text(expr.args[0]))
+            self._emit_line(f"__asm__{qualifier}({template} : " + " : ".join(sections) + ");")
+            return "0u"
+
+        if bname == "mmu_arena_init":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_arena_init();")
+            return "0u"
+
+        if bname == "mmu_arena_init_sized":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_arena_init_sized((uint32_t)({a0}), (uint32_t)({a1}));")
+            return "0u"
+
+        if bname == "mmu_arena_close":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_arena_close();")
+            return "0u"
+
+        if bname == "mmu_trap":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_trap();")
+            return "0u"
+
+        if bname == "mmu_arena_grow_heap":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mmu_arena_grow_heap((uint32_t)({a0}), (uint32_t)({a1}))"
+
+        if bname in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy"):
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            self._emit_line(f"zc_{bname}(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}));")
+            return "0u"
+
+        if bname == "mmu_memset":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            self._emit_line(f"zc_mmu_memset(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint8_t)({a1}), (uint64_t)({a2}));")
+            return "0u"
+
+        if bname == "mmu_memcmp":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            return f"zc_mmu_memcmp(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}))"
+
+        if bname == "mmu_meta_ld_u32":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_mmu_meta_ld_u32((uint32_t)({a0}))"
+
+        if bname == "mmu_meta_st_u32":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_meta_st_u32((uint32_t)({a0}), (uint32_t)({a1}));")
+            return "0u"
+
+        if bname == "mmu_meta_ld_u64":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_mmu_meta_ld_u64((uint32_t)({a0}))"
+
+        if bname == "mmu_meta_st_u64":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_meta_st_u64((uint32_t)({a0}), (uint64_t)({a1}));")
+            return "0u"
+
+        if bname == "mmu_check_zero":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mmu_check_zero(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "mmu_match_u8":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            return f"zc_mmu_match_u8(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), (uint32_t)({a2}))"
+
+        if bname == "mmu_chacha20_xor":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            a3 = self._emit_expr(expr.args[3])
+            a4 = self._emit_expr(expr.args[4])
+            a5 = self._emit_expr(expr.args[5])
+            self._emit_line(
+                f"zc_mmu_chacha20_xor(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), "
+                f"(uint32_t)({a2}), (uint32_t)({a3}), (uint32_t)({a4}), (uint64_t)({a5}));"
+            )
+            return "0u"
+
+        if bname == "f64_to_bits":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_f64_to_bits((double)({a0}))"
+
+        if bname == "f64_from_bits":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_f64_from_bits((uint64_t)({a0}))"
+
+        if bname == "popcount_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_popcount_u64((uint64_t)({a0}))"
+
+        if bname == "ctz_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_ctz_u64((uint64_t)({a0}))"
+
+        if bname == "clz_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_clz_u64((uint64_t)({a0}))"
+
+        if bname == "mulhi_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mulhi_u64((uint64_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "has_hw_crc32_ieee":
+            self.uses_bit_helpers = True
+            return "zc_has_hw_crc32_ieee()"
+
+        if bname == "crc32_ieee_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_crc32_ieee_u64((uint32_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "crc32_ieee_u8":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_crc32_ieee_u8((uint32_t)({a0}), (uint8_t)({a1}))"
+
+        if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
+            self.uses_mmu_arena = True
+            off_c = self._emit_expr(expr.args[0])
+            return f"zc_{bname}(zc_mmu_arena_base_ptr, (uint32_t)({off_c}))"
+
+        if bname in ("mmu_st_u8", "mmu_st_u16", "mmu_st_u32", "mmu_st_u64", "mmu_st_f32", "mmu_st_f64"):
+            self.uses_mmu_arena = True
+            off_c = self._emit_expr(expr.args[0])
+            val_c = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_{bname}(zc_mmu_arena_base_ptr, (uint32_t)({off_c}), ({val_c}));")
+            return "0u"
+
+        if bname == "addr_of":
+            return self._addr_of_c(expr)
+
+        if bname == "field_ptr":
+            field = expr.args[0]
+            base = self._emit_expr(field.target)
+            base_ty = self.tc.type_of(field.target)
+            return f"(&(({base})->{_mangle_ident(field.field)}))"
 
         if bname == "ptr_add":
             p_ty = self.tc.type_of(expr.args[0])
@@ -18165,7 +18650,7 @@ class _C11Codegen:
 
         if bname in ("len", "cap", "as_ptr", "push", "pop", "get", "set"):
             arr_ty = self.tc.type_of(expr.args[0])
-            if bname == "as_ptr" and isinstance(arr_ty, (StructTy, PrimTy)):
+            if bname == "as_ptr" and isinstance(arr_ty, (StructTy, PrimTy, PtrTy)):
                 elem_c = self._c_val_type(arr_ty)
                 res_p_ty = self.tc.type_of(expr)
                 is_const_p = isinstance(res_p_ty, PtrTy) and res_p_ty.is_const

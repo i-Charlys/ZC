@@ -4897,6 +4897,9 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser.add_argument("--report", action="store_true", help="Print lifting telemetry report")
     parser.add_argument("--preprocess", action="store_true", help="Run `gcc -E` preprocessing before C11 parsing")
     parser.add_argument("--allow-raw", action="store_true", help="Allow `raw {}` blocks for genuinely unliftable constructs")
+    parser.add_argument("--flat", action="store_true", help="Use agnostic linear-memory flat lifter (`c_lift_flat`) for arbitrary C11")
+    parser.add_argument("-D", "--define", dest="defines", action="append", default=[], metavar="NAME[=VAL]", help="Macro definition for `--preprocess` (repeatable)")
+    parser.add_argument("-I", "--include-dir", dest="include_dirs", action="append", default=[], metavar="DIR", help="Include directory for `--preprocess` (repeatable)")
 
     try:
         ns = parser.parse_args(list(argv))
@@ -4905,7 +4908,7 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
 
     c_path = Path(ns.file)
     if not c_path.is_file():
-        print(f"{prog} lift: error[E0002]: C input file not found: `{c_path}`", file=sys.stderr)
+        print(f"{prog} lift: error[E0002]: input file not found: `{c_path}`", file=sys.stderr)
         return EXIT_CLI_IO
 
     # Strictly lazy-import `zclang.c_lift` inside `cmd_lift` so `zc --version`/`zc doctor` stay fast!
@@ -4917,11 +4920,51 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     )
     from zclang.c_lift_parser import CLiftParseError
 
+    if ns.flat:
+        from zclang.c_lift_flat import lift_c_flat_file
+
+        try:
+            flat_src = lift_c_flat_file(
+                str(c_path),
+                preprocess=bool(ns.preprocess),
+                defines=tuple(ns.defines),
+                include_dirs=tuple(ns.include_dirs),
+            )
+        except (CLiftParseError, CLiftError, OSError) as exc:
+            print(f"{prog} lift --flat: error[E0001]: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        if ns.out_zc is not None:
+            out_path = Path(ns.out_zc)
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(flat_src, encoding="utf-8")
+            except OSError as exc:
+                print(f"{prog} lift: error[E0002]: cannot write `{out_path}`: {exc}", file=sys.stderr)
+                return EXIT_CLI_IO
+        else:
+            sys.stdout.write(flat_src)
+        if ns.verify:
+            vres = verify_lifted_equivalence(c_path, flat_src, allow_raw=False)
+            v_stream = sys.stdout if ns.out_zc is not None else sys.stderr
+            if vres.passed:
+                zm_s = "0-malloc=OK" if vres.zero_malloc_ok else "0-malloc=N/A"
+                print(
+                    f"{prog} lift --flat --verify: PASS (bit-identical, UBSan=OK, {zm_s}, rc={vres.zc_rc})",
+                    file=v_stream,
+                )
+                return EXIT_OK
+            for err in vres.errors:
+                print(f"{prog} lift --flat --verify: error: {err}", file=sys.stderr)
+            return EXIT_CLI_IO
+        return EXIT_OK
+
     try:
         res = lift_c_file(
             c_path,
             preprocess=bool(ns.preprocess),
             allow_raw=bool(ns.allow_raw),
+            defines=tuple(ns.defines),
+            include_dirs=tuple(ns.include_dirs),
         )
     except (CLiftParseError, CLiftError, OSError) as exc:
         print(f"{prog} lift: error[E0001]: {exc}", file=sys.stderr)
