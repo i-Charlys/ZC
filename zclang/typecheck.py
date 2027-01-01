@@ -422,6 +422,9 @@ _WIRE_WRITE_BUILTINS: Dict[str, Type] = {
     "write_i64_be": I64_TY,
 }
 
+# What `run_until_idle` calls for each `#[task]` (written by `zclang.tasks`).
+_TASK_PARTS = ("__step", "__due", "__rearm", "__watch")
+
 _RESERVED_BUILTIN_NAMES = frozenset(
     {
         "Some",
@@ -12110,14 +12113,33 @@ class TypeChecker:
             fail("`run_until_idle(...)` requires at least one declared `phase` argument", expr.span)
         pnames: List[str] = []
         calls: List[CallExpr] = []
+        tasks: List[Tuple[CallExpr, ...]] = []
+        task_names: List[str] = []
         for arg in expr.args:
-            # `P` or `P(args)`; the arguments are evaluated each time the phase runs.
+            # `P` or `P(args)`, the arguments evaluated each time the phase runs;
+            # or the name of a `#[task]`, whose rows are woken here.
             target = arg.callee if isinstance(arg, CallExpr) else arg
             name = target.name if isinstance(target, IdentExpr) else ""
+            if isinstance(arg, CallExpr) and name.endswith(_TASK_PARTS[1:]):
+                continue  # checked before: the calls a task was turned into
+            if isinstance(arg, CallExpr) and name.endswith(_TASK_PARTS[0]):
+                name = name[: -len(_TASK_PARTS[0])]
+                arg = target = IdentExpr(name=name, span=arg.span)
             if name.startswith(PHASE_FN_PREFIX):
                 name = name[len(PHASE_FN_PREFIX):]
+            if isinstance(arg, IdentExpr) and name not in self.phases and name + _TASK_PARTS[0] in self.fns:
+                if name in task_names:
+                    fail(f"task `{name}` is listed twice", arg.span)
+                parts = []
+                for suffix in _TASK_PARTS:
+                    part = CallExpr(callee=IdentExpr(name=name + suffix, span=arg.span), args=(), span=arg.span)
+                    self._synth_expr(part)
+                    parts.append(part)
+                tasks.append(tuple(parts))
+                task_names.append(name)
+                continue
             if name not in self.phases:
-                fail("`run_until_idle(...)` arguments are phases: `P` or `P(args)`", arg.span)
+                fail("`run_until_idle(...)` arguments are phases (`P` or `P(args)`) or `#[task]` names", arg.span)
             pinfo = self.phases[name]
             if not pinfo.transitions:
                 fail(
@@ -12135,10 +12157,11 @@ class TypeChecker:
             self._synth_expr(call)
             calls.append(call)
             pnames.append(name)
-        # Later passes then see ordinary calls, in the order they are written.
-        object.__setattr__(expr, "args", tuple(calls))
+        # Later passes then see ordinary calls.
+        every = (*calls, *(part for parts in tasks for part in parts))
+        object.__setattr__(expr, "args", every)
         self.run_phases_calls[id(expr)] = RunPhasesInfo(
-            phase_names=tuple(pnames), calls=tuple(calls), until_idle=True
+            phase_names=tuple(pnames), calls=every, until_idle=True, tasks=tuple(tasks)
         )
         self.call_targets[id(expr)] = CallTargetInfo(kind="run_until_idle", name="run_until_idle")
         self._until_idle_sites.append(expr)

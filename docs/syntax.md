@@ -654,7 +654,23 @@ fn main() -> i64 {
 - A phase gives back its arrays and runs its `defer` each time it returns, so a turn cannot pile up memory. Rows are bounded by each table's capacity. Handles from the host (files, reservations) are not tracked yet.
 - A search that may never finish does a bounded number of steps per turn and stays in its state. Nothing proves it ends, so the phase says so with `#[may_not_end]`, which also lets it come round without a wall.
 - A phase with parameters is written with its arguments, `run_until_idle(Play(&city), Show(&city))`; they are evaluated each time it runs. `Snapshot<T>` names the type of `T.snapshot()`.
-- `run_until_idle` does not sleep: a wall that waits (vsync, a blocking read) is what paces the program.
+- Phases alone never sleep: a wall that waits (vsync, a blocking read) is what paces them.
+
+**Waiting without spinning.** List a [`#[task]`](#functions-that-wait-task) beside the phases, by name and without parentheses. Its sleeps and descriptor waits then belong to the same scheduler:
+
+```rust
+#[task(cap = 16)]
+fn listen(fd: i64) {
+    for _ in 0..1000000 {
+        task_readable(fd)
+        take_one(fd)            // files a row that `Handle` picks up
+    }
+}
+
+run_until_idle(Handle, Reply, listen)
+```
+
+Each turn runs the ready phases, then the task rows that are due. When neither has anything to do the program sleeps until the next deadline or descriptor (`epoll` on Linux) and uses no processor meanwhile, apart from a check every 100 ms for a descriptor closed under a waiter. It returns when no phase is ready and no listed task has a row left. A task step counts as a wall. A task that receives values has no rows to wake and cannot be listed.
 
 The rule is Esterel's ban on instantaneous loops and Lustre's "every cycle goes through a delay", applied to table states.
 

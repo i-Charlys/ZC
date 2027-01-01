@@ -180,7 +180,7 @@ class _Splitter:
         self.cur = self.new_block()
         self.body(self.fn.body)
         self.end("done")
-        clash = sorted(set(self.cols) & set(self.kept_names))
+        clash = sorted(set(self.cols) & set(self.kept_names) - {"_"})  # `_` is never read
         if clash:
             raise _fail(f"`{clash[0]}` is declared twice in this `#[task]`", self.kept_names[clash[0]])
 
@@ -383,6 +383,33 @@ class _Writer:
                   f"assert({t}.Run.count() == 0, \"task run limit reached\")", "}"]
         return "\n".join(lines)
 
+    def scheduled(self) -> List[str]:
+        """The pieces `run_until_idle` drives: one non-blocking pass over the
+        rows that are due, the next deadline, and what to wait on."""
+        name, t, v, fd = self.fn.name, self.table, self.view, self.sp.waits_on_fd
+        step = [f"fn {name}__step() -> bool {{", f"if {t}.Run.count() == 0 {{\nreturn false\n}}", f"{v}.sync()",
+                "zc_now: i64 := zc_task_now_ms()"]
+        if fd:
+            step.append(
+                f"zc_task_idle({self.set}, zc_now)\nfor _ in 0..{_FOREVER} {{\nzc_key := zc_task_next({self.set})\n"
+                f"if zc_key < 0 {{\nstop\n}}\n{t}.zc_wake(zc_key, zc_now)\n}}\n{v}.sync()"
+            )
+        step += ["zc_ran: bool := false", f"for {_ROW} in {v}.upto(zc_now) {{", "zc_ran = true",
+                 self.steps("zc_task_now_ms()"), "}", "zc_ran", "}"]
+        rearm = [f"fn {name}__rearm() {{"]
+        if fd:
+            rearm.append(
+                f"zc_task_clear({self.set})\nfor zc_w in {t}.Run {{\nif zc_w.zc_fd >= 0 {{\n"
+                f"{self.await_('zc_w')}\n}}\n}}"
+            )
+        rearm.append("}")
+        return [
+            "\n".join(step),
+            f"fn {name}__due() -> i64 {{\nif {t}.Run.count() == 0 {{\nreturn -1\n}}\n{v}.sync()\n{v}.min()\n}}",
+            "\n".join(rearm),
+            f"fn {name}__watch() -> i64 {{\n{1 << self.set if fd else 0}\n}}",
+        ]
+
     def source(self) -> str:
         t, v = self.table, self.view
         # A resume point is a number: a reload may only hand rows to code whose
@@ -402,6 +429,7 @@ class _Writer:
             f"fn {self.fn.name}_spawn() {{\n_ := {t}.spawn_Run({args})\n}}",
             f"fn {self.fn.name}_pending() -> i64 {{\n{t}.Run.count()\n}}",
             self.driver(f"{self.fn.name}_run", virtual=False),
+            *self.scheduled(),
         ]
         if not self.sp.waits_on_fd:
             out.append(self.driver(f"{self.fn.name}_run_virtual", virtual=True))

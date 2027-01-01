@@ -24,6 +24,7 @@ static inline void zc_task_idle(int64_t set, int64_t until_ms) {
     for (int64_t left = until_ms - zc_task_now_ms(); left > 0; left = until_ms - zc_task_now_ms())
         Sleep(left > 1000000 ? 1000000u : (DWORD)left);
 }
+static inline void zc_task_idle_many(uint64_t sets, int64_t until_ms) { (void)sets; zc_task_idle(0, until_ms); }
 
 #else
 #include <errno.h>
@@ -202,6 +203,41 @@ static inline void zc_task_idle(int64_t set, int64_t until_ms) {
 #else
         zc_task_poll(s, wait);
 #endif
+        if (until_ms != INT64_MAX && zc_task_now_ms() >= until_ms) return;
+    }
+}
+
+/* `zc_task_idle` for several groups at once (one bit of `sets` each): block until
+ * a row of one of them is woken or `until_ms`. Used by `run_until_idle`. */
+static inline void zc_task_idle_many(uint64_t sets, int64_t until_ms) {
+    for (;;) {
+        int64_t now = zc_task_now_ms();
+        int wait = -1, count = 0, waiting = 0;
+        if (until_ms != INT64_MAX)
+            wait = until_ms <= now ? 0 : until_ms - now > 1000000 ? 1000000 : (int)(until_ms - now);
+        struct pollfd ep[ZC_TASK_MAX_SETS];
+        for (int i = 0; i < ZC_TASK_MAX_SETS; i++) {
+            struct zc_task_set *s = &zc_task_sets[i];
+            if ((sets >> i & 1u) == 0) continue;
+            if (s->ready != 0) return;
+            if (s->waiting != 0) waiting = 1;
+#if defined(__linux__)
+            if (s->epoll_plus1 != 0) ep[count++] = (struct pollfd){ s->epoll_plus1 - 1, POLLIN, 0 };
+#endif
+        }
+#if defined(__linux__)
+        /* Closing a descriptor removes it from epoll without a report. */
+        if (waiting && (wait < 0 || wait > ZC_TASK_SWEEP_MS)) wait = ZC_TASK_SWEEP_MS;
+#else
+        /* shortcut: wakes within 10 ms; poll all descriptors at once when a
+           non-Linux server needs better. */
+        if (waiting && (wait < 0 || wait > 10)) wait = 10;
+#endif
+        if (poll(ep, (nfds_t)count, wait) < 0 && errno != EINTR) zc_task_die("waiting failed");
+        for (int i = 0; i < ZC_TASK_MAX_SETS; i++)
+            if ((sets >> i & 1u) != 0 && zc_task_sets[i].waiting != 0) zc_task_idle(i, zc_task_now_ms());
+        for (int i = 0; i < ZC_TASK_MAX_SETS; i++)
+            if ((sets >> i & 1u) != 0 && zc_task_sets[i].ready != 0) return;
         if (until_ms != INT64_MAX && zc_task_now_ms() >= until_ms) return;
     }
 }

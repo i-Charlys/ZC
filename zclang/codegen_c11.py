@@ -21940,6 +21940,12 @@ class _C11Codegen:
         ran = self._fresh_tmp("ran")
         wall = self._fresh_tmp("wall")
         idle = self._fresh_tmp("wallless")
+        watch = self._fresh_tmp("watch")
+        if info.tasks:
+            self._emit_line(f"uint64_t {watch} = 0u;")
+            for _step, _due, rearm, watched in info.tasks:
+                self._emit_line(f"(void)({self._emit_expr(rearm)});")
+                self._emit_line(f"{watch} |= (uint64_t)({self._emit_expr(watched)});")
         self._emit_line(f"for (uint32_t {idle} = 0u;;) {{")
         self._indent += 1
         self._emit_line(f"bool {ran} = false, {wall} = false;")
@@ -21954,7 +21960,28 @@ class _C11Codegen:
                 self._emit_line(f"{wall} = true;")
             self._indent -= 1
             self._emit_line("}")
-        self._emit_line(f"if (!{ran}) break;")
+        # A task row that runs was woken by the clock or a descriptor: a wall.
+        for step, _due, _rearm, _watched in info.tasks:
+            self._emit_line(f"if ({self._emit_expr(step)}) {{ {ran} = true; {wall} = true; }}")
+        if not info.tasks:
+            self._emit_line(f"if (!{ran}) break;")
+        else:
+            # Nothing is ready: sleep until the next deadline or descriptor.
+            until = self._fresh_tmp("until")
+            left = self._fresh_tmp("asleep")
+            self._emit_line(f"if (!{ran}) {{")
+            self._indent += 1
+            self._emit_line(f"int64_t {until} = INT64_MAX;")
+            self._emit_line(f"bool {left} = false;")
+            for _step, due, _rearm, _watched in info.tasks:
+                value = self._fresh_tmp("due")
+                self._emit_line(f"int64_t {value} = {self._emit_expr(due)};")
+                self._emit_line(f"if ({value} >= 0) {{ {left} = true; if ({value} < {until}) {until} = {value}; }}")
+            self._emit_line(f"if (!{left}) break;")
+            self._emit_line(f"zc_task_idle_many({watch}, {until});")
+            self._emit_line("continue;")
+            self._indent -= 1
+            self._emit_line("}")
         self._emit_line(
             f"if ({wall}) {idle} = 0u; "
             f"else if (ZC_RT_UNLIKELY(++{idle} > {info.bound}u)) "

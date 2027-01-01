@@ -754,6 +754,8 @@ class RunPhasesInfo:
     walls: Tuple[bool, ...] = ()
     # Wall-less rounds after which the scheduler traps.
     bound: int = 0
+    # `#[task]` functions it drives, as (step, due, rearm, watch) calls, also in `calls`.
+    tasks: Tuple[Tuple[Any, Any, Any, Any], ...] = ()
 
 
 @dataclass(frozen=True)

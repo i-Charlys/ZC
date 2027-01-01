@@ -6,16 +6,21 @@ and a dynamic array did not compile."""
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from zclang.driver import compile_source  # noqa: E402
 from zclang.errors import ZcError  # noqa: E402
+
+if os.name != "nt":
+    import resource
 
 
 def _run(src: str, name: str) -> subprocess.CompletedProcess:
@@ -340,6 +345,112 @@ fn main() -> i64 {
     print("[PASS] test_phase_arguments_and_snapshots")
 
 
+SLEEPS = """
+cimport "idle.h"
+
+table Job [cap 8] {
+    state New { id: i64 }
+    state Done { id: i64 }
+}
+
+// Files `id` after `ms`, `times` times over.
+#[task(cap = 8)]
+fn every(id: i64, ms: i64, times: i64) {
+    for _ in 0..times {
+        task_sleep(ms)
+        _ := Job.spawn_New(id)
+    }
+}
+
+// Woken by a descriptor: three bytes, then its end.
+#[task(cap = 2)]
+fn listen(fd: i64) {
+    for _ in 0..4 {
+        task_readable(fd)
+        b: i64 := idle_read(fd)
+        if b >= 0 {
+            _ := Job.spawn_New(b)
+        }
+    }
+}
+
+// A phase takes what the tasks file, and starts one more of them.
+phase Handle
+    reads(Job.New.id)
+    transitions(Job: New -> Done)
+{
+    for j in Job.New {
+        if j.id == 1 => every_spawn(5, 20, 1)
+        Job.move_state(j.handle(), New -> Done, j.id)
+    }
+}
+
+fn main() -> i64 {
+    every_spawn(1, 30, 1)
+    every_spawn(2, 150, 1)
+    listen_spawn(idle_child())
+    run_until_idle(Handle, every, listen)
+    total: i64 := 0
+    for j in Job.Done {
+        total += j.id
+    }
+    // 1, 2, 5 from the clocks, 7 three times from the pipe.
+    if Job.Done.count() != 6 or total != 29 => return 1
+    if every_pending() != 0 or listen_pending() != 0 => return 2
+    0
+}
+"""
+
+SLEEPS_H = """
+#include <sys/wait.h>
+#include <unistd.h>
+/* A child writes the byte 7 three times, 40 ms apart, then closes. */
+static inline int64_t idle_child(void) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    if (fork() == 0) {
+        close(p[0]);
+        for (int i = 0; i < 3; i++) {
+            usleep(40000);
+            unsigned char b = 7;
+            if (write(p[1], &b, 1) != 1) _exit(9);
+        }
+        _exit(0);
+    }
+    close(p[1]);
+    return p[0];
+}
+static inline int64_t idle_read(int64_t fd) {
+    unsigned char b;
+    return read((int)fd, &b, 1) == 1 ? b : -1;
+}
+"""
+
+
+def test_tasks_wake_phases_and_the_program_sleeps() -> None:
+    if os.name == "nt":
+        print("[SKIP] test_tasks_wake_phases_and_the_program_sleeps (POSIX pipes)")
+        return
+    with tempfile.TemporaryDirectory(prefix="zc_idle_sleep_") as td:
+        (Path(td) / "idle.h").write_text(SLEEPS_H)
+        src = Path(td) / "sleeps.zc"
+        src.write_text(SLEEPS)
+        exe = Path(td) / "sleeps.exe"
+        rc, _, _, _ = compile_source(SLEEPS, filename=str(src), out_bin=str(exe), opt="O2", strict_syntax=True)
+        assert rc == 0, "compile failed"
+        before = resource.getrusage(resource.RUSAGE_CHILDREN)
+        start = time.monotonic()
+        proc = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30, check=False)
+        wall = time.monotonic() - start
+        after = resource.getrusage(resource.RUSAGE_CHILDREN)
+    assert proc.returncode == 0, (proc.returncode, proc.stderr)
+    cpu = after.ru_utime + after.ru_stime - before.ru_utime - before.ru_stime
+    # 150 ms of waiting; a program that polled would burn about as much CPU.
+    assert wall >= 0.14, wall
+    assert cpu < wall / 2, (cpu, wall)
+    print(f"[PASS] test_tasks_wake_phases_and_the_program_sleeps (waited {wall:.3f} s, cpu {cpu * 1000:.1f} ms)")
+
+
 def main() -> int:
     test_ring_runs_until_every_state_is_left()
     test_cycle_without_a_wall_is_refused()
@@ -348,6 +459,7 @@ def main() -> int:
     test_phase_defer_runs_and_arrays_compile()
     test_may_not_end_phase_and_moved_values()
     test_phase_arguments_and_snapshots()
+    test_tasks_wake_phases_and_the_program_sleeps()
     print("\nALL run_until_idle TESTS PASSED!")
     return 0
 
