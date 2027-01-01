@@ -6998,8 +6998,10 @@ class TypeChecker:
                 )
                 return self._record_expr(expr, OptionTy(t))
 
-            if name in ("run_phases", "run_phases_at"):
-                return self._check_run_phases_call(expr, timed=name == "run_phases_at")
+            if name in ("run_phases", "run_phases_at", "run_phases_within", "run_phases_at_within"):
+                return self._check_run_phases_call(
+                    expr, timed="_at" in name, budgeted=name.endswith("_within")
+                )
 
             if name == "drop":
                 if len(expr.args) != 1:
@@ -10320,7 +10322,7 @@ class TypeChecker:
         `#[deterministic]` allows `stdout` only.
         """
         for item in self.prog.items:
-            if not isinstance(item, FnDef):
+            if not isinstance(item, (FnDef, PhaseDef)):
                 continue
             for attr in item.attrs:
                 if attr.name not in ("caps", "deterministic"):
@@ -10455,6 +10457,8 @@ class TypeChecker:
                 elif ct is not None and ct.kind == "fn":
                     called = ct.name
                 elif ct is not None and ct.kind == "run_phases":
+                    if self.run_phases_calls[id(node)].budgeted and "time" not in allowed:
+                        report(here, "`run_phases_within` reads the clock", "time", "run_phases_within", path)
                     todo.extend((i.body, here, path + ("run_phases",)) for i in self.prog.items if isinstance(i, PhaseDef))
             elif isinstance(node, IdentExpr) and isinstance(self.expr_types.get(id(node)), FnTy):
                 # A function used as a value may be called later: check it as well.
@@ -11040,6 +11044,7 @@ class TypeChecker:
             self.phases[item.name] = PhaseInfo(
                 every=every,
                 after=after,
+                optional=item.optional,
                 name=item.name,
                 params=tuple(pinfos),
                 reads=tuple(exp_reads),
@@ -11223,6 +11228,7 @@ class TypeChecker:
             views: Set[str] = set()
             extern = raw = False
             # (node, call written in the phase that leads to it)
+            whole: Set[str] = set()
             todo: List[Tuple[Any, Optional[SourceSpan]]] = [(pdef.body, None)]
             while todo:
                 node, site = todo.pop()
@@ -11244,8 +11250,11 @@ class TypeChecker:
                         extern = True
                     elif ct is not None and ct.kind == "table_method" and ct.enum_name is not None:
                         touched.add(ct.enum_name)
-                        if ct.name.split(":")[0] not in ("count", "get", "is_valid", "apply"):
+                        op = ct.name.split(":")[0]
+                        if op not in ("count", "get", "is_valid", "apply"):
                             structural.add(ct.enum_name)
+                        if op not in ("count", "is_valid", "apply", "move_state", "delete") and not op.startswith("spawn"):
+                            whole.add(ct.enum_name)  # `get`, snapshot, diff, fork, restore, patch
                     elif ct is not None and ct.kind == "view_method" and ct.enum_name is not None:
                         views.add(ct.enum_name)
                 elif isinstance(node, IdentExpr) and isinstance(self.expr_types.get(id(node)), FnTy):
@@ -11297,7 +11306,50 @@ class TypeChecker:
                 views=tuple(sorted(views)),
                 extern=extern,
                 raw=raw,
+                whole=tuple(sorted(whole)),
             )
+        self._check_optional_phases()
+
+    def _check_optional_phases(self) -> None:
+        """Skipping an `optional` phase must not change what the other phases compute."""
+        needed = [p for p in self.phases.values() if not p.optional]
+        for opt in (p for p in self.phases.values() if p.optional):
+            traits = self._phase_traits.get(opt.name)
+            if traits is None:
+                continue
+            why: Optional[str] = None
+            if traits.raw:
+                why = "uses a `raw` block, whose effects cannot be checked"
+            for other in needed:
+                theirs = self._phase_traits.get(other.name)
+                if why is not None or theirs is None:
+                    continue
+                cols = set(opt.writes) & (set(other.reads) | set(other.writes))
+                rows = set(traits.structural) & set(theirs.touched)
+                whole = set(traits.written) & set(theirs.whole)
+                views = {
+                    v for v in theirs.views
+                    if v in self.incremental_views
+                    and {self.incremental_views[v].source_table, self.incremental_views[v].join_table,
+                         self.incremental_views[v].via_table} & (set(traits.written) | set(traits.structural))
+                }
+                if cols:
+                    table, state, col = sorted(cols)[0]
+                    why = f"writes `{self._format_qual_col(table, state, col)}`, which phase `{other.name}` uses"
+                elif rows:
+                    why = f"adds, removes or moves rows of `{sorted(rows)[0]}`, which phase `{other.name}` uses"
+                elif whole:
+                    why = f"writes `{sorted(whole)[0]}`, whose rows phase `{other.name}` reads whole"
+                elif views:
+                    why = f"feeds the view `{sorted(views)[0]}`, which phase `{other.name}` reads"
+            if why is not None:
+                self.errors.error(
+                    code="E5404",
+                    message=f"`optional` phase `{opt.name}` {why}: skipping it would change the result",
+                    span=opt.ast_node.span,
+                    kind="phase_optional",
+                    facts={"phase": opt.name},
+                )
 
     def _enforce_phase_read(self, table: str, state: str, col: str, span: SourceSpan) -> None:
         if self._active_phase is None:
@@ -12120,20 +12172,20 @@ class TypeChecker:
             hint="available view methods: `sync()`, `get(key)`, `count()`, `delta_count()`, `min()`, `max()`, `contains(id)`, `has_pair(a, b)`",
         )
 
-    def _check_run_phases_call(self, expr: CallExpr, timed: bool = False) -> Type:
+    def _check_run_phases_call(self, expr: CallExpr, timed: bool = False, budgeted: bool = False) -> Type:
         args = expr.args
-        if timed:
-            if len(args) < 2:
+        for what, wanted in (("instant", timed), ("time budget in nanoseconds", budgeted)):
+            if not wanted:
+                continue
+            if not args:
                 raise ZcError.single(
-                    code="E5404",
-                    message="`run_phases_at(instant, ...)` needs the instant and at least one `phase`",
-                    span=expr.span,
+                    code="E5404", message=f"this `run_phases` needs the {what} first", span=expr.span
                 )
-            instant_ty = self._with_extern_arg(False, lambda: self._synth_expr(args[0]))
-            if not is_int_type(instant_ty):
+            ty = self._with_extern_arg(False, lambda: self._synth_expr(args[0]))
+            if not is_int_type(ty):
                 raise ZcError.single(
                     code="E5404",
-                    message=f"the instant of `run_phases_at` must be a whole number, found `{instant_ty.pretty()}`",
+                    message=f"the {what} of `run_phases` must be a whole number, found `{ty.pretty()}`",
                     span=args[0].span,
                 )
             args = args[1:]
@@ -12168,7 +12220,7 @@ class TypeChecker:
                 )
             self._record_expr(arg, PhaseRefTy(pinfo.name))
             pnames.append(pinfo.name)
-        self.run_phases_calls[id(expr)] = RunPhasesInfo(phase_names=tuple(pnames), timed=timed)
+        self.run_phases_calls[id(expr)] = RunPhasesInfo(phase_names=tuple(pnames), timed=timed, budgeted=budgeted)
         self.call_targets[id(expr)] = CallTargetInfo(kind="run_phases", name="run_phases")
         return self._record_expr(expr, UNIT_TY)
 
