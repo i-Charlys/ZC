@@ -211,6 +211,11 @@ def _wrap_int(val: int, ty_name: Optional[str]) -> int:
     return u
 
 
+def _shift_width(ty_name: Optional[str]) -> int:
+    info = _int_bounds(ty_name) if ty_name else None
+    return info[3] if info is not None else 64
+
+
 def _check_signed_comptime_bounds(
     val: int, ty_name: Optional[str], op: str, span: SourceSpan
 ) -> int:
@@ -221,7 +226,9 @@ def _check_signed_comptime_bounds(
     if info is None:
         return val
     lo, hi, is_signed, _bits = info
-    if is_signed and (val < lo or val > hi):
+    if not is_signed:
+        return _wrap_int(val, ty_name)
+    if val < lo or val > hi:
         raise ZcError.single(
             code="E2010",
             message=f"signed integer overflow in comptime `{op}`: {val} is outside `{ty_name}` range [{lo}, {hi}]",
@@ -895,7 +902,7 @@ class ComptimeEvaluator:
         if op == "^":
             return _CtVal(li ^ ri, ty)
         if op == "<<":
-            if ri < 0 or ri >= 64:
+            if ri < 0 or ri >= _shift_width(ty):
                 raise ZcError.single(
                     code="E2010",
                     message=f"shift count {ri} out of bounds in comptime expression",
@@ -906,7 +913,7 @@ class ComptimeEvaluator:
                 res = _wrap_int(res, ty)
             return _CtVal(res, ty)
         if op == ">>":
-            if ri < 0 or ri >= 64:
+            if ri < 0 or ri >= _shift_width(ty):
                 raise ZcError.single(
                     code="E2010",
                     message=f"shift count {ri} out of bounds in comptime expression",
@@ -1323,7 +1330,8 @@ class ComptimeEvaluator:
                     fty = "f32" if name == "fabsf" else x.ty_name
                     return _CtVal(_round_ieee754(abs(x.val), fty), fty)
                 xi = self._expect_int(x, expr.args[0].span)
-                return _CtVal(-xi if xi < 0 else xi, x.ty_name)
+                res = _check_signed_comptime_bounds(-xi if xi < 0 else xi, x.ty_name, "abs", expr.span)
+                return _CtVal(res, x.ty_name)
             if name in ("sqrt", "sqrtf", "floor", "ceil", "sin", "cos") and len(expr.args) == 1:
                 x = self.eval_expr(expr.args[0])
                 if not isinstance(x.val, float):

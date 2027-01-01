@@ -1839,6 +1839,23 @@ static inline uint64_t zc_rt_u64_rem_chk(uint64_t a, uint64_t b) {
     return a % b;
 }
 
+/* A count outside 0..width-1 is C undefined behaviour: trap. A negative count becomes a
+ * huge unsigned one. A constant or masked count folds the test away. */
+static inline uint32_t zc_rt_shamt(uint64_t s, uint32_t width) {
+    if (ZC_RT_UNLIKELY(s >= (uint64_t)width)) {
+        zc_rt_trap("shift count out of range", s, (uint64_t)width);
+    }
+    return (uint32_t)s;
+}
+
+/* `abs` of the smallest value of a signed type does not fit that type. */
+static inline int64_t zc_rt_abs_chk(int64_t x, uint32_t width) {
+    if (ZC_RT_UNLIKELY(x == (int64_t)(0u - (UINT64_C(1) << (width - 1u))))) {
+        zc_rt_trap("signed integer overflow in abs", (uint64_t)x, (uint64_t)width);
+    }
+    return x < 0 ? -x : x;
+}
+
 static inline int32_t zc_rt_i32_div_chk(int32_t a, int32_t b) {
     if (ZC_RT_UNLIKELY(b == 0)) {
         zc_rt_trap("signed i32 division by zero", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
