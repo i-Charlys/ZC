@@ -23,7 +23,7 @@ from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_ast import (
     CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
-    CInitList, CIntLit, CStrLit, CLiftUnit, CMember, CReturn, CStmt, CTernary, CType,
+    CBaseTypeNode, CInitList, CIntLit, CPtrNode, CStmtExpr, CStrLit, CLiftUnit, CMember, CReturn, CStmt, CTernary, CType,
     CUnaryOp, CVarDecl, CWhile,
 )
 
@@ -100,6 +100,11 @@ VOID = Ty("void")
 def _from_ctype(ct: CType, enums: Optional[Dict[str, str]] = None) -> Ty:
     if ct.array_dims:
         raise ZC64Error("array types are not supported yet")
+    # Both change what an access means; a plain load or store would be wrong.
+    if ct.is_volatile or any(ct.ptr_volatile):
+        raise ZC64Error("`volatile` is not supported yet")
+    if ct.address_space or any(ct.ptr_address_space):
+        raise ZC64Error("named address spaces are not supported yet")
     if ct.kind == "fn_ptr" or ct.params or ct.ret is not None:
         return Ty(
             "fn", max(ct.ptr_depth, 1),
@@ -276,7 +281,7 @@ class _Fn:
             if e.target_type.kind == "void" and not e.target_type.ptr_depth:
                 s, _, _ = self.expr(e.expr)
                 return s, VOID, None
-            dst = self.tr.ty(e.target_type)
+            dst = self.ctype(e.target_type)
             s, t, lit = self.expr(e.expr)
             if dst.is_int and lit is not None:
                 return _lit(lit, dst), dst, lit
@@ -285,6 +290,8 @@ class _Fn:
             return self.cast(s, t, dst), dst, None
         if isinstance(e, CCall):
             return self.call(e)
+        if isinstance(e, CStmtExpr):
+            return self.statement_expr(e)
         if isinstance(e, CIndex):
             s, t = self.element(e.base, e.index)
             return f"raw_read({s})", t.deref(), None
@@ -317,6 +324,57 @@ class _Fn:
         result = self.expr(e)
         self.pre = saved
         return result
+
+    def statement_expr(self, e: CStmtExpr) -> Tuple[str, Ty, Optional[int]]:
+        """`({ ...; v })` becomes a ZC block expression, which scopes the same way."""
+        stmts = e.block.stmts
+        tail = stmts[-1].expr if stmts and isinstance(stmts[-1], CExprStmt) else None
+        saved = self.out, self.pre, dict(self.scope), set(self.struct_locals), self.depth
+        self.out, self.pre, self.depth = [], [], 1
+        for sub in stmts[:-1] if tail is not None else stmts:
+            self.stmt(sub)
+        value, ty = "", VOID
+        if isinstance(tail, CCast) and tail.target_type.kind == "void" and not tail.target_type.ptr_depth:
+            self.effect(tail)
+        elif tail is not None and self.is_effect_only(tail):
+            self.effect(tail)
+        elif tail is not None:
+            value, ty, _ = self.expr(tail)
+        self.flush()
+        body = self.out
+        self.out, self.pre, self.scope, self.struct_locals, self.depth = saved
+        if not value:
+            self.pre += ["{", *body, "}"]
+            return "", VOID, None
+        tmp = self.tr.fresh("_v")
+        self.pre += [f"{tmp}: {ty.zc()} := {{", *body, f"    {value}", "}"]
+        return tmp, ty, None
+
+    def is_effect_only(self, e: CExpr) -> bool:
+        """A `void` call (or a nested block of them) has no value to hand back."""
+        if isinstance(e, CCall) and isinstance(e.callee, CIdent) and e.callee.name not in self.scope:
+            target = self.tr.defined.get(e.callee.name) or self.tr.prototypes.get(e.callee.name)
+            return bool(target) and target.ret_type.kind == "void" and not target.ret_type.ptr_depth
+        return False
+
+    def ctype(self, ct: CType) -> Ty:
+        """Like `Translator.ty`, with `typeof` resolved against the locals in scope."""
+        if ct.kind != "typeof":
+            return self.tr.ty(ct)
+        inner = ct.declarator
+        depth = 0
+        while isinstance(inner, CPtrNode):
+            inner, depth = inner.inner, depth + 1
+        if not isinstance(inner, CBaseTypeNode) or inner.typeof_expr is None:
+            raise ZC64Error(f"unsupported `typeof` in `{self.fn.name}`")
+        named = inner.typeof_expr
+        if isinstance(named, CIdent) and named.name in self.scope:
+            base = self.scope[named.name]
+        else:
+            _, base, _ = self.peek(named)
+        if inner.is_volatile:
+            raise ZC64Error("`volatile` is not supported yet")
+        return Ty(base.base, base.ptr + depth, base.const or inner.is_const, base.name, base.params, base.ret)
 
     def global_value(self, name: str) -> Tuple[str, Ty, Optional[int]]:
         var = self.tr.use_global(name)
@@ -502,6 +560,10 @@ class _Fn:
         elif isinstance(e, CCall):
             s, _, _ = self.call(e)
             self.pre.append(s)
+        elif isinstance(e, CStmtExpr):
+            s, _, _ = self.statement_expr(e)
+            if s:
+                self.pre.append(f"_ := {s}")
         elif isinstance(e, CCast) and e.target_type.kind == "void" and not e.target_type.ptr_depth:
             if isinstance(e.expr, CIdent):
                 self.pre.append(f"_ := {self.expr(e.expr)[0]}")
@@ -521,11 +583,16 @@ class _Fn:
     def declare(self, st: CVarDecl) -> None:
         if st.is_static:
             raise ZC64Error(f"static local `{st.name}` in `{self.fn.name}` is not supported yet")
-        ty = self.tr.ty(st.type)
+        if st.type.kind == "struct" and not st.type.name and st.type.inline_fields:
+            ty = self.tr.anonymous_struct(st.type, st.span.line)
+        else:
+            ty = self.ctype(st.type)
         name = _ident(st.name)
         if ty.base == "struct" and not ty.ptr:
             self.declare_struct(st, ty)
             return
+        # `typeof(p) p = (typeof(p))(x)` is how kernel macros convert a pointer.
+        self.scope[st.name] = ty
         if st.init is None:
             init = "false" if ty.base == "bool" and not ty.ptr else self.cast("0", INT, ty, 0)
         else:
@@ -755,6 +822,7 @@ class Translator:
         # External functions this module calls, declared once at the top.
         self.externs: Dict[str, Tuple[List[Ty], Ty]] = {}
         self.used_globals: Dict[str, _Global] = {}
+        self.packed: Dict[tuple, str] = {}
         self.globals = {}
         for g in unit.globals:
             if g.name.startswith("__UNIQUE_ID___addressable_") or g.is_register or g.asm_reg:
@@ -766,6 +834,23 @@ class Translator:
 
     def ty(self, ct: CType) -> Ty:
         return _from_ctype(ct, self.enum_types)
+
+    def anonymous_struct(self, ct: CType, line: int) -> Ty:
+        """`struct { T x; } __packed *`: how the kernel reads unaligned memory."""
+        if not 0 < line <= len(self.source_lines) or "packed" not in self.source_lines[line - 1]:
+            raise ZC64Error("anonymous struct types are only supported when packed")
+        depth = ct.ptr_depth
+        if depth != 1:
+            raise ZC64Error("anonymous struct types are only supported behind one pointer")
+        fields_ = {f.name: self.ty(f.type) for f in ct.inline_fields}
+        if any(t.base == "struct" and not t.ptr for t in fields_.values()):
+            raise ZC64Error("nested struct in an anonymous struct is not supported yet")
+        shape = tuple((n, t.zc()) for n, t in fields_.items())
+        name = self.packed.get(shape)
+        if name is None:
+            name = self.packed[shape] = f"ZcPacked{len(self.packed) + 1}"
+            self.used_structs[name] = fields_
+        return Ty("struct", depth, ct.is_const, name)
 
     def by_value(self, ty: Ty) -> Ty:
         """A struct passed or returned by value needs its layout in the module."""
@@ -949,7 +1034,8 @@ class Translator:
         head += [f"// export: {name}" for name in self.exported()]
         head.append("")
         for name, struct_fields in self.used_structs.items():
-            head.append(f"extern struct {name} {{")
+            kind = "packed" if name in self.packed.values() else "extern"
+            head.append(f"{kind} struct {name} {{")
             for fname, ty in struct_fields.items():
                 if ty.is_address:
                     head.append(f"    {_ident(fname)}: u64,  // {ty.zc()}")

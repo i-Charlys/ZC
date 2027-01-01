@@ -224,6 +224,42 @@ class TestNative64Zc(unittest.TestCase):
         with self.assertRaises(ZC64Error):
             translate_unit(parse_c_source("int next(int x) { return x; }"))
 
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_statement_expressions_and_unaligned_reads(self) -> None:
+        src = (
+            "typedef unsigned long long u64;\n"
+            "static u64 load(const void *p) { return (u64)(({ const struct { u64 x; } __attribute__((__packed__)) "
+            "*__pptr = (typeof(__pptr))(p); __pptr->x; })); }\n"
+            "u64 both(const unsigned char *p) { u64 a = load(p + 1); return a + ({ int __r = 2; __r * 3; }) "
+            "+ ({ int __r = 5; __r; }); }\n"
+        )
+        main = (
+            "#include <stdio.h>\nunsigned long long both(const unsigned char *p);\n"
+            "int main(void) { unsigned char b[32]; for (int i = 0; i < 32; i++) b[i] = (unsigned char)(i * 37 + 5);\n"
+            "  printf(\"%llu\\n\", both(b)); return 0; }\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(src), source=src), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "orig.c").write_text(src, encoding="utf-8")
+            (work / "main.c").write_text(main, encoding="utf-8")
+            out = []
+            for lib in ("orig.c", "m.c"):
+                exe = work / lib.replace(".c", "")
+                subprocess.run(
+                    [CC, "-std=gnu11", "-O2", f"-I{REPO_ROOT / 'csrc'}", "-o", str(exe),
+                     str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
+                    capture_output=True, text=True, timeout=120, check=True,
+                )
+                out.append(subprocess.run([str(exe)], capture_output=True, text=True,
+                                          timeout=60, check=True).stdout)
+        self.assertEqual(out[0], out[1])
+
+    def test_volatile_access_is_not_turned_into_a_plain_one(self) -> None:
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source("int f(volatile int *p) { return *p; }"))
+
     def test_mutable_global_needs_raw(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             res = _compile_zc(
