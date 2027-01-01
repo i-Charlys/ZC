@@ -445,6 +445,158 @@ ZC_COL_FN bool zc_col_add_i64(int64_t a, int64_t b, int64_t *out) {
     return true;
 }
 
+/* ---- Deciding for a whole chunk from its block's window ---------------------
+ * A compiled loop asks these before it looks at the rows. Values of a block
+ * narrower than 8 bytes lie in [base, base + mask]; that window never wraps. */
+
+/* 0: no row of the block is in [lo, hi]; 1: every row is; 2: look at the rows. */
+ZC_COL_FN int zc_col_match(const ZcCol *c, uint64_t first, int64_t lo, int64_t hi) {
+    const ZcColMeta *m = &c->meta[first >> ZC_COL_BLOCK_LOG2];
+    if (lo > hi) return 0;
+    if (m->width >= 8u) return 2;
+    int64_t top = (int64_t)((uint64_t)m->base + zc_col_mask(m->width));
+    if (top < lo || m->base > hi) return 0;
+    return m->base >= lo && top <= hi ? 1 : 2;
+}
+
+/* How many of rows [first, first + n) are in [lo, hi]; n <= ZC_COL_CHUNK,
+ * `first` a multiple of ZC_COL_CHUNK. */
+ZC_COL_FN uint64_t zc_col_count_in(const ZcCol *c, uint64_t first, uint32_t n, int64_t lo, int64_t hi) {
+    int all = zc_col_match(c, first, lo, hi);
+    if (all != 2) return all == 1 ? n : 0u;
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    size_t j = (size_t)first & (ZC_COL_BLOCK - 1u);
+    const ZcColMeta *m = &c->meta[b];
+    const uint8_t *p = zc_col_at(c, b, j * m->width);
+    uint32_t hits = 0u;
+    if (m->width >= 8u) {
+        /* base is 0: v in [lo, hi] exactly when v - lo <= hi - lo, unsigned */
+        const zc_col_u64 *q = (const zc_col_u64 *)(const void *)p;
+        uint64_t span = (uint64_t)hi - (uint64_t)lo;
+        for (uint32_t i = 0u; i < n; ++i) hits += q[i] - (uint64_t)lo <= span;
+        return hits;
+    }
+    /* the same test on the deltas, with the bounds clipped to the window */
+    uint64_t dlo = lo > m->base ? (uint64_t)lo - (uint64_t)m->base : 0u;
+    uint64_t dhi = (uint64_t)hi - (uint64_t)m->base;
+    if (dhi > zc_col_mask(m->width)) dhi = zc_col_mask(m->width);
+    if (m->width == 1u) {
+        uint64_t above = dlo == 0u ? n : zc_col_count_bytes_gt(p, n, (uint8_t)(dlo - 1u));
+        uint64_t past = dhi >= 0xFFu ? 0u : zc_col_count_bytes_gt(p, n, (uint8_t)dhi);
+        return above - past;
+    }
+    if (m->width == 2u) {
+        const zc_col_u16 *q = (const zc_col_u16 *)(const void *)p;
+        uint16_t a = (uint16_t)dlo, span = (uint16_t)(dhi - dlo);
+        for (uint32_t i = 0u; i < n; ++i) hits += (uint16_t)(q[i] - a) <= span;
+    } else {
+        const zc_col_u32 *q = (const zc_col_u32 *)(const void *)p;
+        uint32_t a = (uint32_t)dlo, span = (uint32_t)(dhi - dlo);
+        for (uint32_t i = 0u; i < n; ++i) hits += q[i] - a <= span;
+    }
+    return hits;
+}
+
+/* A comparison with a constant, as the values it keeps: those in [lo, hi], or,
+ * with `outside`, the others. Never empty between lo and hi. */
+typedef struct ZcColRange {
+    int64_t lo, hi;
+    bool outside;
+} ZcColRange;
+
+#define ZC_COL_EQ 0
+#define ZC_COL_NE 1
+#define ZC_COL_LT 2
+#define ZC_COL_LE 3
+#define ZC_COL_GT 4
+#define ZC_COL_GE 5
+
+ZC_COL_FN ZcColRange zc_col_range(int op, int64_t k) {
+    ZcColRange r = {k, k, op == ZC_COL_NE || op == ZC_COL_LT || op == ZC_COL_GT};
+    if (op == ZC_COL_LE || op == ZC_COL_GT) r.lo = INT64_MIN;
+    if (op == ZC_COL_GE || op == ZC_COL_LT) r.hi = INT64_MAX;
+    return r;
+}
+
+ZC_COL_FN bool zc_col_in(ZcColRange r, int64_t v) {
+    return ((uint64_t)v - (uint64_t)r.lo <= (uint64_t)r.hi - (uint64_t)r.lo) != r.outside;
+}
+
+/* zc_col_match and zc_col_count_in for a ZcColRange. */
+ZC_COL_FN int zc_col_match_range(const ZcCol *c, uint64_t first, ZcColRange r) {
+    int how = zc_col_match(c, first, r.lo, r.hi);
+    return r.outside && how != 2 ? 1 - how : how;
+}
+
+ZC_COL_FN uint64_t zc_col_count_range(const ZcCol *c, uint64_t first, uint32_t n, ZcColRange r) {
+    uint64_t inside = zc_col_count_in(c, first, n, r.lo, r.hi);
+    return r.outside ? n - inside : inside;
+}
+
+/* Bits for zc_rt_i64_sum_fits: no value of the rows has a magnitude above the
+ * highest power of two set in the result. From the window, or, for a block of
+ * width 8, from the rows. */
+ZC_COL_FN uint64_t zc_col_bits(const ZcCol *c, uint64_t first, uint32_t n) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    const ZcColMeta *m = &c->meta[b];
+    uint64_t bits = 0u;
+    if (m->width < 8u) {
+        uint64_t lo = (uint64_t)m->base, hi = lo + zc_col_mask(m->width);
+        return (lo ^ (lo + lo)) | (hi ^ (hi + hi));
+    }
+    const zc_col_u64 *q = (const zc_col_u64 *)(const void *)zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * 8u);
+    for (uint32_t i = 0u; i < n; ++i) bits |= q[i] ^ (q[i] + q[i]);
+    return bits;
+}
+
+/* Sum of the rows modulo 2^64: exact once zc_rt_i64_sum_fits has said so. */
+ZC_COL_FN uint64_t zc_col_sum_chunk(const ZcCol *c, uint64_t first, uint32_t n) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    size_t j = (size_t)first & (ZC_COL_BLOCK - 1u);
+    const ZcColMeta *m = &c->meta[b];
+    unsigned w = m->width;
+    if (w == 0u) return (uint64_t)m->base * n;
+    const uint8_t *p = zc_col_at(c, b, j * w);
+    if (w == 8u) {
+        const zc_col_u64 *q = (const zc_col_u64 *)(const void *)p;
+        uint64_t s = 0u;
+        for (uint32_t i = 0u; i < n; ++i) s += q[i];
+        return s;
+    }
+    return (uint64_t)m->base * n + zc_col_sum_page(p, w, n);
+}
+
+/* zc_col_sum_chunk and zc_col_bits together: a block of width 8 is read once. */
+ZC_COL_FN uint64_t zc_col_sum_bits(const ZcCol *c, uint64_t first, uint32_t n, uint64_t *bits) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    if (c->meta[b].width < 8u) {
+        *bits = zc_col_bits(c, first, n);
+        return zc_col_sum_chunk(c, first, n);
+    }
+    const zc_col_u64 *q = (const zc_col_u64 *)(const void *)zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * 8u);
+    uint64_t s = 0u, mag = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        s += q[i];
+        mag |= q[i] ^ (q[i] + q[i]);
+    }
+    *bits = mag;
+    return s;
+}
+
+/* Adding `d` to every row of the block that holds `first` is only a new base:
+ * true when its window, shifted, stays in i64. */
+ZC_COL_FN bool zc_col_can_shift(const ZcCol *c, uint64_t first, int64_t d) {
+    const ZcColMeta *m = &c->meta[first >> ZC_COL_BLOCK_LOG2];
+    int64_t low, high;
+    return m->width < 8u && zc_col_add_i64(m->base, d, &low) &&
+           zc_col_add_i64(low, (int64_t)zc_col_mask(m->width), &high);
+}
+
+ZC_COL_FN void zc_col_shift(ZcCol *c, uint64_t first, int64_t d) {
+    ZcColMeta *m = &c->meta[first >> ZC_COL_BLOCK_LOG2];
+    m->base = (int64_t)((uint64_t)m->base + (uint64_t)d);
+}
+
 /* Signed sum with one check per block instead of one per row (widths below 8).
  * ZC_COL_EOVERFLOW when a partial total leaves i64. */
 ZC_COL_FN int zc_col_sum(const ZcCol *c, int64_t *out) {

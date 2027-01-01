@@ -85,6 +85,7 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.block_columns import MAX_LOOP_COLS, choose as choose_block_columns, loop_runs_by_block
+from zclang.block_loops import Accumulate, Shortcut, shortcut as block_shortcut
 from zclang.column_plan import plan_loop as plan_columns, sole_writer_is_setter, takes_diffs
 from zclang.errors import SourceSpan, ZcError
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
@@ -23660,11 +23661,20 @@ class _C11Codegen:
         if by_block:
             first = self._fresh_tmp("zb")
             many = self._fresh_tmp("zn")
+            short = block_shortcut(
+                stmt, used, self.tc.type_of, lambda n: self._lookup_var(n) is not None
+            )
+            # First row past the last block whose base moved: the chunks before it are done.
+            done = self._fresh_tmp("done") if short is not None and short.shifts else ""
+            if done:
+                self._emit_line(f"uint64_t {done} = 0u;")
             self._emit_line(f"for (uint32_t {first} = 0u; {first} < {cnt_tmp}; {first} += ZC_COL_CHUNK) {{")
             self._indent += 1
             self._emit_line(
                 f"uint32_t {many} = {cnt_tmp} - {first} < ZC_COL_CHUNK ? {cnt_tmp} - {first} : ZC_COL_CHUNK;"
             )
+            if short is not None:
+                self._emit_block_shortcut(short, fe.table_name, fe.state_name, first, many, done)
             for col, written in used.items():
                 sym = self._block_cols[(fe.table_name, fe.state_name, col)]
                 buf = self._fresh_tmp("zv")
@@ -23758,6 +23768,206 @@ class _C11Codegen:
             self._emit_line(f"{stop} = {di_tmp};")
         if sit is not None:
             self._emit_line(f"if ({sit['on']}) {{ ZC_SIT_DONE({sit['busy']}); }}")
+
+    def _emit_block_shortcut(
+        self, short: "Shortcut", table: str, state: str, first: str, many: str, done: str
+    ) -> None:
+        """Settle the chunk from `first` by its block's window when `short` allows it.
+
+        Each way out is a `continue`; falling through runs the loop as written.
+        """
+
+        def _col(name: str) -> str:
+            return f"&{self._block_cols[(table, state, name)]}"
+
+        def _value(e: Expr) -> str:
+            return f"(int64_t)({self._emit_expr(e)})"
+
+        self._emit_line("{")
+        self._indent += 1
+        rng = how = ""
+        cond = short.condition
+        if cond is not None:
+            rng, how = self._fresh_tmp("zr"), self._fresh_tmp("how")
+            op = {"==": "EQ", "!=": "NE", "<": "LT", "<=": "LE", ">": "GT", ">=": "GE"}[cond.op]
+            self._emit_line(f"const ZcColRange {rng} = zc_col_range(ZC_COL_{op}, {_value(cond.value)});")
+            self._emit_line(f"const int {how} = zc_col_match_range({_col(cond.column)}, {first}, {rng});")
+            self._emit_line(f"if ({how} == 0) {{ continue; }}")
+        if short.shifts:
+            # A block whose rows all take the constant only needs a new base. `first`
+            # still goes chunk by chunk: moving it here makes GCC emit a slower loop.
+            self._emit_line(f"if ({first} < {done}) {{ continue; }}")
+            every = f" && {how} == 1" if how else ""
+            self._emit_line(f"if (({first} & (ZC_COL_BLOCK - 1u)) == 0u{every}) {{")
+            self._indent += 1
+            steps: List[Tuple[str, str]] = []
+            tests: List[str] = []
+            for sh in short.shifts:
+                step = self._fresh_tmp("step")
+                self._emit_line(f"int64_t {step} = {_value(sh.value)};")
+                if sh.minus:
+                    # -INT64_MIN does not exist: 0 is shifted nowhere, the rows are walked.
+                    tests.append(f"{step} != INT64_MIN")
+                    self._emit_line(
+                        f"{step} = {step} == INT64_MIN ? {step} : (int64_t)(0u - (uint64_t){step});"
+                    )
+                tests.append(f"zc_col_can_shift({_col(sh.column)}, {first}, {step})")
+                steps.append((_col(sh.column), step))
+            self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+            self._indent += 1
+            for sym, step in steps:
+                self._emit_line(f"zc_col_shift({sym}, {first}, {step});")
+            self._emit_line(f"{done} = (uint64_t){first} + ZC_COL_BLOCK;")
+            self._emit_line("continue;")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+        if short.sums:
+            columns = any(f.column for a in short.sums for f in a.factors)
+            if cond is None:
+                self._emit_block_sums(short.sums, _col, _value, first, many)
+            elif not columns:
+                count = self._fresh_tmp("hits")
+                self._emit_line(
+                    f"const uint64_t {count} = zc_col_count_range({_col(cond.column)}, {first}, {many}, {rng});"
+                )
+                self._emit_block_sums(short.sums, _col, _value, first, many, rows=count)
+            else:
+                self._emit_line(f"if ({how} == 1) {{")
+                self._indent += 1
+                self._emit_block_sums(short.sums, _col, _value, first, many)
+                self._indent -= 1
+                self._emit_line("} else {")
+                self._indent += 1
+                self._emit_block_sums(short.sums, _col, _value, first, many, keep=(cond.column, rng))
+                self._indent -= 1
+                self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _emit_block_sums(
+        self,
+        sums: Tuple["Accumulate", ...],
+        col: Callable[[str], str],
+        value: Callable[[Expr], str],
+        first: str,
+        many: str,
+        rows: Optional[str] = None,
+        keep: Optional[Tuple[str, str]] = None,
+    ) -> None:
+        """Add a chunk to each accumulator behind one overflow test for all its rows.
+
+        `rows` is how many rows take the terms when no term reads a column;
+        `keep` is the (column, range) that picks the rows when only some do.
+        """
+        # A column is read row by row only to multiply two of them, or to pick rows.
+        loaded: Dict[str, str] = {}
+        for a in sums:
+            names = [f.column for f in a.factors if f.column]
+            if keep is not None or len(names) == 2:
+                for name in names:
+                    loaded.setdefault(name, "")
+        if keep is not None:
+            loaded.setdefault(keep[0], "")
+        for name in loaded:
+            loaded[name] = self._fresh_tmp("zv")
+            self._emit_line(f"int64_t {loaded[name]}[ZC_COL_CHUNK];")
+            self._emit_line(f"zc_col_load({col(name)}, {first}, {many}, {loaded[name]});")
+
+        # A wrapping sum never traps; a checked product in it still can.
+        checked = [not a.wrap_add or (len(a.factors) == 2 and not a.wrap_mul) for a in sums]
+        bounded = {f.column for a, test in zip(sums, checked) if test for f in a.factors if f.column}
+        bits: Dict[str, str] = {}  # column -> the bits that bound its values
+        whole: Dict[str, str] = {}  # column -> its wrapped sum, for columns not read by row
+        for a in sums:
+            for f in a.factors:
+                name = f.column
+                if not name or name in bits or name in whole:
+                    continue
+                if name in bounded:
+                    bits[name] = self._fresh_tmp("mag")
+                if name in loaded:
+                    if name in bits:
+                        self._emit_line(f"uint64_t {bits[name]} = 0u;")
+                    continue
+                if keep is None:
+                    whole[name] = self._fresh_tmp("all")
+                if name in bounded and name in whole:
+                    self._emit_line(f"uint64_t {bits[name]};")
+                    self._emit_line(
+                        f"const uint64_t {whole[name]} = "
+                        f"zc_col_sum_bits({col(name)}, {first}, {many}, &{bits[name]});"
+                    )
+                elif name in whole:
+                    self._emit_line(
+                        f"const uint64_t {whole[name]} = zc_col_sum_chunk({col(name)}, {first}, {many});"
+                    )
+
+        totals: List[str] = []
+        mags: List[List[str]] = []
+        by_row: List[str] = []  # statements of the one loop over the loaded buffers
+        for a, test in zip(sums, checked):
+            total = self._fresh_tmp("sum")
+            totals.append(total)
+            fixed: List[str] = []
+            own: List[str] = []
+            for f in a.factors:
+                if f.column:
+                    own.append(bits.get(f.column, ""))
+                    continue
+                k = self._fresh_tmp("k")
+                self._emit_line(f"const uint64_t {k} = (uint64_t){value(f.expr)};")
+                fixed.append(k)
+                if test:
+                    mag = self._fresh_tmp("mag")
+                    self._emit_line(f"const uint64_t {mag} = {k} ^ ({k} + {k});")
+                    own.append(mag)
+            mags.append(own)
+            names = [f.column for f in a.factors if f.column]
+            if keep is None and len(names) < 2 and not any(n in loaded for n in names):
+                # no row is read: a column's sum, or the constants, times the rows
+                parts = fixed + [whole[n] for n in names]
+                times = "" if names else f" * (uint64_t){rows or many}"
+                self._emit_line(f"const uint64_t {total} = {' * '.join(parts)}{times};")
+                continue
+            self._emit_line(f"uint64_t {total} = 0u;")
+            term = " * ".join(fixed + [f"(uint64_t){loaded[n]}[zi]" for n in names])
+            if keep is not None:
+                term = f"({term}) & (0u - (uint64_t)zc_col_in({keep[1]}, {loaded[keep[0]]}[zi]))"
+            by_row.append(f"{total} += {term};")
+        scanned = [n for n in loaded if n in bits]
+        if by_row or scanned:
+            self._emit_line(f"for (uint32_t zi = 0u; zi < {many}; ++zi) {{")
+            self._indent += 1
+            for name in scanned:
+                v = f"(uint64_t){loaded[name]}[zi]"
+                self._emit_line(f"{bits[name]} |= {v} ^ ({v} + {v});")
+            for line in by_row:
+                self._emit_line(line)
+            self._indent -= 1
+            self._emit_line("}")
+
+        tests: List[str] = []
+        applies: List[str] = []
+        for a, total, own, test in zip(sums, totals, mags, checked):
+            acc_vb = self._lookup_var(a.acc)
+            assert acc_vb is not None
+            acc = acc_vb.c_name
+            if test:
+                second = own[1] if len(own) > 1 else "UINT64_C(0)"
+                base = "INT64_C(0)" if a.wrap_add else acc
+                tests.append(f"zc_rt_i64_sum_fits({base}, {own[0]}, {second}, (uint64_t){many})")
+            applies.append(f"{acc} = (int64_t)((uint64_t){acc} {'-' if a.minus else '+'} {total});")
+        if tests:
+            self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+            self._indent += 1
+        for line in applies:
+            self._emit_line(line)
+        self._emit_line("continue;")
+        if tests:
+            self._indent -= 1
+            self._emit_line("}")
 
     def _block_cols_used(self, stmt: ForEachStmt, fe: Any) -> Dict[str, bool]:
         """Block columns of the loop row that the body touches -> whether it writes them."""
