@@ -1,18 +1,17 @@
-"""Decide which `for row in Table.State` loops may read table columns directly.
+"""Decide which `for row in Table.State` loops may use table columns directly.
 
-Three things a loop can take from a column, all only when its body calls nothing:
+Three things a loop can take from a column, all only when its body calls nothing
+that could touch a table (conversions and pure functions of scalars are fine):
 
   * direct load: read `row.col` straight from the column instead of going
-    through the checked per-row getter. Nothing in the body can remove a row or
-    write `col`, so the getter could only have returned that same value.
+    through the checked per-row getter. Nothing in the body can remove a row, so
+    the getter could only have read that same cell.
+  * direct store: write `row.col = ...` straight to the column the same way. The
+    rows are marked dirty once, after the loop.
   * loop-level bounds check: `arr[row.col]` on a fixed array needs no per-row
     check if every value ever written to `col` is below `arr.len()`. The code
     generator keeps that upper bound (`zc_tbl_T_ub_N`) in the column setter and
     tests it once before the loop.
-
-  * direct store: write `row.col = ...` straight into the column, for a scalar
-    column, when no other table loop runs inside this one. The generator still
-    drops the ones an incremental view follows, which must be told row by row.
 
 The upper bound is only complete if the generated setter is the one way a value
 can enter a column, so any construct that could write table memory behind it
@@ -22,16 +21,14 @@ turns the second rewrite off for the whole program.
 from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
-from typing import Any, Dict, Iterator, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterator, Optional, Set, Tuple
 
 from zclang.ast import (
     AssignStmt,
-    BreakStmt,
     CallExpr,
     CastExpr,
     CImportDecl,
     ClosureExpr,
-    ContinueStmt,
     CSourceDecl,
     DeferStmt,
     ExternBlock,
@@ -46,8 +43,6 @@ from zclang.ast import (
     PhaseDef,
     Program,
     RawBlockExpr,
-    ReturnStmt,
-    TryExpr,
 )
 from zclang.typesys import FixedArrayTy, PrimTy, RowViewTy, is_unsigned_int_type
 
@@ -63,10 +58,10 @@ _OPAQUE_IN_LOOP = (CallExpr, ClosureExpr, DeferStmt, RawBlockExpr, ParForStmt, P
 @dataclass(frozen=True)
 class ColumnLoopPlan:
     direct: Tuple[str, ...]  # columns of the loop row read straight from memory
+    stores: Tuple[str, ...]  # columns of the loop row written straight to memory
+    every_row: Tuple[str, ...]  # stores no condition guards: marked dirty in one go
     limits: Dict[str, int]  # column -> smallest fixed array it indexes
     bounded_index_ids: Set[int]  # ids of the index expressions `limits` covers
-    stores: Tuple[str, ...] = ()  # columns of the loop row written straight to memory
-    every_row: Tuple[str, ...] = ()  # `stores` written once for every row, whatever the values
 
 
 def _walk(node: Any) -> Iterator[Any]:
@@ -86,7 +81,14 @@ def sole_writer_is_setter(prog: Program) -> bool:
     return not any(isinstance(n, _UNTRACKED_WRITERS) for n in _walk(prog.items))
 
 
-def plan_loop(stmt: ForEachStmt, tc: Any, check_bounds: bool) -> Optional[ColumnLoopPlan]:
+def takes_diffs(prog: Program) -> bool:
+    """Something reads the dirty marks, and then how many there are matters."""
+    return any(isinstance(n, FieldExpr) and n.field == "diff" for n in _walk(prog.items))
+
+
+def plan_loop(
+    stmt: ForEachStmt, tc: Any, check_bounds: bool, is_pure: Callable[[str], bool]
+) -> Optional[ColumnLoopPlan]:
     # The table is evaluated once more to take the column pointers.
     if any(isinstance(n, CallExpr) for n in _walk(stmt.iterable)):
         return None
@@ -94,11 +96,15 @@ def plan_loop(stmt: ForEachStmt, tc: Any, check_bounds: bool) -> Optional[Column
     columns = tc.tables[info.table_name].state_map[info.state_name].col_map
     reads: Set[str] = set()
     written: Set[str] = set()
-    stored: Set[str] = set()
-    other_writes: Set[str] = set()
+    mine: Set[str] = set()  # written through the loop's own row
     indexed: list = []
+    bound = {getattr(n, "name", None) for n in _walk(stmt.body) if not isinstance(n, IdentExpr)}
     for node in _walk(stmt.body):
-        if isinstance(node, _OPAQUE_IN_LOOP):
+        if isinstance(node, CallExpr):
+            callee = node.callee
+            if not (isinstance(callee, IdentExpr) and callee.name not in bound and is_pure(callee.name)):
+                return None
+        elif isinstance(node, _OPAQUE_IN_LOOP):
             return None
         # Another binding of the row's name would make the matches below wrong.
         # `let`, patterns, loop variables and `if x := ...` all carry it as a
@@ -114,49 +120,43 @@ def plan_loop(stmt: ForEachStmt, tc: Any, check_bounds: bool) -> Optional[Column
                 if isinstance(rty, RowViewTy) and rty.table_name == info.table_name:
                     written.add(target.field)
                     if _is_row(target.target, stmt.var):
-                        stored.add(target.field)
-                    else:
-                        other_writes.add(target.field)
+                        mine.add(target.field)
         if isinstance(node, FieldExpr) and _is_row(node.target, stmt.var):
             reads.add(node.field)
         if isinstance(node, IndexExpr):
             indexed.append(node)
-    # A table loop inside this one may group or move what these pointers reach.
-    if any(isinstance(n, ForEachStmt) for n in _walk(stmt.body)):
-        stored = set()
-    stores = tuple(
-        sorted(c for c in stored - other_writes if c in columns and isinstance(columns[c].ty, PrimTy))
-    )
-    direct = tuple(sorted(c for c in (reads - written) | (reads & set(stores)) if c in columns))
+    # A loop that holds another table loop keeps the setters, and reads the getters
+    # for what it writes: the inner loop may hold those values by situation.
+    nested = any(isinstance(n, ForEachStmt) for n in _walk(stmt.body))
+    direct = tuple(sorted(c for c in (reads - written if nested else reads) if c in columns))
+    stores = () if nested else tuple(sorted(c for c in mine if c in columns))
     if not direct and not stores:
         return None
-    every_row: Tuple[str, ...] = ()
-    if not any(isinstance(n, (BreakStmt, ContinueStmt, ReturnStmt, TryExpr)) for n in _walk(stmt.body)):
-        top = {
-            st.target.field
-            for st in stmt.body.stmts
-            if isinstance(st, AssignStmt) and isinstance(st.target, FieldExpr) and _is_row(st.target.target, stmt.var)
-        }
-        every_row = tuple(c for c in stores if c in top)
+    top = {
+        s.target.field
+        for s in stmt.body.stmts
+        if isinstance(s, AssignStmt) and isinstance(s.target, FieldExpr) and _is_row(s.target.target, stmt.var)
+    }
 
     limits: Dict[str, int] = {}
     bounded: Set[int] = set()
     # A loop that holds another table loop is not copied: the copies would multiply.
-    if check_bounds and not any(isinstance(n, ForEachStmt) for n in _walk(stmt.body)):
+    if check_bounds and not nested:
         for node in indexed:
             index = node.index
             while isinstance(index, CastExpr) and _widens(tc, index):
                 index = index.expr
             if not (isinstance(index, FieldExpr) and _is_row(index.target, stmt.var)):
                 continue
-            if index.field not in direct or index.field in written or not is_unsigned_int_type(columns[index.field].ty):
+            # The bound is tested before the loop: the loop must not raise it.
+            if index.field in written or index.field not in direct or not is_unsigned_int_type(columns[index.field].ty):
                 continue
             arr_ty = tc.type_of(node.target)
             if not isinstance(arr_ty, FixedArrayTy):
                 continue
             limits[index.field] = min(arr_ty.size, limits.get(index.field, arr_ty.size))
             bounded.add(id(node.index))
-    return ColumnLoopPlan(direct, limits, bounded, stores, every_row)
+    return ColumnLoopPlan(direct, stores, tuple(c for c in stores if c in top), limits, bounded)
 
 
 def _is_row(expr: Any, var: str) -> bool:
