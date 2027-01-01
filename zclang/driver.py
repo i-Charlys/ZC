@@ -2222,6 +2222,7 @@ def compile_source(
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
     no_prefetch: bool = False,
+    vulkan: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     _load_compiler_imports()
@@ -2343,6 +2344,7 @@ def compile_source(
         # The cache is static memory: `--tiny` and `--ram-budget` keep the plain loop.
         situations=not (no_situations or tiny or ram_budget is not None),
         situation_sink=situation_rows,
+        vulkan=vulkan,
     )
 
     if dump_situations:
@@ -2390,14 +2392,17 @@ def compile_source(
         print(f"  warnings          : {len(warnings)}")
 
     if emit_gpu is not None:
-        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl"}
+        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl", "spirv": ".spv"}
         if emit_gpu_dir is not None:
             out_dir = Path(emit_gpu_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             for b in gpu_bundles:
                 for d_name, d_src in b.sources.items():
                     ext = _EXT_MAP.get(d_name, f".{d_name}")
-                    (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
+                    if d_name == "spirv" and getattr(b, "spirv_binary", None) is not None:
+                        (out_dir / f"{b.kernel_name}{ext}").write_bytes(b.spirv_binary)
+                    else:
+                        (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
         else:
             # Print emitted GPU shaders cleanly to stdout when no --emit-gpu-dir given
             for b in gpu_bundles:
@@ -2831,17 +2836,23 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
     parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
     parser.add_argument(
+        "--vulkan",
+        dest="vulkan",
+        action="store_true",
+        help="Run `par(gpu)` loops on the CPU and a Vulkan device together",
+    )
+    parser.add_argument(
         "--emit-gpu",
         dest="emit_gpu",
-        choices=["wgsl", "msl", "opencl", "all"],
+        choices=["wgsl", "msl", "opencl", "spirv", "all"],
         default=None,
-        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, or `all`)",
+        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, `spirv`, or `all`)",
     )
     parser.add_argument(
         "--emit-gpu-dir",
         dest="emit_gpu_dir",
         default=None,
-        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`) into directory",
+        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`/`.spv`) into directory",
     )
     parser.add_argument(
         "--dump-fusion",
@@ -5475,6 +5486,7 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
+                vulkan=ns.vulkan,
                 ram_budget=ns.ram_budget,
             )
         except ZcError as err:

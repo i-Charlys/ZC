@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import sys
+
 from dataclasses import dataclass, fields, is_dataclass
 import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
@@ -774,6 +776,7 @@ class _C11Codegen:
         ram_budget_rep: Optional[Any] = None,
         situations: bool = True,
         situation_sink: Optional[List[Dict[str, Any]]] = None,
+        vulkan: bool = False,
     ) -> None:
         self.prog = prog
         self.tc = tc
@@ -833,6 +836,9 @@ class _C11Codegen:
         self._situation_seen: List[object] = []
         self._situation_writes: Optional[Tuple[str, Dict[str, int], str]] = None
         self._emit_gpu = emit_gpu
+        self._vulkan = vulkan
+        self._uses_vk_runtime = False
+        self._last_gpu_bundle: Optional[Any] = None
         self._gpu_bundles_sink = gpu_bundles_sink
         self.uses_gpu_runtime = bool(getattr(tc, "gpu_loops", None))
         self.uses_zc20_tables = bool(getattr(tc, "tables", None))
@@ -3552,6 +3558,8 @@ class _C11Codegen:
             lines.append('#include "zc_zerocopy_validator_gen.h"')
         if self.uses_gpu_runtime:
             lines.append('#include "zc_gpu_runtime.h"')
+        if self._uses_vk_runtime:
+            lines.append('#include "zc_vk_runtime.h"')
         if self.uses_zc20_tables:
             lines.append('#include "zc_table_state.h"')
         if self.uses_zc20_dbsp:
@@ -21058,6 +21066,7 @@ class _C11Codegen:
         *,
         reduce_op: Optional[str] = None,
         reduce_ty: Optional[Type] = None,
+        spirv: bool = False,
     ) -> List[str]:
         """Generate & embed OpenCL/MSL/WGSL kernels via `zclang.codegen_gpu`, returning embedded C var names."""
         from zclang.codegen_gpu import (
@@ -21099,6 +21108,10 @@ class _C11Codegen:
 
         target_langs: Any = self._emit_gpu if self._emit_gpu else "all"
         strict_f64 = (self._emit_gpu in ("wgsl", "msl"))
+        if spirv:
+            from zclang.codegen_gpu import _normalize_target_langs
+
+            target_langs = tuple(dict.fromkeys((*_normalize_target_langs(target_langs), "spirv")))
         try:
             bundle = emit_gpu_kernels(
                 node,
@@ -21119,6 +21132,7 @@ class _C11Codegen:
                 span=gerr.span or getattr(node, "span", None),
                 kind="gpu_codegen_error",
             )
+        self._last_gpu_bundle = bundle
         if self._gpu_bundles_sink is not None:
             self._gpu_bundles_sink.append(bundle)
         var_prefix = f"zc_gpu_src_{kernel_name}"
@@ -21154,7 +21168,18 @@ class _C11Codegen:
             ctx_fields.append("    uint8_t _unused;")
 
         kernel_name = f"zc_gpu_for_{pid}"
-        embedded_vars = self._emit_gpu_kernel_bundle(stmt, kernel_name)
+        vk_plan, vk_why = None, ""
+        if self._vulkan:
+            from zclang.gpu_vulkan import plan_vulkan_loop
+
+            vk_plan, vk_why = plan_vulkan_loop(stmt, self.tc, meta, idx_ty)
+            if vk_plan is None:
+                print(
+                    f"note: line {stmt.span.start_line}: this `par(gpu)` loop stays on the CPU: {vk_why}",
+                    file=sys.stderr,
+                )
+        embedded_vars = self._emit_gpu_kernel_bundle(stmt, kernel_name, spirv=vk_plan is not None)
+        vk_bundle = self._last_gpu_bundle
 
         ctx_struct_name = f"ZcGpuForCtx_{pid}"
         fn_name = f"zc_gpu_for_host_{pid}"
@@ -21193,17 +21218,25 @@ class _C11Codegen:
         self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
         self._emit_line("(void)zc_ctx;")
         self._unpack_par_loop_captures(captures, include_env=include_env)
-        iv_c = self._fresh_c_var(stmt.var)
-        self._emit_line("for (int64_t zc_gi = zc_lo; zc_gi < zc_hi; zc_gi++) {")
-        self._indent += 1
-        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_gi;")
-        self._push_scope()
-        self._bind_var(_VarBinding(zc_name=stmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
-        for sub_st in stmt.body.stmts:
-            self._emit_stmt(sub_st)
-        self._pop_scope(emit_cleanup=True)
-        self._indent -= 1
-        self._emit_line("}")
+        # Lower the body as an ordinary `for` over [lo, hi), as `par for` does, so that
+        # nothing in it (a trailing `if`, a `defer`) is treated differently.
+        lo_c = self._fresh_tmp("gpu_lo_t")
+        hi_c = self._fresh_tmp("gpu_hi_t")
+        self._emit_line(f"{idx_c_ty} {lo_c} = ({idx_c_ty})zc_lo;")
+        self._emit_line(f"{idx_c_ty} {hi_c} = ({idx_c_ty})zc_hi;")
+        lo_ident = IdentExpr(name="__zc_gpu_lo", span=stmt.span)
+        hi_ident = IdentExpr(name="__zc_gpu_hi", span=stmt.span)
+        for ident, c_name in ((lo_ident, lo_c), (hi_ident, hi_c)):
+            self._bind_var(
+                _VarBinding(zc_name=ident.name, c_name=c_name, ty=idx_ty, mult=Mult.MANY, storage=None)
+            )
+            self.tc.expr_types[id(ident)] = idx_ty
+        synth_for = ForStmt(var=stmt.var, start=lo_ident, end=hi_ident, body=stmt.body, span=stmt.span)
+        try:
+            self._emit_for_stmt(synth_for)
+        finally:
+            self.tc.expr_types.pop(id(lo_ident), None)
+            self.tc.expr_types.pop(id(hi_ident), None)
 
         self._par_loop_defs.append(
             f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
@@ -21222,8 +21255,66 @@ class _C11Codegen:
         space_enum = self._gpu_exec_space_enum_c(stmt.exec_space)
         self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
         self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
+        if self._vulkan:
+            self._emit_vulkan_dispatch(vk_plan, vk_bundle, captures, ctx_var, fn_name, pid, lo_tmp, hi_tmp)
+            return
         self._emit_line(
             f"zc_rt_assert(zc_gpu_dispatch_auto({space_enum}, {gidx_c}, {lo_tmp}, {hi_tmp}, {halo_c}, {fn_name}, &{ctx_var}) == 0, \"gpu dispatch\");"
+        )
+
+    def _emit_vulkan_dispatch(
+        self,
+        plan: Optional[Any],
+        bundle: Any,
+        captures: List[Tuple[str, _VarBinding]],
+        ctx_var: str,
+        fn_name: str,
+        pid: int,
+        lo_tmp: str,
+        hi_tmp: str,
+    ) -> None:
+        """`--vulkan`: split the rows between the CPU threads and a Vulkan device (`zc_vk_runtime.h`)."""
+        self._uses_vk_runtime = True
+        slices = {name for name, vb in captures if isinstance(vb.ty, SliceTy)}
+        scalars = {name for name, _vb in captures}
+        ready = (
+            plan is not None
+            and bundle.spirv_binary is not None
+            and {b.name for b in bundle.spirv_bindings} == set(plan.arrays)
+            and set(plan.arrays) <= slices
+            and all(f.name in scalars for f in bundle.spirv_push_constants if f.offset != 0)
+        )
+        if not ready:
+            self._emit_line(f"zc_vk_all_cpu({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, \"loop not eligible\");")
+            return
+        words = f"zc_gpu_src_zc_gpu_for_{pid}_spirv_words"
+        local = bundle.workgroup_size
+        if local not in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024):
+            local = 64
+        bindings = sorted(bundle.spirv_bindings, key=lambda b: b.binding)
+        push_words = max(1, bundle.spirv_push_constant_bytes // 4)
+        push = ["0u"] * push_words
+        for field in bundle.spirv_push_constants:
+            if field.offset != 0:
+                push[field.offset // 4] = f"(uint32_t){ctx_var}.cap_{_mangle_ident(field.name)}"
+        args = []
+        for b in bindings:
+            lo_off, hi_off, written = plan.arrays[b.name]
+            slot = f"{ctx_var}.cap_{_mangle_ident(b.name)}"
+            args.append(
+                f"{{(void *){slot}.data, (uint64_t){slot}.len, {lo_off}, {hi_off}, {int(written)}u}}"
+            )
+        kern = self._fresh_tmp("vk_kernel")
+        args_var = self._fresh_tmp("vk_args")
+        push_var = self._fresh_tmp("vk_push")
+        self._emit_line(
+            f"static ZcVkKernel {kern} = {{.words = (const uint32_t *){words}, .bytes = sizeof({words}), "
+            f".local = {local}u, .nargs = {len(bindings)}u, .push_words = {push_words}u}};"
+        )
+        self._emit_line(f"ZcVkArg {args_var}[] = {{{', '.join(args)}}};")
+        self._emit_line(f"uint32_t {push_var}[] = {{{', '.join(push)}}};")
+        self._emit_line(
+            f"zc_vk_for(&{kern}, {args_var}, {push_var}, {lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var});"
         )
 
     def _emit_gpu_par_reduce_expr(self, expr: ParReduceExpr, res_ty: Type) -> str:
@@ -23125,6 +23216,7 @@ def emit_c11(
     prefetch: bool = True,
     situations: bool = True,
     situation_sink: Optional[List[Dict[str, Any]]] = None,
+    vulkan: bool = False,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
     prog = with_phase_fns(prog, tc)
@@ -23151,6 +23243,7 @@ def emit_c11(
         prefetch=prefetch,
         situations=situations,
         situation_sink=situation_sink,
+        vulkan=vulkan,
     ).generate()
 
 
