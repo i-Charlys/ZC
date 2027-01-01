@@ -113,6 +113,41 @@ fn main() -> i32 {
         for expr in ("127i8 + 1i8", "1u32 << 32u32", "abs(-128i8)"):
             self.rejected(f"fn main() -> i32 {{\n    _ := comptime {{ {expr} }}\n    0i32\n}}\n", "E2010")
 
+    def test_reentered_function_keeps_its_own_buffer(self) -> None:
+        """A large array of a function a closure can call back is not shared static storage."""
+        self.runs("""
+fn use_big(val: i64, cb: fn(i64) -> i64, depth: i64) -> i64 {
+    buf := [0i64; 1024]
+    buf[0] = val
+    if depth > 0i64 {
+        _ := cb(depth - 1i64)
+    }
+    buf[0]
+}
+fn step(d: i64) -> i64 {
+    use_big(44i64, |x: i64| -> i64 { x }, d)
+}
+fn main() -> i32 {
+    r := use_big(55i64, |d: i64| -> i64 { step(d) }, 1i64)
+    if r == 55i64 { 0i32 } else { 1i32 }
+}
+""")
+
+    def test_large_array_in_a_closure(self) -> None:
+        self.runs("""
+fn apply(g: fn(i64) -> i64, x: i64) -> i64 { g(x) }
+fn main() -> i32 {
+    k := 1i64
+    big := |d: i64| -> i64 {
+        buf := [0i64; 1024]
+        buf[0] = d + k
+        buf[0]
+    }
+    if apply(big, 4i64) != 5i64 { return 1i32 }
+    0i32
+}
+""")
+
 
 if __name__ == "__main__":
     unittest.main()
