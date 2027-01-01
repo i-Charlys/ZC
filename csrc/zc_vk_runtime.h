@@ -145,7 +145,11 @@ static struct {
     VkEvent piece[ZC_VK_PIECES]; /* set by the device as each piece is finished */
     uint32_t npieces;   /* events created */
     pthread_mutex_t lock; /* held from begin to end */
-} zc_vk = {.lock = PTHREAD_MUTEX_INITIALIZER};
+    int abandoned;        /* a run nobody waits for is still under way */
+    int in_flight;        /* a run is submitted and not yet seen finished */
+    uint64_t seen_ns;     /* when a CPU thread first saw it finished */
+    pthread_mutex_t watch; /* the fence is read and reset under this one */
+} zc_vk = {.lock = PTHREAD_MUTEX_INITIALIZER, .watch = PTHREAD_MUTEX_INITIALIZER};
 #endif
 
 /* One shader. The compiler emits one static instance per loop. */
@@ -166,6 +170,8 @@ typedef struct ZcVkKernel_ {
     uint64_t cap[ZC_VK_MAX_ARGS]; /* bytes */
 #endif
     uint64_t cost;          /* inner-loop turns per row, set before each loop; 0 = 1 */
+    uint64_t seen_rows;     /* the size and time of the last run waited for */
+    uint64_t seen_ns;
     ZcSplitGroup split[48]; /* what auto mode learned, per amount of work (power of two) */
     int warm; /* set up on the side: 0 not asked, 1 under way, 2 ready, -1 not usable */
     uint64_t warm_bytes[ZC_VK_MAX_ARGS]; /* buffer sizes to prepare */
@@ -211,11 +217,27 @@ static inline void zc_vk_copy_part(int64_t lo, int64_t hi, uint32_t worker, void
     memcpy(c->dst + lo, c->src + lo, (size_t)(hi - lo));
 }
 
+/* The rows run on the shared thread pool while copies are under way, so copies
+ * have a pool of their own. Both keep their threads from call to call. */
+#if defined(ZC_PAR_USE_PERSISTENT_POOL)
+static ZcParPool zc_vk_copy_pool = {.mtx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
+
+__attribute__((destructor, unused)) static void zc_vk_copy_pool_stop(void) {
+    zc_par_pool_stop_workers(&zc_vk_copy_pool);
+}
+#else
+static ZcParPool zc_vk_copy_pool;
+#endif
+
+static inline void zc_vk_side_for(uint64_t bytes, ZcParRangeFn fn, void *ctx) {
+    zc_par_pool_for_range(&zc_vk_copy_pool, 0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), fn, ctx);
+}
+
 /* Copies are shared between the cores: reading device memory can be very slow
  * per core (about 250 MB/s on an Apple M1). Small ones stay on this thread. */
 static inline void zc_vk_copy(void *dst, const void *src, uint64_t bytes) {
     ZcVkCopy c = {(uint8_t *)dst, (const uint8_t *)src};
-    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_copy_part, &c);
+    zc_vk_side_for(bytes, zc_vk_copy_part, &c);
 }
 
 typedef struct {
@@ -240,7 +262,7 @@ static inline void zc_vk_compare_part(int64_t lo, int64_t hi, uint32_t worker, v
 /* 1 when the device's bytes are the host's. Nothing is written. */
 static inline int zc_vk_same(const void *device, const void *host, uint64_t bytes) {
     ZcVkCompare c = {(const uint8_t *)device, (const uint8_t *)host, 0u};
-    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_compare_part, &c);
+    zc_vk_side_for(bytes, zc_vk_compare_part, &c);
     return c.differs == 0u;
 }
 
@@ -256,6 +278,54 @@ static inline int zc_vk_trace(void) {
 }
 
 #ifdef ZC_VK_AVAILABLE
+static inline uint64_t zc_vk_now(void) {
+    struct timespec t;
+#ifdef CLOCK_MONOTONIC
+    clock_gettime(CLOCK_MONOTONIC, &t);
+#else
+    timespec_get(&t, TIME_UTC); /* strict C11 build without POSIX feature macros */
+#endif
+    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
+}
+
+/* Whether the run under way (or the last one) has finished, noting when that
+ * was first seen. Any thread may ask, as often as it likes. */
+static inline int zc_vk_look(void) {
+    if (__atomic_load_n(&zc_vk.in_flight, __ATOMIC_ACQUIRE) && pthread_mutex_trylock(&zc_vk.watch) == 0) {
+        if (zc_vk.in_flight && zc_p_vkGetFenceStatus(zc_vk.dev, zc_vk.fence) != VK_NOT_READY) {
+            __atomic_store_n(&zc_vk.seen_ns, zc_vk_now(), __ATOMIC_RELEASE);
+            __atomic_store_n(&zc_vk.in_flight, 0, __ATOMIC_RELEASE);
+        }
+        pthread_mutex_unlock(&zc_vk.watch);
+    }
+    return __atomic_load_n(&zc_vk.seen_ns, __ATOMIC_ACQUIRE) != 0u;
+}
+
+/* Let the run under way end on its own: nothing waits for it and nothing is
+ * read back. The lock is given up; the next one to send checks the fence. */
+static inline void zc_vk_abandon(void) {
+    zc_vk.abandoned = 1;
+    pthread_mutex_unlock(&zc_vk.lock);
+}
+
+/* Lock held. 0 while an abandoned run is still under way, which `wait` sits out. */
+static inline int zc_vk_reclaim_locked(int wait) {
+    if (zc_vk.abandoned) {
+        VkResult r = zc_p_vkGetFenceStatus(zc_vk.dev, zc_vk.fence);
+        if (r == VK_NOT_READY && wait) {
+            r = zc_p_vkWaitForFences(zc_vk.dev, 1, &zc_vk.fence, VK_TRUE, UINT64_C(10000000000));
+        }
+        if (r == VK_NOT_READY) {
+            return 0;
+        }
+        if (r != VK_SUCCESS) {
+            zc_vk.state = -1;
+        }
+        zc_vk.abandoned = 0;
+    }
+    return 1;
+}
+
 /* Rows nobody has taken yet: [front, back). The CPU takes from the front, the
  * device from the back. */
 typedef struct {
@@ -264,32 +334,10 @@ typedef struct {
     int64_t back;
     int64_t bite;      /* rows a CPU thread takes at a time */
     uint64_t cpu_done; /* rows the CPU threads have finished */
+    int race;          /* stop as soon as the device run under way has finished */
     ZcParRangeFn fn;
     void *ctx;
 } ZcVkRows;
-
-typedef struct {
-    ZcVkRows *rows;
-    uint32_t id;
-} ZcVkHand;
-
-static inline void *zc_vk_cpu_hand(void *p) {
-    const ZcVkHand *h = (const ZcVkHand *)p;
-    ZcVkRows *r = h->rows;
-    for (;;) {
-        pthread_mutex_lock(&r->lock);
-        int64_t a = r->front, b = r->back - a > r->bite ? a + r->bite : r->back;
-        if (b > a) {
-            r->front = b;
-        }
-        pthread_mutex_unlock(&r->lock);
-        if (b <= a) {
-            return NULL;
-        }
-        r->fn(a, b, h->id, r->ctx);
-        __atomic_fetch_add(&r->cpu_done, (uint64_t)(b - a), __ATOMIC_RELAXED);
-    }
-}
 
 /* Fewest rows worth a thread of its own: 1024, less when a row is long, and
  * never under the 32 the grouped loops need. */
@@ -314,27 +362,51 @@ static inline void zc_vk_rows_open(ZcVkRows *rows, int64_t lo, int64_t hi, ZcPar
     pthread_mutex_init(&rows->lock, NULL);
 }
 
-/* Start up to `n` CPU threads on the queue; returns how many are running. */
-static inline uint32_t zc_vk_hands(ZcVkRows *rows, uint32_t n, pthread_t *threads, ZcVkHand *hands) {
-    uint32_t started = 0;
-    while (started < n && started + 1 < ZC_PAR_MAX_THREADS) {
-        hands[started].rows = rows;
-        hands[started].id = started;
-        if (pthread_create(&threads[started], NULL, zc_vk_cpu_hand, &hands[started]) != 0) {
-            break;
+/* Take runs of rows until none is left, or until a run on the device that the
+ * rows were racing has finished. */
+static inline void zc_vk_hand(ZcVkRows *r, uint32_t id) {
+    for (;;) {
+        pthread_mutex_lock(&r->lock);
+        int64_t a = r->front, b = r->back - a > r->bite ? a + r->bite : r->back;
+        if (b > a) {
+            r->front = b;
         }
-        started += 1;
+        pthread_mutex_unlock(&r->lock);
+        if (b <= a) {
+            return;
+        }
+        r->fn(a, b, id, r->ctx);
+        __atomic_fetch_add(&r->cpu_done, (uint64_t)(b - a), __ATOMIC_RELAXED);
+        if (zc_vk_look() && r->race) {
+            pthread_mutex_lock(&r->lock);
+            r->back = r->front; /* the device has them all */
+            pthread_mutex_unlock(&r->lock);
+        }
     }
-    return started;
 }
 
-/* Take whatever is still untaken on this thread, then wait for the others. */
-static inline void zc_vk_rows_close(ZcVkRows *rows, uint32_t started, const pthread_t *threads) {
-    ZcVkHand self = {rows, ZC_PAR_MAX_THREADS - 1u};
-    (void)zc_vk_cpu_hand(&self);
-    for (uint32_t i = 0; i < started; ++i) {
-        pthread_join(threads[i], NULL);
+typedef struct {
+    ZcVkRows *rows;
+    void (*lead)(ZcVkRows *rows, void *arg); /* what the calling thread does first */
+    void *arg;
+} ZcVkTeam;
+
+static inline void zc_vk_team_part(int64_t lo, int64_t hi, uint32_t worker, void *ctx) {
+    (void)worker;
+    const ZcVkTeam *t = (const ZcVkTeam *)ctx;
+    for (int64_t id = lo; id < hi; ++id) {
+        if (id == 0 && t->lead != NULL) {
+            t->lead(t->rows, t->arg);
+        }
+        zc_vk_hand(t->rows, (uint32_t)id);
     }
+}
+
+/* Run the queue on `n` threads that stay from one call to the next, the calling
+ * thread among them, then close it. */
+static inline void zc_vk_team(ZcVkRows *rows, uint32_t n, void (*lead)(ZcVkRows *rows, void *arg), void *arg) {
+    ZcVkTeam t = {rows, lead, arg};
+    zc_par_for_range(0, (int64_t)(n > 0 ? n : 1u), 1, n > 0 ? n : 1u, zc_vk_team_part, &t);
     pthread_mutex_destroy(&rows->lock);
 }
 #endif /* ZC_VK_AVAILABLE */
@@ -346,11 +418,8 @@ static inline void zc_vk_cpu_run(int64_t lo, int64_t hi, ZcParRangeFn fn, void *
 #ifdef ZC_VK_AVAILABLE
     if (nthreads > 1 && hi - lo > zc_vk_grain(cost)) {
         ZcVkRows rows;
-        pthread_t threads[ZC_PAR_MAX_THREADS];
-        ZcVkHand hands[ZC_PAR_MAX_THREADS];
         zc_vk_rows_open(&rows, lo, hi, fn, ctx, cost);
-        const uint32_t started = zc_vk_hands(&rows, nthreads - 1u, threads, hands);
-        zc_vk_rows_close(&rows, started, threads);
+        zc_vk_team(&rows, nthreads, NULL, NULL);
         return;
     }
 #endif
@@ -365,16 +434,6 @@ static inline void zc_vk_all_cpu(int64_t lo, int64_t hi, ZcParRangeFn fn, void *
 }
 
 #ifdef ZC_VK_AVAILABLE
-static inline uint64_t zc_vk_now(void) {
-    struct timespec t;
-#ifdef CLOCK_MONOTONIC
-    clock_gettime(CLOCK_MONOTONIC, &t);
-#else
-    timespec_get(&t, TIME_UTC); /* strict C11 build without POSIX feature macros */
-#endif
-    return (uint64_t)t.tv_sec * UINT64_C(1000000000) + (uint64_t)t.tv_nsec;
-}
-
 static inline int zc_vk_open_locked(void) {
     void *lib = dlopen("libvulkan.so.1", RTLD_NOW | RTLD_LOCAL);
     if (lib == NULL) {
@@ -694,7 +753,12 @@ static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const 
     job->sends = (uint32_t)sends;
     const uint32_t each = (uint32_t)((groups + sends - 1u) / sends);
     job->sends = (groups + each - 1u) / each;
-    if (zc_p_vkResetFences(zc_vk.dev, 1, &zc_vk.fence) != VK_SUCCESS) {
+    pthread_mutex_lock(&zc_vk.watch);
+    const VkResult reset = zc_p_vkResetFences(zc_vk.dev, 1, &zc_vk.fence);
+    __atomic_store_n(&zc_vk.in_flight, 0, __ATOMIC_RELEASE);
+    __atomic_store_n(&zc_vk.seen_ns, 0u, __ATOMIC_RELEASE);
+    pthread_mutex_unlock(&zc_vk.watch);
+    if (reset != VK_SUCCESS) {
         return -1;
     }
     for (uint32_t n = 0; n < job->sends; ++n) {
@@ -741,6 +805,7 @@ static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const 
             break;
         }
         if (n + 1 == job->sends) {
+            __atomic_store_n(&zc_vk.in_flight, 1, __ATOMIC_RELEASE);
             return 0;
         }
     }
@@ -882,6 +947,10 @@ static inline const char *zc_vk_begin_pieces(ZcVkJob *job, ZcVkKernel *k, const 
         return "rows do not start on a workgroup";
     }
     if (pthread_mutex_trylock(&zc_vk.lock) != 0) {
+        return "device busy";
+    }
+    if (!zc_vk_reclaim_locked(0)) {
+        pthread_mutex_unlock(&zc_vk.lock);
         return "device busy";
     }
     if (zc_vk.state == 0) {
@@ -1055,13 +1124,17 @@ static inline int zc_vk_end(ZcVkJob *job) {
 #endif
 }
 
-/* A percent, or one of these. */
-enum { ZC_VK_AUTO = -1, ZC_VK_BOTH = -2 };
+/* A percent, or one of these. `race` is for tests: every row goes to the device
+ * and the CPU runs them too once `ZC_VK_PATIENCE` nanoseconds have passed. */
+enum { ZC_VK_AUTO = -1, ZC_VK_BOTH = -2, ZC_VK_RACE = -3 };
 
 static inline long zc_vk_share(void) {
     static const long turns[] = {0, 100, 50, ZC_VK_BOTH, 25, 75, ZC_VK_AUTO, 100, 0};
     static uint32_t turn;
     const char *s = getenv("ZC_VK_SHARE");
+    if (s != NULL && strcmp(s, "race") == 0) {
+        return ZC_VK_RACE;
+    }
     if (s == NULL || strcmp(s, "auto") == 0) {
         return ZC_VK_AUTO;
     }
@@ -1206,6 +1279,24 @@ typedef struct {
     ZcVkTally tally;
 } ZcVkLoop;
 
+/* What the calling thread does for the device while the others take rows. */
+typedef struct {
+    ZcVkLoop *l;
+    ZcVkJob *job;
+    int64_t first;
+    int64_t last;
+} ZcVkFeed;
+
+static inline void zc_vk_feed_one(ZcVkRows *rows, void *arg) {
+    const ZcVkFeed *f = (const ZcVkFeed *)arg;
+    (void)zc_vk_finish(f->job, rows, &f->l->tally);
+}
+
+static inline void zc_vk_feed_all(ZcVkRows *rows, void *arg) {
+    const ZcVkFeed *f = (const ZcVkFeed *)arg;
+    zc_vk_drive(f->l->k, f->l->args, f->l->push, rows, f->l->piece, f->first, f->last, &f->l->tally);
+}
+
 /* Vulkan takes [lo, hi), the CPU `share` percent less of it at the same time.
  * *met is where Vulkan started. Returns NULL, or why nothing ran at all. */
 static inline const char *zc_vk_split_run(ZcVkLoop *l, int64_t lo, int64_t hi, long share, int64_t *met) {
@@ -1222,12 +1313,9 @@ static inline const char *zc_vk_split_run(ZcVkLoop *l, int64_t lo, int64_t hi, l
     }
     ZcVkRows rows;
     zc_vk_rows_open(&rows, lo, mid, l->fn, l->ctx, zc_vk_cost(l->k));
-    pthread_t threads[ZC_PAR_MAX_THREADS];
-    ZcVkHand hands[ZC_PAR_MAX_THREADS];
-    /* A head smaller than a workgroup is not worth a thread. */
-    const uint32_t started = mid - lo >= local ? zc_vk_hands(&rows, zc_vk_threads(), threads, hands) : 0;
-    (void)zc_vk_finish(&job, &rows, &l->tally);
-    zc_vk_rows_close(&rows, started, threads);
+    ZcVkFeed feed = {l, &job, 0, 0};
+    /* A head smaller than a workgroup is not worth the other threads. */
+    zc_vk_team(&rows, mid - lo >= local ? zc_vk_threads() : 1u, zc_vk_feed_one, &feed);
     *met = mid;
     return NULL;
 }
@@ -1242,14 +1330,9 @@ static inline void zc_vk_both_run(ZcVkLoop *l, int64_t lo, int64_t hi, int64_t *
     const int claimed = zc_vk_claim(&rows, (hi - lo) / 8, (int64_t)l->k->local,
                                     zc_vk_env("ZC_VK_MIN", 65536), &first, &last);
     const uint32_t nthreads = zc_vk_threads();
-    pthread_t threads[ZC_PAR_MAX_THREADS];
-    ZcVkHand hands[ZC_PAR_MAX_THREADS];
-    const uint32_t started = zc_vk_hands(&rows, nthreads > 1 ? nthreads - 1u : 1u, threads, hands);
-    if (claimed) {
-        zc_vk_drive(l->k, l->args, l->push, &rows, l->piece, first, last, &l->tally);
-    }
+    ZcVkFeed feed = {l, NULL, first, last};
+    zc_vk_team(&rows, nthreads > 1 ? nthreads : 2u, claimed ? zc_vk_feed_all : NULL, &feed);
     *met = rows.back;
-    zc_vk_rows_close(&rows, started, threads);
 }
 
 static inline void zc_vk_trace_loop(const ZcVkLoop *l, int64_t lo, int64_t met, int64_t hi, const char *way) {
@@ -1273,6 +1356,7 @@ static inline void zc_vk_trace_loop(const ZcVkLoop *l, int64_t lo, int64_t met, 
 
 #ifdef ZC_VK_AVAILABLE
 static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi, int64_t whole); /* below */
+static inline void zc_vk_race_run(ZcVkLoop *l, int64_t lo, int64_t hi);                                /* below */
 #endif
 
 #ifdef ZC_VK_AVAILABLE
@@ -1294,6 +1378,9 @@ static inline void zc_vk_finish_setup(void) {
     }
     zc_vk_setup_count = 0;
     pthread_mutex_unlock(&zc_vk_setup_lock);
+    pthread_mutex_lock(&zc_vk.lock);
+    (void)zc_vk_reclaim_locked(1); /* nor under a run nobody waits for */
+    pthread_mutex_unlock(&zc_vk.lock);
 }
 
 static inline int zc_vk_warm(const ZcVkKernel *k) {
@@ -1330,6 +1417,7 @@ static inline void zc_vk_warm_up(ZcVkKernel *k) {
     job.piece_rows = groups * k->local;
     job.blank = 1;
     const uint64_t t0 = zc_vk_now();
+    (void)zc_vk_reclaim_locked(1); /* a thread of its own: it may wait */
     if (zc_vk.state == 1 &&
         (uint64_t)lo / k->local + groups <= zc_vk.props.limits.maxComputeWorkGroupCount[0] &&
         zc_vk_submit_locked(k, blank, k->warm_push, &job) == 0) {
@@ -1391,40 +1479,48 @@ static inline void zc_vk_start_setup(ZcVkKernel *k, const ZcVkArg *args, const u
 }
 
 /* The device is not ready yet. The CPU threads take the rows; if the device
- * becomes ready while many are left, those go to auto mode. */
-static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi) {
+ * becomes ready while many are left, auto mode gets those. */
+typedef struct {
+    ZcVkLoop *l;
+    int64_t lo, hi;
+    int64_t first; /* where the rows handed over start, `hi` if none */
+    int hand_over;
+} ZcVkColdStart;
+
+static inline void zc_vk_cold_lead(ZcVkRows *rows, void *arg) {
+    ZcVkColdStart *c = (ZcVkColdStart *)arg;
+    zc_vk_start_setup(c->l->k, c->l->args, c->l->push, c->lo, c->hi);
+    for (;;) {
+        pthread_mutex_lock(&rows->lock);
+        const int64_t a = rows->front, b = rows->back - a > rows->bite ? a + rows->bite : rows->back;
+        /* A small remainder is not worth sending, nor timing as a whole call. */
+        const int ready = c->hand_over && rows->back - a >= (c->hi - c->lo) / 4 && b > a &&
+                          zc_vk_warm(c->l->k) == 2;
+        if (ready) {
+            c->first = a;
+            rows->front = rows->back; /* the CPU threads stop after their current run */
+        } else if (b > a) {
+            rows->front = b;
+        }
+        pthread_mutex_unlock(&rows->lock);
+        if (ready || b <= a) {
+            return;
+        }
+        rows->fn(a, b, 0u, rows->ctx);
+    }
+}
+
+static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi, int hand_over) {
     ZcVkRows rows;
     zc_vk_rows_open(&rows, lo, hi, l->fn, l->ctx, zc_vk_cost(l->k));
-    pthread_t threads[ZC_PAR_MAX_THREADS];
-    ZcVkHand hands[ZC_PAR_MAX_THREADS];
-    const uint32_t nthreads = zc_vk_threads();
-    const uint32_t started = hi - lo > rows.bite ? zc_vk_hands(&rows, nthreads - 1u, threads, hands) : 0u;
-    zc_vk_start_setup(l->k, l->args, l->push, lo, hi);
-    int64_t first = hi;
-    for (;;) {
-        pthread_mutex_lock(&rows.lock);
-        const int64_t a = rows.front, b = rows.back - a > rows.bite ? a + rows.bite : rows.back;
-        /* A small remainder is not worth sending, nor timing as a whole call. */
-        const int ready = rows.back - a >= (hi - lo) / 4 && b > a && zc_vk_warm(l->k) == 2;
-        if (ready) {
-            first = a;
-            rows.front = rows.back; /* the CPU threads stop after their current run */
-        } else if (b > a) {
-            rows.front = b;
-        }
-        pthread_mutex_unlock(&rows.lock);
-        if (ready || b <= a) {
-            break;
-        }
-        rows.fn(a, b, ZC_PAR_MAX_THREADS - 1u, rows.ctx);
-    }
-    zc_vk_rows_close(&rows, started, threads);
+    ZcVkColdStart cold = {l, lo, hi, hi, hand_over};
+    zc_vk_team(&rows, hi - lo > rows.bite ? zc_vk_threads() : 1u, zc_vk_cold_lead, &cold);
     if (zc_vk_trace()) {
-        fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)first,
+        fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)cold.first,
                 zc_vk_warm(l->k) == -1 ? "no usable Vulkan device" : "the device is being set up");
     }
-    if (first < hi) {
-        zc_vk_auto_split(l, first, hi, hi - lo);
+    if (cold.first < hi) {
+        zc_vk_auto_split(l, cold.first, hi, hi - lo);
     }
 }
 #else
@@ -1454,14 +1550,14 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         why = "too few rows to be worth a trip";
     }
     ZcVkLoop loop = {k, args, push, cpu_fn, ctx, (uint64_t)zc_vk_env("ZC_VK_CHUNK", 262144), {0}};
-    if (why == NULL && share == ZC_VK_AUTO && zc_vk_warm(k) != 2) {
+    if (why == NULL && zc_vk_warm(k) != 2) {
         if (zc_vk_env("ZC_VK_WAIT", 0) != 0) {
             zc_vk_start_setup(k, args, push, lo, hi);
             why = zc_vk_warm(k) == 2 ? NULL : "no usable Vulkan device";
         } else if (zc_vk_warm(k) == -1) {
             why = "no usable Vulkan device";
         } else {
-            zc_vk_cold_start(&loop, lo, hi);
+            zc_vk_cold_start(&loop, lo, hi, share == ZC_VK_AUTO);
             return;
         }
     }
@@ -1479,7 +1575,9 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         zc_vk_all_cpu(lo, hi, cpu_fn, ctx, why);
         return;
     }
-    if (share == ZC_VK_BOTH) {
+    if (share == ZC_VK_RACE) {
+        zc_vk_race_run(&loop, lo, hi);
+    } else if (share == ZC_VK_BOTH) {
         zc_vk_both_run(&loop, lo, hi, &met);
         zc_vk_trace_loop(&loop, lo, met, hi, "both");
     } else if (share == ZC_VK_AUTO) {
@@ -1509,6 +1607,11 @@ typedef struct {
     uint64_t tickets; /* last ticket handed out */
     uint64_t open;    /* ticket in flight, 0 if none */
     ZcVkJob job;
+    /* The CPU's rows function, to race a run that is late; NULL = never. */
+    ZcParRangeFn fn;
+    void *ctx;
+    uint64_t patience_ns; /* how long a run may take before it is raced */
+    uint64_t cpu_upto;    /* the CPU raced and did [job.lo, cpu_upto) */
 } ZcVkDevice;
 
 /* Start rows [first, first + count) of a group without waiting. 0 means refused. */
@@ -1522,12 +1625,54 @@ static inline uint64_t zc_vk_dev_submit(void *ctx, uint32_t group, uint64_t firs
         return 0;
     }
     d->open = ++d->tickets;
+    d->cpu_upto = 0;
+    /* Half as long again as the last run of this size; a size never timed is
+     * raced at once, the CPU having nothing else to do while it waits. */
+    ZcVkKernel *k = g->kernel;
+    d->patience_ns = k->seen_rows == count ? k->seen_ns + k->seen_ns / 2u : 0u;
     return d->open;
 }
 
+/* Whether the run is over. A late one is raced: the CPU computes the same rows
+ * until either side has them all, so that no call takes much longer than the
+ * CPU alone would. Both compute the same bits, whoever ends first. */
 static inline bool zc_vk_dev_done(void *ctx, uint64_t ticket) {
     ZcVkDevice *d = (ZcVkDevice *)ctx;
-    return ticket != d->open || zc_vk_done(&d->job) != 0;
+    if (ticket != d->open) {
+        return true;
+    }
+#ifdef ZC_VK_AVAILABLE
+    if (zc_vk_look() || d->cpu_upto != 0u) {
+        return true;
+    }
+    if (d->fn == NULL || d->job.trial || zc_vk_now() - d->job.sent_ns < d->patience_ns) {
+        return false;
+    }
+    ZcVkRows rows;
+    zc_vk_rows_open(&rows, (int64_t)d->job.lo, (int64_t)d->job.hi, d->fn, d->ctx, zc_vk_cost(d->job.kernel));
+    rows.race = 1;
+    zc_vk_team(&rows, zc_vk_threads(), NULL, NULL);
+    d->cpu_upto = (uint64_t)rows.front;
+    if (zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: late run raced: the CPU did [%llu, %llu)%s\n", (unsigned long long)d->job.lo,
+                (unsigned long long)d->cpu_upto, d->cpu_upto == d->job.hi ? ", all of it" : "");
+    }
+    return true;
+#else
+    return zc_vk_done(&d->job) != 0;
+#endif
+}
+
+/* The host time (CLOCK_MONOTONIC) the run was first seen finished, 0 if not yet. */
+static inline uint64_t zc_vk_dev_ready_ns(void *ctx, uint64_t ticket) {
+    ZcVkDevice *d = (ZcVkDevice *)ctx;
+#ifdef ZC_VK_AVAILABLE
+    return ticket == d->open && zc_vk_look() ? __atomic_load_n(&zc_vk.seen_ns, __ATOMIC_ACQUIRE) : 0u;
+#else
+    (void)d;
+    (void)ticket;
+    return 0u;
+#endif
 }
 
 /* Wait, write the results back and give the measured times. On false nothing
@@ -1538,8 +1683,32 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
         return false;
     }
     d->open = 0;
+#ifdef ZC_VK_AVAILABLE
+    if (d->cpu_upto == d->job.hi) { /* the CPU won: the device's rows are not wanted */
+        if (zc_vk_look()) {
+            d->job.back = d->job.hi;
+            (void)zc_vk_end(&d->job);
+        } else {
+            zc_vk_abandon();
+        }
+        *transfer_ns = 0;
+        *compute_ns = 0;
+        return true;
+    }
+    if (zc_vk_look() && d->cpu_upto == 0u) {
+        d->job.kernel->seen_rows = d->job.hi - d->job.lo;
+        d->job.kernel->seen_ns = __atomic_load_n(&zc_vk.seen_ns, __ATOMIC_ACQUIRE) - d->job.sent_ns;
+    }
+#endif
     if (zc_vk_end(&d->job) != 0) {
-        return false;
+        /* Rows the CPU already did must not be run again by the caller. */
+        if (d->cpu_upto == 0u) {
+            return false;
+        }
+        d->fn((int64_t)d->cpu_upto, (int64_t)d->job.hi, 0u, d->ctx);
+        *transfer_ns = 0;
+        *compute_ns = 0;
+        return true;
     }
     const ZcVkTimes *t = &d->job.times;
 #ifndef ZC_VK_AVAILABLE
@@ -1592,6 +1761,12 @@ static inline bool zc_vk_dev_try_collect(void *ctx, uint64_t ticket, bool *same)
         return false;
     }
     d->open = 0;
+#ifdef ZC_VK_AVAILABLE
+    if (!zc_vk_look()) { /* not worth waiting for: let it end on its own */
+        zc_vk_abandon();
+        return false;
+    }
+#endif
     if (zc_vk_end(&d->job) != 0) {
         return false;
     }
@@ -1603,6 +1778,31 @@ static inline bool zc_vk_dev_try_collect(void *ctx, uint64_t ticket, bool *same)
 }
 
 #ifdef ZC_VK_AVAILABLE
+static inline void zc_vk_race_run(ZcVkLoop *l, int64_t lo, int64_t hi) {
+    const int64_t local = (int64_t)l->k->local;
+    int64_t first = (lo + local - 1) / local * local;
+    first = first < hi ? first : hi;
+    if (first > lo) {
+        zc_vk_cpu_run(lo, first, l->fn, l->ctx, zc_vk_cost(l->k));
+    }
+    if (first >= hi) {
+        return;
+    }
+    const ZcVkGroup group = {l->k, l->args, l->push};
+    ZcVkDevice dev = {.groups = &group, .ngroups = 1, .fn = l->fn, .ctx = l->ctx};
+    const uint64_t ticket = zc_vk_dev_submit(&dev, 0, (uint64_t)first, (uint64_t)(hi - first));
+    uint64_t transfer, compute;
+    if (ticket != 0) {
+        dev.patience_ns = (uint64_t)zc_vk_env("ZC_VK_PATIENCE", 0);
+        while (!zc_vk_dev_done(&dev, ticket)) {
+        }
+        if (zc_vk_dev_collect(&dev, ticket, &transfer, &compute)) {
+            return;
+        }
+    }
+    zc_vk_cpu_run(first, hi, l->fn, l->ctx, zc_vk_cost(l->k));
+}
+
 static inline void zc_vk_split_cpu(void *ctx, uint64_t first, uint64_t count) {
     ZcVkLoop *l = (ZcVkLoop *)ctx;
     zc_vk_cpu_run((int64_t)first, (int64_t)(first + count), l->fn, l->ctx, zc_vk_cost(l->k));
@@ -1639,13 +1839,14 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
     const uint64_t work_size = zc_vk_work((uint64_t)whole, zc_vk_cost(l->k));
     const int size = 63 - __builtin_clzll((unsigned long long)work_size);
     const ZcVkGroup group = {l->k, l->args, l->push};
-    ZcVkDevice dev = {.groups = &group, .ngroups = 1};
+    ZcVkDevice dev = {.groups = &group, .ngroups = 1, .fn = l->fn, .ctx = l->ctx};
     const ZcDevice device = {&dev,
                              zc_vk_split_submit,
                              zc_vk_dev_done,
                              zc_vk_dev_collect,
                              zc_vk_dev_try_submit,
-                             zc_vk_dev_try_collect};
+                             zc_vk_dev_try_collect,
+                             zc_vk_dev_ready_ns};
     const ZcSplit split = {.device = &device,
                            .align = l->k->local,
                            /* a lowered floor asks to see the device used, as before */

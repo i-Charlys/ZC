@@ -16,11 +16,14 @@
  * same closed form as in zc_hetero_mda.h; list scheduling of split tasks is the
  * idea of Qilin, StarPU and HEFT.
  *
- * Measuring costs nothing when the device has try_submit and try_collect: on
+ * Measuring costs little when the device has try_submit and try_collect: on
  * the first call of a kernel the CPU runs every row, and the device redoes a
- * few of them beside it, into a buffer that is compared and thrown away. A
- * device whose bits differ is never used for that kernel again. Without those
- * two functions the device runs the probe rows for real, the CPU idle. Either
+ * few of them beside it, into a buffer that is compared and thrown away. When
+ * the copy back is cheap, the next calls let it redo the whole call that way, so
+ * the verdict rests on a measured time and not on two small ones. No
+ * call waits for such a trial: one still unfinished when the CPU is done is
+ * given up, and measuring goes on at a later call. A device whose bits differ is
+ * never used for that kernel again. Without those two functions the device runs the probe rows for real, the CPU idle. Either
  * way two sizes are sent, each twice, and only the second send counts: the
  * first of a size is often much slower than the next ones.
  *
@@ -66,9 +69,15 @@ typedef struct ZcDevice {
     /* Optional pair. try_submit reads its inputs before returning (the CPU then
      * writes the same rows) and never writes the caller's arrays. try_collect
      * brings the result back aside, at the cost of a real copy back, and says
-     * whether it matches what the CPU wrote. */
+     * whether it matches what the CPU wrote. try_collect never waits: on an
+     * unfinished trial it gives the trial up and returns false, and try_submit
+     * may then refuse until the device is free. */
     uint64_t (*try_submit)(void *ctx, uint32_t group, uint64_t first, uint64_t count);
     bool (*try_collect)(void *ctx, uint64_t ticket, bool *same);
+    /* Optional: when the device was first seen to have finished, on the clock of
+     * ZcSplit.now_ns, or 0 if not known. With it the CPU runs a few large
+     * blocks during a trial; without it, many small ones to catch the end. */
+    uint64_t (*ready_ns)(void *ctx, uint64_t ticket);
 } ZcDevice;
 
 typedef void (*ZcSplitRows)(void *ctx, uint64_t first, uint64_t count);
@@ -88,6 +97,9 @@ typedef struct ZcSplitGroup {
     uint64_t back_row_ps;
     uint64_t way_row_ps[3]; /* whole call done that way, per row; 0 = not timed */
     /* state */
+    uint64_t sample_rows;  /* the warm small run, kept while measuring */
+    uint64_t sample_go_ps;
+    uint64_t sample_back_ps;
     uint64_t warm_rows; /* largest submission so far */
     uint32_t turns;     /* calls since the costs were measured */
     uint32_t retry_at;  /* turn at which a losing way is tried again */
@@ -100,6 +112,9 @@ typedef struct ZcSplitGroup {
     uint8_t retries;    /* which way to try again next */
     uint8_t losses;     /* split waves in a row slower than the CPU alone */
     uint8_t banned;     /* the device computed different bits */
+    uint8_t step;       /* which trial comes next */
+    uint8_t attempts;   /* calls that sent a trial */
+    uint8_t too_long;   /* whole-call trials that did not end in the call */
 } ZcSplitGroup;
 
 typedef struct ZcSplitWork {
@@ -273,91 +288,110 @@ static inline void zc_split_fit(ZcSplitGroup *g, uint64_t a, uint64_t b, uint64_
     g->known = 1u;
 }
 
-/* Measure beside the CPU: it runs every row of the call in small steps, and the
- * device redoes some of them on the side. Nothing the device computes is kept. */
+/* Measure beside the CPU: it runs every row of the call, and the device redoes
+ * some of them on the side: a small run twice, then twice the whole call if
+ * copying it back costs under an eighth of computing it, else a sixteenth of it.
+ * A whole call that does not end in time twice also falls back to a sixteenth. Nothing the device computes is kept, and nothing is
+ * waited for. */
 static inline void zc_split_measure_beside(const ZcSplit *s, ZcSplitWork *w) {
     ZcSplitGroup *g = w->group;
     uint64_t align = s->align != 0u ? s->align : 256u;
     uint64_t n = w->hi - w->lo;
     uint64_t step = n / 256u / align * align;
     uint64_t a = n / 64u / align * align;
-    uint64_t b = n / 16u / align * align;
-    uint64_t sizes[4];
-    uint64_t go[4] = {0u, 0u, 0u, 0u};
-    uint64_t back[4] = {0u, 0u, 0u, 0u};
     uint64_t cpu_ps = 0u;
     uint64_t pos = w->lo;
+    uint64_t start = 0u; /* first row of the trial in flight */
+    uint64_t end = 0u;
     uint64_t ticket = 0u;
     uint64_t sent_ns = 0u;
-    uint64_t ready_ns = 0u;
-    uint64_t end = 0u;
-    int i = 0;
-    bool ready = false;
+    bool sent = false;
+    bool stop = false;
 
     step = step != 0u ? step : align;
-    sizes[0] = sizes[1] = a;
-    sizes[2] = sizes[3] = b;
-    while (pos < w->hi || ticket != 0u) {
-        if (ticket == 0u && i < 4 && pos < w->hi && w->hi - pos >= sizes[i]) {
+    while (pos < w->hi) {
+        uint64_t size = a;
+        if (g->step >= 2u) {
+            uint64_t per = g->cpu_row_ps != 0u || pos == w->lo ? g->cpu_row_ps : cpu_ps / (pos - w->lo);
+            bool cheap = zc_split_mul(g->sample_back_ps / g->sample_rows, 8u) <= per;
+            size = (cheap && g->too_long < 2u ? n : n / 16u) / align * align;
+        }
+        if (ticket == 0u && !stop && g->step < 4u && w->hi - pos >= size) {
             sent_ns = zc_split_now(s);
-            ticket = s->device->try_submit(s->device->ctx, g->device_group, pos, sizes[i]);
-            end = pos + sizes[i];
-            ready = false;
-            if (ticket == 0u) {
-                zc_split_give_up(g);
-                i = 4;
+            ticket = s->device->try_submit(s->device->ctx, g->device_group, pos, size);
+            start = pos;
+            end = pos + size;
+            stop = ticket == 0u; /* busy or unable: try on a later call */
+            sent = sent || ticket != 0u;
+        }
+        /* No trial: all the rest at once. With one: its rows first, then blocks
+         * that double, or small steps if only polling can time it. */
+        uint64_t count = w->hi - pos;
+        if (ticket != 0u) {
+            uint64_t block = step;
+            if (s->device->ready_ns != NULL) {
+                block = pos == start ? end - start : pos - start;
             }
+            count = block < count ? block : count;
         }
-        if (pos < w->hi) {
-            uint64_t count = w->hi - pos < step ? w->hi - pos : step;
-            uint64_t t0 = zc_split_now(s);
-            g->cpu(g->cpu_ctx, pos, count);
-            cpu_ps = zc_split_add(cpu_ps, zc_split_ps(t0, zc_split_now(s)));
-            pos += count;
+        uint64_t t0 = zc_split_now(s);
+        g->cpu(g->cpu_ctx, pos, count);
+        cpu_ps = zc_split_add(cpu_ps, zc_split_ps(t0, zc_split_now(s)));
+        pos += count;
+        if (ticket == 0u || !s->device->done(s->device->ctx, ticket) || pos < end) {
+            continue; /* compare only once the CPU has written the rows */
         }
-        if (ticket == 0u) {
-            continue;
-        }
-        if (!ready && s->device->done(s->device->ctx, ticket)) {
-            ready = true;
-            ready_ns = zc_split_now(s);
-        }
-        /* Compare only once the CPU has written the rows. */
-        if (pos < end || (!ready && pos < w->hi)) {
-            continue;
-        }
-        while (!ready) {
-            ready = s->device->done(s->device->ctx, ticket);
-            ready_ns = zc_split_now(s);
-            if (ready_ns - sent_ns > UINT64_C(1000000000)) {
-                break;
-            }
-        }
+        uint64_t ready_ns = s->device->ready_ns != NULL ? s->device->ready_ns(s->device->ctx, ticket) : 0u;
         bool same = false;
         uint64_t from_ns = zc_split_now(s);
         bool ok = s->device->try_collect(s->device->ctx, ticket, &same);
-        back[i] = zc_split_ps(from_ns, zc_split_now(s));
-        go[i] = zc_split_ps(sent_ns, ready_ns);
+        uint64_t back = zc_split_ps(from_ns, zc_split_now(s));
+        uint64_t go = zc_split_ps(sent_ns, ready_ns != 0u ? ready_ns : from_ns);
         ticket = 0u;
         if (!ok || !same) {
             if (ok) {
                 g->banned = 1u;
             }
             zc_split_give_up(g);
-            i = 4;
-        } else if (++i == 4) {
-            zc_split_forget(g);
-            zc_split_fit(g, a, b, go[1], go[3], back[3]);
-        } else if (i == 2 && back[1] / a > zc_split_mul(cpu_ps / pos, 2u)) {
-            /* The copy back alone is twice the CPU: spare the larger runs, whose
-             * copies would be paid on this thread. */
-            zc_split_forget(g);
-            g->go_row_ps = go[1] / a != 0u ? go[1] / a : 1u;
-            g->launch_ps = 0u;
-            g->back_row_ps = back[1] / a;
-            g->known = 1u;
-            i = 4;
+            stop = true;
+            continue;
         }
+        ++g->step;
+        if (g->step == 2u) {
+            g->sample_rows = a;
+            g->sample_go_ps = go;
+            g->sample_back_ps = back;
+            if (back / a > zc_split_mul(cpu_ps / (pos - w->lo), 2u)) {
+                /* The copy back alone is twice the CPU: spare the larger runs,
+                 * whose copies would be paid on this thread. */
+                zc_split_forget(g);
+                g->go_row_ps = go / a != 0u ? go / a : 1u;
+                g->launch_ps = 0u;
+                g->back_row_ps = back / a;
+                g->known = 1u;
+                stop = true;
+            }
+        } else if (g->step == 4u) {
+            zc_split_forget(g);
+            zc_split_fit(g, g->sample_rows, end - start, g->sample_go_ps, go, back);
+        }
+    }
+    if (ticket != 0u) { /* unfinished: given up, not a fault of its bits */
+        bool same = true;
+        if (end - start > n / 2u && g->too_long < 2u) {
+            ++g->too_long; /* slower than the CPU alone; a split may still win */
+        }
+        if (s->device->try_collect(s->device->ctx, ticket, &same) && !same) {
+            g->banned = 1u;
+            zc_split_give_up(g);
+        }
+    }
+    if (sent && g->known == 0u && ++g->attempts >= 6u) {
+        zc_split_give_up(g); /* its runs do not end within a call */
+    }
+    if (g->known != 0u) {
+        g->step = 0u;
+        g->attempts = 0u;
     }
     uint64_t row = cpu_ps / n != 0u ? cpu_ps / n : 1u;
     g->cpu_row_ps = zc_split_learn(g->cpu_row_ps, row);
@@ -374,8 +408,7 @@ static inline bool zc_split_probe(const ZcSplit *s, ZcSplitGroup *g, uint64_t fi
     uint64_t sent_ns = zc_split_now(s);
     uint64_t ticket = s->device->submit(s->device->ctx, g->device_group, first, count);
     if (ticket == 0u) {
-        zc_split_give_up(g);
-        return false;
+        return false; /* busy or unable: measure on a later call */
     }
     return zc_split_trip(s, g, ticket, sent_ns, go, back, &waited);
 }
@@ -633,8 +666,7 @@ static inline void zc_split_wave(const ZcSplit *s, ZcSplitWork *w, size_t count)
             sent_ns = zc_split_now(s);
             ticket = s->device->submit(s->device->ctx, g->device_group, w[i].lo, w[i].device_rows);
             if (ticket == 0u) {
-                zc_split_give_up(g);
-                w[i].device_rows = 0u;
+                w[i].device_rows = 0u; /* busy or unable this time */
             } else {
                 item = &w[i];
                 if (cold) {

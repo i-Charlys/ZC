@@ -327,7 +327,7 @@ def vulkan_ready(work: pathlib.Path) -> bool:
         return False
     probe = program(HAND_KERNELS["mix_u32"][3], "u32", "0u32", "n", size=4096)
     vk, _ = build(work, "probe", probe, vulkan=True)
-    proc = run([vk], ZC_VK_SHARE="100", ZC_VK_TRACE="1")
+    proc = run([vk], ZC_VK_SHARE="100", ZC_VK_WAIT="1", ZC_VK_TRACE="1")
     if "vulkan [" in proc.stderr:
         print(proc.stderr.strip().splitlines()[0])
         return True
@@ -376,7 +376,7 @@ def main() -> int:
         vk, _ = build(work, "long_sends", program(body, elem, lo, hi, size=4096), vulkan=True)
         want = run([vk], ZC_VK_SHARE="0").stdout
         for budget in ("1000000", "100000", "1"):
-            proc = run([vk], ZC_VK_SHARE="100", ZC_VK_BUDGET=budget, ZC_VK_TRACE="1")
+            proc = run([vk], ZC_VK_SHARE="100", ZC_VK_BUDGET=budget, ZC_VK_WAIT="1", ZC_VK_TRACE="1")
             if proc.returncode != 0 or proc.stdout != want or "vulkan [" not in proc.stderr:
                 raise AssertionError(f"long sends {budget}: {proc.stdout!r} for {want!r}\n{proc.stderr}")
         print("[PASS] a long loop cut into several sends gives the same bits")
@@ -412,7 +412,8 @@ def main() -> int:
             cpu = run([vk], ZC_VK_SHARE="0")
             for least, chunk in (("65536", "262144"), ("256", "4096")):
                 for _ in range(5):
-                    both = run([vk], ZC_VK_SHARE="both", ZC_VK_MIN=least, ZC_VK_CHUNK=chunk, ZC_VK_TRACE="1")
+                    both = run([vk], ZC_VK_SHARE="both", ZC_VK_MIN=least, ZC_VK_CHUNK=chunk, ZC_VK_WAIT="1",
+                               ZC_VK_TRACE="1")
                     if cpu.returncode != 0 or both.returncode != 0 or cpu.stdout != both.stdout:
                         raise AssertionError(f"{name}_big: {cpu.stdout!r} on the CPU, {both.stdout!r} with both\n{both.stderr}")
                     if "vulkan [" not in both.stderr:
@@ -423,6 +424,24 @@ def main() -> int:
         if "auto split:" not in moved.stderr or "vulkan [" not in moved.stderr:
             raise AssertionError(f"rounds auto: zc_split never sent rows\n{moved.stderr[-2000:]}")
         print("[PASS] CPU and Vulkan meeting in the middle give the CPU's bits")
+
+        # A late device run is raced by the CPU on the same rows: `+=` must still
+        # apply exactly once, whoever ends first.
+        vk, _ = build(work, "race_rounds", ROUNDS, vulkan=True)
+        winners = set()
+        for patience in ("0", "20000", "300000", "1000000000"):
+            proc = run([vk], ZC_VK_SHARE="race", ZC_VK_PATIENCE=patience, ZC_VK_MIN="1", ZC_VK_WAIT="1",
+                       ZC_VK_TRACE="1")
+            if proc.returncode != 0 or proc.stdout != rounds_want:
+                raise AssertionError(f"race {patience}: {proc.stdout!r}, expected {rounds_want!r}\n{proc.stderr[-2000:]}")
+            lines = proc.stderr.splitlines()
+            winners |= {"cpu" for line in lines if "all of it" in line}
+            winners |= {"device" for line in lines if "late run raced" in line and "all of it" not in line}
+            if patience == "1000000000" and "late run raced" not in proc.stderr:
+                winners.add("device alone")
+        if not {"cpu", "device alone"} <= winners:
+            raise AssertionError(f"race: expected each side to win sometimes, got {winners}")
+        print(f"[PASS] a late device run raced by the CPU: same bits ({sorted(winners)})")
 
         # By default auto sets the device up on the side: same bits, and a program
         # that ends while that is still going on ends cleanly.
@@ -468,7 +487,7 @@ def main() -> int:
         if proc.returncode != 0:
             raise AssertionError(f"sabotage: {proc.stderr}")
         cpu_out = run([bad], ZC_VK_SHARE="0").stdout
-        vk_out = run([bad], ZC_VK_SHARE="100").stdout
+        vk_out = run([bad], ZC_VK_SHARE="100", ZC_VK_WAIT="1").stdout
         if cpu_out == vk_out:
             raise AssertionError("sabotage: a wrong CPU side was not noticed")
         print("[PASS] a deliberately wrong CPU side is detected")
