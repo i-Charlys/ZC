@@ -427,6 +427,64 @@ def _find_step(node: object, name: str) -> Optional[AssignStmt]:
     return None
 
 
+# Folds a pending delta buffer in place. Each element starts with `key` bytes that
+# identify it, followed by its `int32_t` weight. Removals come out first, so that a
+# view keyed by row sees the old value leave before the new one arrives.
+_DBSP_COMPACT_C: Tuple[str, ...] = tuple(
+    """\
+static ZC_MAYBE_UNUSED void zc_view_swap(unsigned char *x, unsigned char *y, size_t elem) {
+    unsigned char t[32];
+    memcpy(t, x, elem);
+    memmove(x, y, elem);
+    memcpy(y, t, elem);
+}
+static ZC_MAYBE_UNUSED void zc_view_sift(unsigned char *a, uint32_t root, uint32_t end, size_t elem, size_t key) {
+    while (root < end / 2u) {
+        uint32_t c = 2u * root + 1u;
+        if (c + 1u < end && memcmp(a + c * elem, a + (c + 1u) * elem, key) < 0) { ++c; }
+        if (memcmp(a + root * elem, a + c * elem, key) >= 0) { return; }
+        zc_view_swap(a + root * elem, a + c * elem, elem);
+        root = c;
+    }
+}
+static ZC_MAYBE_UNUSED uint32_t zc_view_compact(void *base, uint32_t n, size_t elem, size_t key) {
+    unsigned char *a = (unsigned char *)base;
+    for (uint32_t i = n / 2u; i > 0u; --i) { zc_view_sift(a, i - 1u, n, elem, key); }
+    for (uint32_t end = n; end > 1u; --end) {
+        zc_view_swap(a, a + (end - 1u) * elem, elem);
+        zc_view_sift(a, 0u, end - 1u, elem, key);
+    }
+    uint32_t m = 0u;
+    for (uint32_t i = 0u; i < n;) {
+        int32_t sum = 0;
+        uint32_t j = i;
+        for (; j < n && memcmp(a + j * elem, a + i * elem, key) == 0; ++j) {
+            int32_t w;
+            memcpy(&w, a + j * elem + key, sizeof(w));
+            sum += w;
+        }
+        if (sum != 0) {
+            memmove(a + m * elem, a + i * elem, elem);
+            memcpy(a + m * elem + key, &sum, sizeof(sum));
+            ++m;
+        }
+        i = j;
+    }
+    uint32_t removals = 0u;
+    for (uint32_t i = 0u; i < m; ++i) {
+        int32_t w;
+        memcpy(&w, a + i * elem + key, sizeof(w));
+        if (w < 0) {
+            zc_view_swap(a + i * elem, a + removals * elem, elem);
+            ++removals;
+        }
+    }
+    return m;
+}
+""".split("\n")
+)
+
+
 @dataclass
 class _HoistedArrayInfo:
     """Loop-invariant hoisted contiguous pointer & bounds for an array variable."""
@@ -20924,6 +20982,8 @@ class _C11Codegen:
 
         # Emit DBSP incremental views
         if self._dbsp_report is not None:
+            if self._dbsp_report.views:
+                defs.extend(_DBSP_COMPACT_C)
             for vp in self._dbsp_report.views:
                 self._emit_dbsp_view_c(vp, defs)
 
@@ -20972,6 +21032,15 @@ class _C11Codegen:
             if isinstance(item, PhaseDef) and item.name in self.tc.phases:
                 self._emit_phase_def_c(item)
 
+    @staticmethod
+    def _dbsp_room(defs: List[str], pending: str, cap: int, key_bytes: int, what: str) -> None:
+        """Make room for one delta. A full buffer is folded to the net change since
+        the last `sync`, which two rows' worth of room per row always holds."""
+        defs.append(
+            f"    if ({pending}_len == {cap}u) {{ {pending}_len = zc_view_compact({pending}, {cap}u, sizeof({pending}[0]), {key_bytes}u); }}"
+        )
+        defs.append(f"    zc_rt_assert({pending}_len < {cap}u, \"{what}\");")
+
     def _emit_dbsp_view_c(self, vp: Any, defs: List[str]) -> None:
         vm = _mangle_ident(vp.view_name)
         vinfo = vp.info
@@ -21016,7 +21085,7 @@ class _C11Codegen:
                 )
             else:
                 val_c = "INT64_C(1)"
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pending_len < {pend_cap}u, \"dbsp pending overflow\");")
+            self._dbsp_room(defs, f"zc_view_{vm}_pending", pend_cap, 16, "dbsp pending overflow")
             defs.append(f"    ZcDbspGroupDelta *d = &zc_view_{vm}_pending[zc_view_{vm}_pending_len++];")
             defs.append(f"    d->group_key = (uint64_t)(int64_t)({gk_c});")
             defs.append(f"    d->value = (int64_t)({val_c});")
@@ -21075,7 +21144,7 @@ class _C11Codegen:
             val_c = self._emit_dbsp_row_expr_c(
                 vdef.agg_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
             )
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pending_len < {pend_cap}u, \"dbsp pending overflow\");")
+            self._dbsp_room(defs, f"zc_view_{vm}_pending", pend_cap, 16, "dbsp pending overflow")
             defs.append(f"    ZcDbspGroupDelta *d = &zc_view_{vm}_pending[zc_view_{vm}_pending_len++];")
             defs.append("    d->group_key = (uint64_t)slot;")
             defs.append(f"    d->value = (int64_t)({val_c});")
@@ -21173,14 +21242,14 @@ class _C11Codegen:
             defs.append(
                 f"    int64_t jk_a = (int64_t)zc_tbl_{tm_a}_get_col_{cid_a}(tbl, {src_s.state_id}u, di);"
             )
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_a_len < {pend_a_cap}u, \"join pend_a overflow\");")
+            self._dbsp_room(defs, f"zc_view_{vm}_pend_a", pend_a_cap, 16, "join pend_a overflow")
             defs.append(f"    ZcDbspJoinTuple *ta = &zc_view_{vm}_pend_a[zc_view_{vm}_pend_a_len++];")
             defs.append("    ta->join_key = (uint64_t)jk_a; ta->row_id = (uint64_t)slot; ta->weight = weight;")
             if same_src:
                 defs.append(
                     f"    int64_t jk_b = (int64_t)zc_tbl_{tm_b}_get_col_{cid_b}(tbl, {js.state_id}u, di);"
                 )
-                defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_b_len < {pend_b_cap}u, \"join pend_b overflow\");")
+                self._dbsp_room(defs, f"zc_view_{vm}_pend_b", pend_b_cap, 16, "join pend_b overflow")
                 defs.append(f"    ZcDbspJoinTuple *tb = &zc_view_{vm}_pend_b[zc_view_{vm}_pend_b_len++];")
                 defs.append("    tb->join_key = (uint64_t)jk_b; tb->row_id = (uint64_t)slot; tb->weight = weight;")
             defs.append("}")
@@ -21191,7 +21260,7 @@ class _C11Codegen:
                 defs.append(
                     f"    int64_t jk_b = (int64_t)zc_tbl_{tm_b}_get_col_{cid_b}(tbl, {js.state_id}u, di);"
                 )
-                defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_b_len < {pend_b_cap}u, \"join pend_b overflow\");")
+                self._dbsp_room(defs, f"zc_view_{vm}_pend_b", pend_b_cap, 16, "join pend_b overflow")
                 defs.append(f"    ZcDbspJoinTuple *tb = &zc_view_{vm}_pend_b[zc_view_{vm}_pend_b_len++];")
                 defs.append("    tb->join_key = (uint64_t)jk_b; tb->row_id = (uint64_t)slot; tb->weight = weight;")
                 defs.append("}")
@@ -21278,7 +21347,7 @@ class _C11Codegen:
             )
             defs.append("    (void)slot;")
             defs.append(f"    uint32_t nd = (uint32_t)zc_tbl_{tm_s}_get_col_{seed_cid}(tbl, {src_s.state_id}u, di);")
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_roots_len < {p_r_cap}u, \"reach roots overflow\");")
+            self._dbsp_room(defs, f"zc_view_{vm}_pend_roots", p_r_cap, 4, "reach roots overflow")
             defs.append(f"    zc_view_{vm}_pend_roots[zc_view_{vm}_pend_roots_len].node = nd;")
             defs.append(f"    zc_view_{vm}_pend_roots[zc_view_{vm}_pend_roots_len].weight = weight;")
             defs.append(f"    zc_view_{vm}_pend_roots_len++;")
@@ -21294,7 +21363,7 @@ class _C11Codegen:
             defs.append("    (void)slot;")
             defs.append(f"    uint32_t u = (uint32_t)zc_tbl_{tm_e}_get_col_{e0_cid}(tbl, {vs.state_id}u, di);")
             defs.append(f"    uint32_t v = (uint32_t)zc_tbl_{tm_e}_get_col_{e1_cid}(tbl, {vs.state_id}u, di);")
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_edges_len < {p_e_cap}u, \"reach edges overflow\");")
+            self._dbsp_room(defs, f"zc_view_{vm}_pend_edges", p_e_cap, 8, "reach edges overflow")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].src = u;")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].dst = v;")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].weight = weight;")
@@ -21319,8 +21388,8 @@ class _C11Codegen:
             defs.append(f"        uint32_t u = zc_view_{vm}_pend_edges[i].src;")
             defs.append(f"        uint32_t v = zc_view_{vm}_pend_edges[i].dst;")
             defs.append(f"        int32_t w = zc_view_{vm}_pend_edges[i].weight;")
-            defs.append(f"        if (w > 0) {{ zc_rt_assert(zc_dbsp_reach_add_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z) == ZC_DBSP_OK, \"reach edge+\"); }}")
-            defs.append(f"        else if (w < 0) {{ (void)zc_dbsp_reach_remove_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z); }}")
+            defs.append(f"        for (; w > 0; --w) {{ zc_rt_assert(zc_dbsp_reach_add_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z) == ZC_DBSP_OK, \"reach edge+\"); }}")
+            defs.append(f"        for (; w < 0; ++w) {{ (void)zc_dbsp_reach_remove_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z); }}")
             defs.append("    }")
             defs.append(f"    zc_view_{vm}_last_delta = zc_zset_nnz(&zc_view_{vm}_delta_z);")
             defs.append(f"    zc_view_{vm}_pend_roots_len = 0u;")
