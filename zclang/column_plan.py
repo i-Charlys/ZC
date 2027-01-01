@@ -1,7 +1,8 @@
 """Decide which `for row in Table.State` loops may use table columns directly.
 
-Three things a loop can take from a column, all only when its body calls nothing
-that could touch a table (conversions and pure functions of scalars are fine):
+Three things a loop can take from a column, when nothing it calls can move its rows,
+hold them by situation or take their dirty marks away. Reads and writes through
+the getters and setters, from a callee too, reach the same cells:
 
   * direct load: read `row.col` straight from the column instead of going
     through the checked per-row getter. Nothing in the body can remove a row, so
@@ -11,7 +12,8 @@ that could touch a table (conversions and pure functions of scalars are fine):
   * loop-level bounds check: `arr[row.col]` on a fixed array needs no per-row
     check if every value ever written to `col` is below `arr.len()`. The code
     generator keeps that upper bound (`zc_tbl_T_ub_N`) in the column setter and
-    tests it once before the loop.
+    tests it once before the loop. A call that is not pure might write `col`, so
+    such a loop keeps the per-row check.
 
 The upper bound is only complete if the generated setter is the one way a value
 can enter a column, so any construct that could write table memory behind it
@@ -87,7 +89,11 @@ def takes_diffs(prog: Program) -> bool:
 
 
 def plan_loop(
-    stmt: ForEachStmt, tc: Any, check_bounds: bool, is_pure: Callable[[str], bool]
+    stmt: ForEachStmt,
+    tc: Any,
+    check_bounds: bool,
+    is_pure: Callable[[str], bool],
+    leaves_columns: Callable[[CallExpr], bool],
 ) -> Optional[ColumnLoopPlan]:
     # The table is evaluated once more to take the column pointers.
     if any(isinstance(n, CallExpr) for n in _walk(stmt.iterable)):
@@ -102,8 +108,12 @@ def plan_loop(
     for node in _walk(stmt.body):
         if isinstance(node, CallExpr):
             callee = node.callee
-            if not (isinstance(callee, IdentExpr) and callee.name not in bound and is_pure(callee.name)):
+            if isinstance(callee, IdentExpr) and callee.name in bound:
                 return None
+            if not (isinstance(callee, IdentExpr) and is_pure(callee.name)):
+                if not leaves_columns(node):
+                    return None
+                check_bounds = False
         elif isinstance(node, _OPAQUE_IN_LOOP):
             return None
         # Another binding of the row's name would make the matches below wrong.
