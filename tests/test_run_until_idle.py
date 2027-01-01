@@ -174,6 +174,57 @@ fn main() -> i64 {
     print("[PASS] test_cycle_without_a_wall_is_refused")
 
 
+def test_wall_that_may_see_no_row_is_refused() -> None:
+    # The `for` over the trigger state comes after its rows may have left, so
+    # the call inside it may never happen.
+    _refused(
+        """
+extern "C" { fn putchar(c: i32) -> i32 }
+"""
+        + PAIR
+        + """
+fn drain() {
+    for t in T.A { T.move_state(t.handle(), A -> B, t.v) }
+}
+phase Go reads(T.A.v, T.B.v) writes(T.A.v, T.B.v) transitions(T: A -> B, T: B -> A) {
+    drain()
+    for t in T.A {
+        _ := putchar(46i32)
+        t.v = 0i32
+    }
+    for t in T.B { T.move_state(t.handle(), B -> A, t.v) }
+}
+fn main() -> i64 {
+    _a := T.spawn_A(1i32)
+    run_until_idle(Go)
+    0
+}
+""",
+        "E5405",
+        "phase `Go`",
+    )
+    # A C function that only computes is not a wall either.
+    _refused(
+        """
+extern "C" { fn toupper(c: i32) -> i32 }
+"""
+        + PAIR
+        + """
+phase Go reads(T.A.v) writes(T.A.v) transitions(T: A -> A) {
+    for t in T.A { t.v = toupper(t.v) }
+}
+fn main() -> i64 {
+    _a := T.spawn_A(1i32)
+    run_until_idle(Go)
+    0
+}
+""",
+        "E5405",
+        "phase `Go`",
+    )
+    print("[PASS] test_wall_that_may_see_no_row_is_refused")
+
+
 def test_cycle_hidden_in_a_callee_traps() -> None:
     proc = _run(
         PAIR
@@ -454,6 +505,7 @@ def test_tasks_wake_phases_and_the_program_sleeps() -> None:
 def main() -> int:
     test_ring_runs_until_every_state_is_left()
     test_cycle_without_a_wall_is_refused()
+    test_wall_that_may_see_no_row_is_refused()
     test_cycle_hidden_in_a_callee_traps()
     test_phase_body_must_end()
     test_phase_defer_runs_and_arrays_compile()
