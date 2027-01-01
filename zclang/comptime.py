@@ -2280,6 +2280,9 @@ def expand_imports_cimports_and_comptime(
                         span=item.span,
                         exit_code=EXIT_CLI_IO,
                     )
+                if dep_tracker is not None and item.span is not None:
+                    # C code can run on its own (constructors): `[caps]` needs to know who adds it.
+                    dep_tracker.setdefault("c_attach", []).append((item.span.file, "csource", item.path, item.span))
                 canon_cs = found_cs.resolve()
                 if canon_cs not in seen_csources:
                     seen_csources.add(canon_cs)
@@ -2287,6 +2290,9 @@ def expand_imports_cimports_and_comptime(
                 continue
 
             if isinstance(item, LinkDecl):
+                if dep_tracker is not None and item.span is not None:
+                    # C code can run on its own (constructors): `[caps]` needs to know who adds it.
+                    dep_tracker.setdefault("c_attach", []).append((item.span.file, "link", item.lib, item.span))
                 own_links.append(item.lib)
                 continue
 
@@ -2300,6 +2306,9 @@ def expand_imports_cimports_and_comptime(
                         span=item.span,
                         exit_code=EXIT_CLI_IO,
                     )
+                if dep_tracker is not None and item.span is not None:
+                    # C code can run on its own (constructors): `[caps]` needs to know who adds it.
+                    dep_tracker.setdefault("c_attach", []).append((item.span.file, "cimport", item.path, item.span))
                 hdr_path, inc_root = found_hdr
                 canon = hdr_path.resolve()
                 if canon in loaded_c_headers:

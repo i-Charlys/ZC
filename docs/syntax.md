@@ -532,6 +532,17 @@ fn convert(path: const u8[]) -> i32 { ... }
 
 Capabilities: `fs`, `net`, `time`, `env` (arguments, CPU topology, pinning), `stdin`, `stdout` (stderr too) and `ffi` (`raw { ... }` and any other C function; libm and `mem*` are free). A limited function cannot take a function value as a parameter, even inside a struct, unless it declares `ffi`.
 
+A project can limit code it did not write, without editing it, under `[caps]` in `zc.toml`:
+
+```toml
+[caps]
+"." = ["fs", "stdout"]        # the whole project
+"vendor/json" = []            # this library computes, nothing else
+"vendor/http" = ["net"]
+```
+
+Keys are files or directories, and the most specific one wins. Every function defined there is held to the list, with what it calls. A library may still call the functions the program passes to it. `csource`, `cimport` and `link` need `ffi`. `zc build`, `zc test` and `zc run` check it in a project; compiling a single file does not read `zc.toml`.
+
 ---
 
 ## 10. Parallelism (`par for` / `par reduce`) & Loop Fusion

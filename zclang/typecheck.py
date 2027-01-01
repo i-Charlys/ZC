@@ -5,6 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass, fields, is_dataclass
 from difflib import get_close_matches
+from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
@@ -457,7 +458,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
 )
 
 
-_CAPABILITIES = ("fs", "net", "time", "env", "stdin", "stdout", "ffi")
+CAPABILITIES = ("fs", "net", "time", "env", "stdin", "stdout", "ffi")
 
 # The C functions the standard library declares, by prefix. None: memory or pure computation.
 _EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
@@ -994,8 +995,9 @@ class _BranchGuardState:
 class TypeChecker:
     """Bidirectional type checker and static validator for ZcLang."""
 
-    def __init__(self, prog: Program) -> None:
+    def __init__(self, prog: Program, path_caps: Sequence[Tuple[str, Path, FrozenSet[str]]] = ()) -> None:
         self.prog = prog
+        self.path_caps = path_caps  # `[caps]` of zc.toml: (key, resolved path, capabilities)
         self.enums: Dict[str, EnumDefInfo] = {}
         self.structs: Dict[str, StructDefInfo] = {}
         self.flags: Dict[str, FlagsDefInfo] = {}
@@ -10330,34 +10332,68 @@ class TypeChecker:
                 elif attr.name == "caps":
                     allowed = set()
                     for arg in attr.args:
-                        if arg.key is None and arg.value in _CAPABILITIES:
+                        if arg.key is None and arg.value in CAPABILITIES:
                             allowed.add(arg.value)
                         else:
                             self.errors.error(
                                 code="E5302",
                                 message=f"unknown capability `{arg.value}` on `{item.name}`",
                                 span=arg.span,
-                                hint="capabilities are " + ", ".join(f"`{c}`" for c in _CAPABILITIES),
+                                hint="capabilities are " + ", ".join(f"`{c}`" for c in CAPABILITIES),
                                 kind="unknown_capability",
                                 facts={"fn": item.name, "capability": str(arg.value)},
                             )
                     self._check_fn_caps(item, frozenset(allowed), deterministic=False)
+        if self.path_caps:
+            # `[caps]` in zc.toml: everything defined under a listed path; most specific entry wins.
+            grants = sorted(self.path_caps, key=lambda g: len(g[1].parts), reverse=True)
+            where: Dict[str, Optional[Tuple[str, FrozenSet[str]]]] = {}
+            reported: Set[str] = set()
+            for item in self.prog.items:
+                if not isinstance(item, (FnDef, PhaseDef)) or item.span is None:
+                    continue
+                file = item.span.file
+                if file not in where:
+                    resolved = Path(file).resolve()
+                    where[file] = next(
+                        ((key, allowed) for key, root, allowed in grants if resolved == root or root in resolved.parents),
+                        None,
+                    )
+                grant = where[file]
+                if grant is not None:
+                    self._check_fn_caps(item, grant[1], deterministic=False, granted_to=grant[0], reported=reported)
 
-    def _check_fn_caps(self, root: FnDef, allowed: FrozenSet[str], *, deterministic: bool) -> None:
+    def _check_fn_caps(
+        self,
+        root: Union[FnDef, PhaseDef],
+        allowed: FrozenSet[str],
+        *,
+        deterministic: bool,
+        granted_to: Optional[str] = None,
+        reported: Optional[Set[str]] = None,
+    ) -> None:
         code = "E5301" if deterministic else "E5302"
         marker = "#[deterministic]" if deterministic else "#[caps]"
         kind = "nondeterministic_effect" if deterministic else "capability_not_declared"
 
-        reported: Set[str] = set()
+        if reported is None:
+            reported = set()
 
         def report(span: SourceSpan, what: str, cap: str, callee: str, path: Tuple[str, ...], hint: str = "") -> None:
-            if cap in reported:
+            once = cap if granted_to is None else f"{granted_to}:{cap}"
+            if once in reported:
                 return  # one message per missing capability is enough to fix it
-            reported.add(cap)
+            reported.add(once)
             via = " (through " + " -> ".join(f"`{n}`" for n in path) + ")" if path else ""
             if deterministic:
                 message = f"{what}{via} is forbidden inside `#[deterministic]` function `{root.name}`"
                 hint = hint or "inject the value as a parameter, or use the virtual clock / RNG / network of `std/sim`"
+            elif granted_to is not None:
+                message = (
+                    f"{what}{via} needs the `{cap}` capability, which zc.toml does not grant to "
+                    f"`{granted_to}` (reached from `{root.name}`)"
+                )
+                hint = hint or f'if you trust it, add "{cap}" to `"{granted_to}"` under `[caps]` in zc.toml'
             else:
                 message = f"{what}{via} needs the `{cap}` capability, which `{root.name}` does not declare"
                 hint = hint or f"add `{cap}` to `#[caps(...)]` on `{root.name}`, or do this outside it"
@@ -10372,7 +10408,9 @@ class TypeChecker:
 
         # A function value handed in from outside could do anything, so there must be none.
         finfo = self.fns.get(root.name)
-        for param, pinfo in zip(root.params, finfo.params if finfo is not None else ()):
+        # A library may call what the program hands it: a zc.toml grant is about its own code.
+        checked = finfo.params if finfo is not None and granted_to is None else ()
+        for param, pinfo in zip(getattr(root, "params", ()), checked):
             if "ffi" not in allowed and self._holds_fn_value(pinfo.ty, set()):
                 self.errors.error(
                     code=code,
@@ -11983,9 +12021,11 @@ class TypeChecker:
         return self._record_expr(expr, UNIT_TY)
 
 
-def check_program(prog: Program) -> TypeCheckResult:
+def check_program(
+    prog: Program, path_caps: Sequence[Tuple[str, Path, FrozenSet[str]]] = ()
+) -> TypeCheckResult:
     """Run Pass 1 (bidirectional typechecking, Maranget exhaustiveness, FFI/pointer safety)."""
-    return TypeChecker(prog).check()
+    return TypeChecker(prog, path_caps).check()
 
 
 def inspect_program_holes(

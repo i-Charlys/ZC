@@ -71,7 +71,59 @@ def check(work: pathlib.Path, body: str) -> subprocess.CompletedProcess[str]:
     )
 
 
+def check_manifest_grants(work: pathlib.Path) -> None:
+    """`[caps]` in zc.toml limits a library without touching its source."""
+    def zc(*args: str) -> tuple[int, str]:
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "zc"), *args], cwd=str(work), capture_output=True, text=True
+        )
+        return res.returncode, res.stdout + res.stderr
+
+    assert zc("init")[0] == 0
+    tool = work / "vendor" / "tool"
+    tool.mkdir(parents=True)
+    (tool / "tool.zc").write_text(
+        'import "std/time"\npub fn stamp(x: u64) -> u64 { x +% now_ns() }\n'
+        "pub fn each(f: fn(u64) -> u64) -> u64 { f(1u64) }\n",
+        encoding="utf-8",
+    )
+    (work / "src" / "main.zc").write_text(
+        'import "../vendor/tool/tool.zc"\nfn main() -> i32 { return i32(stamp(1u64) % 2u64) }\n'
+        "fn test_stamp() { assert(stamp(0u64) > 0u64) }\n",
+        encoding="utf-8",
+    )
+    base = (work / "zc.toml").read_text(encoding="utf-8")
+
+    def with_caps(table: str, command: str = "build") -> tuple[int, str]:
+        (work / "zc.toml").write_text(base + "\n[caps]\n" + table + "\n", encoding="utf-8")
+        return zc(command)
+
+    rc, out = with_caps('"vendor/tool" = ["time"]')  # a callback parameter is fine for a library
+    assert rc == 0, out
+    # The same sources, now refused: the earlier build must not be reused.
+    for command in ("build", "test"):
+        rc, out = with_caps('"vendor/tool" = []', command)
+        assert rc != 0 and "does not grant to `vendor/tool`" in out, out
+    rc, out = with_caps('"." = []\n"vendor/tool" = ["time"]')  # the program cannot reach it through the library
+    assert rc != 0 and "does not grant to `.` (reached from `main`)" in out, out
+    rc, out = with_caps('"vendor/tools" = []')
+    assert rc != 0 and "names no file or directory" in out, out
+    rc, out = with_caps('"vendor/tool" = ["clock"]')
+    assert rc != 0 and "must be a list among" in out, out
+
+    # Adding C code is `ffi`.
+    (tool / "extra.c").write_text("int zc_extra(void) { return 0; }\n", encoding="utf-8")
+    src = (tool / "tool.zc").read_text(encoding="utf-8")
+    (tool / "tool.zc").write_text('csource "extra.c"\n' + src, encoding="utf-8")
+    rc, out = with_caps('"vendor/tool" = ["time"]')
+    assert rc != 0 and "E5302" in out and "csource" in out, out
+    rc, out = with_caps('"vendor/tool" = ["time", "ffi"]')
+    assert rc == 0, out
+
+
 def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="zc_proj_") as proj:
+        check_manifest_grants(pathlib.Path(proj))
     with tempfile.TemporaryDirectory(prefix="zc_caps_") as tmp:
         work = pathlib.Path(tmp)
         ok = check(work, ACCEPTED)
@@ -83,7 +135,7 @@ def main() -> int:
             # The error points into the restricted program, not into the standard library.
             where = re.search(r"^(\S+?\.zc):\d+:\d+: error", text, re.M)
             assert where is not None and where.group(1).endswith("t.zc"), text
-    print(f"OK capabilities: {len(REJECTED)} rejections")
+    print(f"OK capabilities: {len(REJECTED)} rejections, zc.toml grants")
     return 0
 
 

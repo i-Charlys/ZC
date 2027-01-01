@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, TextIO, Tuple, Union
 
 try:
     import tomllib as _stdlib_tomllib  # Python 3.11+
@@ -72,7 +72,7 @@ from zclang.monomorphize import monomorphize_program
 from zclang.parser import parse_source
 from zclang.qtt_regions import analyze_qtt_regions
 from zclang.storage_coloring import analyze_storage_coloring
-from zclang.typecheck import check_program
+from zclang.typecheck import CAPABILITIES, check_program
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +367,7 @@ def _parse_toml_fallback(text: str) -> Dict[str, Any]:
             if nxt_line:
                 val_part = f"{val_part} {nxt_line}"
 
-        key_segs = [_parse_toml_key(seg) for seg in key_part.split(".")]
+        key_segs = [_parse_toml_key(seg) for seg in re.findall(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^."\']+', key_part)]
         target = cur_table
         for seg in key_segs[:-1]:
             if seg not in target:
@@ -433,6 +433,7 @@ class ZcManifest:
     libs: Tuple[str, ...] = ()
     links_by_os: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     defines: Tuple[str, ...] = ()
+    caps: Tuple[Tuple[str, Path, FrozenSet[str]], ...] = ()  # `[caps]`: (key, path, capabilities)
 
     def c_sources_for_os(self, target_os: str) -> List[str]:
         out = list(self.c_sources)
@@ -518,6 +519,43 @@ def _as_str(val: Any, field_name: str, manifest_path: Path, default: Optional[st
             exit_code=EXIT_CLI_IO,
         )
     return val
+
+
+def _load_caps(table: Any, manifest_path: Path) -> Tuple[Tuple[str, Path, FrozenSet[str]], ...]:
+    """`[caps]`: `"vendor/parser" = []` limits what the code under that path may reach."""
+
+    def bad(message: str) -> ZcError:
+        return ZcError.single(
+            code="E0003", message=f"invalid `zc.toml` ({manifest_path}): {message}", exit_code=EXIT_CLI_IO
+        )
+
+    if not isinstance(table, dict):
+        raise bad("`[caps]` must be a table of paths")
+    out = []
+    for key, names in table.items():
+        if not isinstance(names, list) or not all(n in CAPABILITIES for n in names):
+            raise bad(f"`[caps]` entry `{key}` must be a list among " + ", ".join(CAPABILITIES))
+        path = (manifest_path.parent / key).resolve()
+        if not path.exists():
+            raise bad(f"`[caps]` entry `{key}` names no file or directory")  # a typo would grant everything
+        out.append((key, path, frozenset(names)))
+    return tuple(out)
+
+
+def _check_c_attachments(manifest: ZcManifest, dep_tracker: Mapping[str, Sequence[Any]]) -> None:
+    """`csource`, `cimport` and `link` add C code, so a limited path needs `ffi` for them."""
+    grants = sorted(manifest.caps, key=lambda g: len(g[1].parts), reverse=True)
+    for file, kind, what, span in dep_tracker.get("c_attach", ()):
+        resolved = Path(file).resolve()
+        for key, root, allowed in grants:
+            if resolved == root or root in resolved.parents:
+                if "ffi" not in allowed:
+                    raise ZcError.single(
+                        code="E5302",
+                        message=f'`{kind} "{what}"` needs the `ffi` capability, which zc.toml does not grant to `{key}`',
+                        span=span,
+                    )
+                break
 
 
 def find_manifest(manifest_arg: Optional[str] = None, cwd: Optional[Path] = None) -> Path:
@@ -756,7 +794,10 @@ def load_manifest(manifest_path: Path) -> ZcManifest:
                     exit_code=EXIT_CLI_IO,
                 )
 
+    caps = _load_caps(data.get("caps", {}), mpath)
+
     return ZcManifest(
+        caps=caps,
         manifest_path=mpath,
         project_root=mpath.parent,
         name=name,
@@ -1190,8 +1231,9 @@ def build_project(
         cimport_defines=manifest.defines,
         dep_tracker=dep_tracker,
     )
+    _check_c_attachments(manifest, dep_tracker)
     prog = monomorphize_program(prog)
-    tc = check_program(prog)
+    tc = check_program(prog, manifest.caps)
     qr = analyze_qtt_regions(prog, tc)
     fusion_rep = analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
     elided_lets: Optional[Set[int]] = (
@@ -1913,6 +1955,7 @@ def _run_single_discovered_test(
         if strict_syntax:
             _run_strict_syntax_check(src_text, str(test.zc_file))
         prog = parse_source(src_text, filename=str(test.zc_file))
+        dep_tracker: Dict[str, List[Any]] = {}
         prog, cimport_inc_dirs = expand_imports_cimports_and_comptime(
             prog,
             filename=str(test.zc_file),
@@ -1923,7 +1966,9 @@ def _run_single_discovered_test(
             cimport_preprocess=cimport_pre,
             cimport_cc=compiler if cimport_pre else None,
             cimport_defines=manifest.defines,
+            dep_tracker=dep_tracker,
         )
+        _check_c_attachments(manifest, dep_tracker)
         if test.harness_fn is not None:
             prog = _inject_test_harness_main(
                 prog,
@@ -1934,7 +1979,7 @@ def _run_single_discovered_test(
             )
 
         prog = monomorphize_program(prog)
-        tc = check_program(prog)
+        tc = check_program(prog, manifest.caps)
         qr = analyze_qtt_regions(prog, tc)
         fusion_rep = analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
         elided_lets: Optional[Set[int]] = (
