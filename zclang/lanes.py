@@ -4,6 +4,11 @@ A body that works on one row at a time waits for each operation before the next
 one can start. The same body written with vector values of `ZC_LANES` rows keeps
 the core busy with independent rows, with no change to the source program.
 
+A multiply takes several cycles, so a long chain needs many registers of rows in
+flight to fill them: a body that holds few values at once runs 128 rows at a time
+(64 on ARM, 32 registers of 4), one that holds more runs 64 or 32 so that they
+stay in registers. The rows a wide group leaves over run 32 at a time.
+
 Only the loops `gpu_vulkan.plan_vulkan_loop` accepts are rewritten: they cannot
 trap and their rows are independent. Bounds and overlap are checked at run time
 before the first group; when the check fails, and for the last rows that do not
@@ -12,6 +17,7 @@ fill a group, the ordinary row-by-row code runs.
 
 from __future__ import annotations
 
+import re
 from types import SimpleNamespace
 from typing import Any, Callable, List, Optional, Tuple
 
@@ -31,9 +37,12 @@ from zclang.ast import (
 from zclang.gpu_vulkan import plan_vulkan_loop, reach_c
 from zclang.typesys import BOOL_TY, I32_TY, I64_TY, U32_TY, U64_TY, SliceTy
 
-# Bodies longer than this are compiled at -O1: gcc's time grows with the square of
-# a long chain of vector operations, and the code is explicit enough already.
+# Bodies longer than this are compiled at -O1 and cut into blocks: gcc's time grows
+# with the square of a long chain of vector operations, and the code is explicit
+# enough already.
 LONG_BODY = 96
+# Values held between two cuts of a long body.
+CUT_EVERY = 16
 
 PREAMBLE = """#if (defined(__GNUC__) || defined(__clang__)) && !defined(ZC_NO_LANES) && !defined(ZC_RT_FORCE_SCALAR_SIMD)
 #if defined(__AVX2__) || defined(__aarch64__)
@@ -47,8 +56,26 @@ PREAMBLE = """#if (defined(__GNUC__) || defined(__clang__)) && !defined(ZC_NO_LA
 #endif
 #endif
 #ifdef ZC_LANES
-typedef uint32_t zc_vu __attribute__((vector_size(4 * ZC_LANES)));
-typedef int32_t zc_vi __attribute__((vector_size(4 * ZC_LANES)));
+/* Group widths for a body that holds at most 2 values at once, and at most 4. */
+#if defined(__aarch64__)
+#define ZC_LANES_2 64
+#else
+#define ZC_LANES_2 128
+#endif
+#define ZC_LANES_4 64
+typedef uint32_t zc_vu_2 __attribute__((vector_size(4 * ZC_LANES_2)));
+typedef int32_t zc_vi_2 __attribute__((vector_size(4 * ZC_LANES_2)));
+typedef uint32_t zc_vu_4 __attribute__((vector_size(4 * ZC_LANES_4)));
+typedef int32_t zc_vi_4 __attribute__((vector_size(4 * ZC_LANES_4)));
+typedef uint32_t zc_vu_32 __attribute__((vector_size(4 * 32)));
+typedef int32_t zc_vi_32 __attribute__((vector_size(4 * 32)));
+/* gcc's time grows with the square of a basic block's length, so a long body is
+ * cut into several: an `asm goto` with nothing in it ends one at no run cost. */
+#if defined(__clang__)
+#define ZC_LANES_CUT(n)
+#else
+#define ZC_LANES_CUT(n) __asm__ __volatile__ goto("" : : : : zl_cut_##n); zl_cut_##n:;
+#endif
 #define ZC_LANES_U(x) ((zc_vu){0} + (uint32_t)(x))
 #define ZC_LANES_I(x) ((zc_vi){0} + (int32_t)(x))
 /* gcc takes the target from a pragma: an `optimize` attribute would undo a `target` one. */
@@ -105,6 +132,34 @@ def _written_names(blk: Any, out: set) -> None:
             _written_names(st.body, out)
     if isinstance(blk.tail_expr, IfExpr):
         _written_names(blk.tail_expr, out)
+
+
+def _live_values(lines: List[str]) -> int:
+    """How many vector values the emitted group body holds at once, at most."""
+    first: dict = {}
+    last: dict = {}
+    loops: List[int] = []
+    spans: List[Tuple[int, int]] = []  # the lines of each inner loop
+    for i, text in enumerate(lines):
+        code = text.strip()
+        if code.startswith("for (uint32_t zl_j"):
+            loops.append(i)
+        elif code == "}" and loops and text.index("}") <= lines[loops[-1]].index("f"):
+            spans.append((loops.pop(), i))
+        if code.startswith("(void)"):
+            continue
+        for name in re.findall(r"\bzl_[rv]\d+\b", code):
+            first.setdefault(name, i)
+            last[name] = i
+    for start, end in spans:  # a value from before a loop lasts to its end
+        for name in first:
+            if first[name] < start <= last[name] <= end:
+                last[name] = end
+    held = [0] * (len(lines) + 1)
+    for name in first:
+        for i in range(first[name], last[name]):
+            held[i] += 1
+    return max(held)
 
 
 class _Writer:
@@ -380,13 +435,40 @@ def lanes_prefix(
             a, b = bindings[name].c_name, bindings[other].c_name
             checks.append(f"zc_rt_disjoint_ranges({a}.data, (size_t){a}.len * 4u, {b}.data, (size_t){b}.len * 4u)")
 
-    lines = [f"    if (zc_hi - zc_lo >= ZC_LANES && {' && '.join(checks)}) {{"]
-    if writer.uses_index:
-        lines.append("        zc_vu zl_iota = {0};")
-        lines.append("        for (int zl_l = 0; zl_l < ZC_LANES; ++zl_l) zl_iota[zl_l] = (uint32_t)zl_l;")
-    lines.append("        for (; zc_hi - zc_lo >= ZC_LANES; zc_lo += ZC_LANES) {")
-    if writer.uses_index:
-        lines.append("            zc_vu zl_index = ZC_LANES_U(zc_lo) + zl_iota;")
-    lines += ["    " + text for text in writer.lines]
-    lines += ["        }", "    }", "    return zc_lo;"]
-    return lines, len(writer.lines) > 2 * LONG_BODY
+    long_body = len(writer.lines) > 2 * LONG_BODY
+    cuts = 0
+
+    def body() -> List[str]:
+        nonlocal cuts
+        out, held = [], 0
+        for text in writer.lines:
+            out.append("    " + text)
+            if long_body and text.lstrip().startswith("(void)"):
+                held += 1
+                if held % CUT_EVERY == 0:
+                    cuts += 1
+                    out.append(f"            ZC_LANES_CUT({cuts})")
+        return out
+
+    def groups(width: str, suffix: str) -> List[str]:
+        out = [
+            "#undef ZC_LANES", f"#define ZC_LANES {width}",
+            f"#define zc_vu zc_vu_{suffix}", f"#define zc_vi zc_vi_{suffix}", "        {",
+        ]
+        if writer.uses_index:
+            out.append("        zc_vu zl_iota = {0};")
+            out.append("        for (int zl_l = 0; zl_l < ZC_LANES; ++zl_l) zl_iota[zl_l] = (uint32_t)zl_l;")
+        out.append("        for (; zc_hi - zc_lo >= ZC_LANES; zc_lo += ZC_LANES) {")
+        if writer.uses_index:
+            out.append("            zc_vu zl_index = ZC_LANES_U(zc_lo) + zl_iota;")
+        out += body()
+        return out + ["        }", "        }", "#undef zc_vu", "#undef zc_vi"]
+
+    live = _live_values(writer.lines)
+    lines = [f"    if (zc_hi - zc_lo >= 32 && {' && '.join(checks)}) {{"]
+    if live <= 4:
+        width = "2" if live <= 2 else "4"
+        lines += groups(f"ZC_LANES_{width}", width)
+    lines += groups("32", "32")
+    lines += ["    }", "    return zc_lo;"]
+    return lines, long_body

@@ -403,6 +403,12 @@ def main() -> int:
         if sides != {True, False}:
             raise AssertionError(f"rounds: expected both sides, got {sides}")
         rounds_want = cpu.stdout
+        # "The card alone" is meant for timings: no call may go to the CPU while the device is set up.
+        alone = run([vk], ZC_VK_SHARE="100", ZC_VK_TRACE="1")
+        calls = [line for line in alone.stderr.splitlines() if line.startswith("zc-vk: cpu [")]
+        if alone.stdout != rounds_want or not calls or any("vulkan [" not in line for line in calls):
+            raise AssertionError(f"card alone: {calls[:5]}")
+        print("[PASS] ZC_VK_SHARE=100 runs on Vulkan from the first call")
         print(f"[PASS] rows change sides between rounds, same bits ({cpu.stdout.split()[1]} rounds)")
 
         # Both sides take rows until they meet: each row exactly once, `+=` included.

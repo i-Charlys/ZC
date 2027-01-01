@@ -18,7 +18,7 @@ import tempfile
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 from test_vulkan_par import HAND_KERNELS, INNER_KERNELS, ZC, program, random_kernel, run  # noqa: E402
 
-SIZES = (1, 15, 16, 17, 31, 32, 33, 257, 4096, 100003)
+SIZES = (1, 15, 16, 17, 31, 32, 33, 63, 64, 127, 128, 129, 161, 257, 4096, 100003)
 
 # Nested branches, the loop variable as a value, neighbours, signed comparisons.
 MORE = {
