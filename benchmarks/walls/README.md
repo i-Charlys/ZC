@@ -54,8 +54,8 @@ latency is paid in CPU. With `W_SPIN=0` both give about 2.7 / 27 µs.
 
 ## Reading
 
-* Dropping the task per source is what saves: about 150 times less memory and
-  10 to 40 times less total time than Go or Tokio tasks at 1 000 000 sources.
+* Dropping the task per source is what saves: at 1 000 000 sources, 80 to 160
+  times less memory and at least 10 times less total time than Go or Tokio tasks.
 * Go and Tokio get most of that gain when written the same way, and C loses
   little with a state machine per source. The gain is the model's, not ZC's.
 * What ZC could add is doing the rewrite itself. That is not built.
