@@ -101,6 +101,25 @@ BOOL = Ty("bool")
 VOID = Ty("void")
 
 
+_OUT, _IN = Ty("void", 1), Ty("void", 1, True)
+# GCC builtins with a fixed signature. Their names are reserved, so declaring
+# them `extern` with that signature still gets the compiler's own expansion.
+_BUILTINS: Dict[str, Tuple[Tuple[Ty, ...], Ty]] = {
+    "__builtin_unreachable": ((), VOID),
+    "__builtin_trap": ((), VOID),
+    "__builtin_bswap16": ((Ty("u16"),), Ty("u16")),
+    "__builtin_bswap32": ((Ty("u32"),), Ty("u32")),
+    "__builtin_bswap64": ((U64,), U64),
+    "__builtin_memcpy": ((_OUT, _IN, U64), _OUT),
+    "__builtin_memmove": ((_OUT, _IN, U64), _OUT),
+    "__builtin_memset": ((_OUT, INT, U64), _OUT),
+    "__builtin_memcmp": ((_IN, _IN, U64), INT),
+    "__builtin_prefetch": ((_IN,), VOID),
+    "__builtin_isdigit": ((INT,), INT),
+}
+_OVERFLOW_BUILTINS = {f"__builtin_{op}_overflow": op for op in ("add", "sub", "mul")}
+
+
 def _from_ctype(ct: CType, enums: Optional[Dict[str, str]] = None) -> Ty:
     if ct.array_dims:
         raise ZC64Error("array types are not supported yet")
@@ -226,14 +245,6 @@ def _zc_string(c_source: str) -> str:
     return '"' + "".join(out) + '"'
 
 
-def _ends_in_endless_loop(st) -> bool:
-    if isinstance(st, CBlock):
-        return bool(st.stmts) and _ends_in_endless_loop(st.stmts[-1])
-    if isinstance(st, (CFor, CWhile, CDoWhile)):
-        return st.cond is None or _static_truth(st.cond) is True
-    return False
-
-
 def _own_jumps(node, kind):
     """The `break`s (or `continue`s) in `node` that leave the construct around it."""
     if isinstance(node, (tuple, list)):
@@ -286,18 +297,26 @@ def _is_if_chain(arms) -> bool:
     )
 
 
-def _ends_in_open_switch(st) -> bool:
-    """True if the last statement is a switch ZC cannot see returning on every path."""
+def _surely_returns(st) -> bool:
+    """True if ZC can see that `st` returns on every path.
+
+    C also gets there by an endless loop, a `switch` or a call that never comes
+    back. ZC does not know about those and wants a value after them.
+    """
+    if isinstance(st, CReturn):
+        return True
     if isinstance(st, CBlock):
-        return bool(st.stmts) and _ends_in_open_switch(st.stmts[-1])
-    if not isinstance(st, CSwitch):
-        return False
-    arms = _arms(st)
-    return not (
-        _is_if_chain(arms)
-        and any(default for _, default, _, _ in arms)
-        and all(stmts and isinstance(stmts[-1], CReturn) for _, _, stmts, _ in arms)
-    )
+        return bool(st.stmts) and _surely_returns(st.stmts[-1])
+    if isinstance(st, CIf):
+        return st.else_branch is not None and _surely_returns(st.then_branch) and _surely_returns(st.else_branch)
+    if isinstance(st, CSwitch):
+        arms = _arms(st)
+        return (
+            _is_if_chain(arms)
+            and any(default for _, default, _, _ in arms)
+            and all(stmts and _surely_returns(stmts[-1]) for _, _, stmts, _ in arms)
+        )
+    return False
 
 
 # Pointer work and asm; everything else the translator writes is checked code.
@@ -935,6 +954,11 @@ class _Fn:
                 # GCC may always answer 0; a literal is the one case that is certain.
                 known = int(isinstance(e.args[0], (CIntLit, CCharLit)))
                 return _lit(known, INT), INT, known
+            if callee.name in _OVERFLOW_BUILTINS and len(e.args) == 3:
+                return self.checked_arithmetic(callee.name, e.args)
+            if callee.name in _BUILTINS:
+                params, ret = _BUILTINS[callee.name]
+                return self.builtin(callee.name, params, ret, e.args)
             target = self.tr.defined.get(callee.name)
             if target is not None:
                 self.tr.needed.add(callee.name)
@@ -961,6 +985,36 @@ class _Fn:
         args = ", ".join(self.value(a, p) for a, p in zip(e.args, params))
         return f"{head}({args})", ret, None
 
+    def builtin(self, name: str, params: Tuple[Ty, ...], ret: Ty, args) -> Tuple[str, Ty, None]:
+        """A call to a GCC builtin: declared with its own signature, GCC still expands it."""
+        if len(params) != len(args):
+            raise ZC64Error(f"`{name}` with {len(args)} arguments in `{self.fn.name}` is not supported yet")
+        self.tr.externs[name] = (list(params), ret)
+        return f"{name}({', '.join(self.value(a, p) for a, p in zip(args, params))})", ret, None
+
+    def checked_arithmetic(self, name: str, args) -> Tuple[str, Ty, None]:
+        """`__builtin_{add,sub,mul}_overflow`, through the builtin for the result's type.
+
+        The generic one computes in infinite precision. The typed one converts
+        the operands first, so both must already fit that type.
+        """
+        _, pointer, _ = self.peek(args[2])
+        result = pointer.deref() if pointer.ptr and not pointer.is_fnptr else None
+        if result is None or result.ptr or result.base not in ("i32", "u32", "i64", "u64"):
+            raise ZC64Error(f"`{name}` into `{pointer.zc()}` in `{self.fn.name}` is not supported yet")
+        bits, signed = _INT_BITS[result.base]
+        for arg in args[:2]:
+            _, t, lit = self.peek(arg)
+            if lit is not None:
+                fits = -(1 << (bits - 1)) <= lit < (1 << (bits - 1)) if signed else 0 <= lit < (1 << bits)
+            else:
+                width, negative = (1, False) if t.base == "bool" else _INT_BITS.get(t.base, (128, True))
+                fits = not t.ptr and (width <= bits if negative == signed else not negative and width < bits)
+            if not fits:
+                raise ZC64Error(f"`{name}` on mixed types in `{self.fn.name}` is not supported yet")
+        typed = f"__builtin_{'s' if signed else 'u'}{_OVERFLOW_BUILTINS[name]}{'l' if bits == 64 else ''}_overflow"
+        return self.builtin(typed, (result, result, Ty(result.base, 1)), BOOL, args)
+
     # -- statements ------------------------------------------------------
 
     def effect(self, e: CExpr) -> None:
@@ -974,8 +1028,9 @@ class _Fn:
             for sub in e.exprs:
                 self.effect(sub)
         elif isinstance(e, CCall):
-            s, _, _ = self.call(e)
-            self.pre.append(s)
+            s, t, _ = self.call(e)
+            # Left bare, a value on the last line would become the block's result.
+            self.pre.append(s if t.base == "void" and not t.ptr else f"_ := {s}")
         elif isinstance(e, CStmtExpr):
             s, _, _ = self.statement_expr(e)
             if s:
@@ -1439,8 +1494,8 @@ class _Fn:
         opening = len(self.out)
         self.emit("raw {")
         self.block(fn.body)
-        if ret and (_ends_in_endless_loop(fn.body) or _ends_in_open_switch(fn.body)):
-            # ZC wants a value here; C only gets past that loop or switch by returning.
+        if ret and not _surely_returns(fn.body):
+            # ZC wants a value here. C never reaches it, or nothing reads it.
             self.depth += 1
             self.emit(f"return {self.cast('0', INT, self.ret, 0)}")
             self.depth -= 1
