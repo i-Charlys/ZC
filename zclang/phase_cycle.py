@@ -45,6 +45,16 @@ PHASE_FN_PREFIX = "zc_phase__"
 # Conditional or deferred evaluation: a call inside may not happen.
 _MAYBE = ("IfExpr", "ComptimeIfExpr", "MatchExpr", "ClosureExpr", "TernaryExpr")
 _HOST_CAPS = frozenset(("fs", "net", "time", "stdin", "stdout", "ffi"))
+# C library calls that only compute or read memory: making one is not a wall.
+# (libm and `mem*` need no capability at all, so they never were.)
+_PURE_LIBC = frozenset(
+    (
+        "isalnum isalpha isascii isblank iscntrl isdigit isgraph islower isprint ispunct isspace "
+        "isupper isxdigit tolower toupper abs labs llabs atoi atol atoll atof strcmp strncmp "
+        "strcasecmp strncasecmp strnlen strchr strrchr strstr strspn strcspn strpbrk htonl htons "
+        "ntohl ntohs"
+    ).split()
+)
 
 
 def phase_fn_name(phase: str) -> str:
@@ -91,13 +101,46 @@ def _may_leave(node: Any) -> bool:
     return any(isinstance(n, (BreakStmt, ContinueStmt, ReturnStmt, TryExpr)) for n in _walk(node))
 
 
+def _may_empty(
+    node: Any,
+    state: Tuple[str, str],
+    call_targets: Dict[int, Any],
+    fns: Dict[str, FnDef],
+    moves: Dict[int, Any],
+    seen: Set[str],
+) -> bool:
+    """Can running `node` take a row out of the table state `state`?"""
+    table, name = state
+    for n in _walk(node):
+        if not isinstance(n, CallExpr):
+            continue
+        ct = call_targets.get(id(n))
+        if ct is None:
+            continue
+        if ct.kind in ("closure", "local"):
+            return True  # unknown code
+        if ct.kind == "table_method" and ct.enum_name == table:
+            if ct.name in ("restore", "apply_patch", "delete:*", "delete:" + name):
+                return True
+            if ct.name == "move_state" and moves[id(n)][1] == name:
+                return True
+        if ct.kind == "fn" and ct.name in fns and ct.name not in seen:
+            seen.add(ct.name)
+            if _may_empty(fns[ct.name].body, state, call_targets, fns, moves, seen):
+                return True
+    return False
+
+
 class _WallFinder:
     """Does a body reach the host on every run?"""
 
-    def __init__(self, call_targets: Dict[int, Any], fns: Dict[str, FnDef], extern_cap) -> None:
+    def __init__(
+        self, call_targets: Dict[int, Any], fns: Dict[str, FnDef], extern_cap, moves: Dict[int, Any]
+    ) -> None:
         self.call_targets = call_targets
         self.fns = fns
         self.extern_cap = extern_cap
+        self.moves = moves
         self.seen: Set[str] = set()
 
     def block(self, block: Block, trigger: Optional[Tuple[str, str]]) -> bool:
@@ -124,9 +167,19 @@ class _WallFinder:
                     return True
             if _may_leave(st):
                 return False
+            # Past this point the trigger state may have no row left to visit.
+            if trigger is not None and _may_empty(
+                st, trigger, self.call_targets, self.fns, self.moves, set()
+            ):
+                trigger = None
         return block.tail_expr is not None and self.expr(block.tail_expr)
 
     def expr(self, e: Any) -> bool:
+        # The test of an `if` and the subject of a `match` are always evaluated.
+        if type(e).__name__ == "IfExpr" and not e.cond_inits:
+            return self.expr(e.cond)
+        if type(e).__name__ == "MatchExpr":
+            return self.expr(e.scrutinee)
         if type(e).__name__ in _MAYBE:
             return False
         if isinstance(e, Block):
@@ -140,7 +193,7 @@ class _WallFinder:
             if ct is None:
                 return False
             if ct.kind == "extern":
-                return self.extern_cap(ct.name) in _HOST_CAPS
+                return ct.name not in _PURE_LIBC and self.extern_cap(ct.name) in _HOST_CAPS
             if ct.kind == "fn" and ct.name in self.fns and ct.name not in self.seen:
                 self.seen.add(ct.name)
                 found = self.block(self.fns[ct.name].body, None)
@@ -158,9 +211,11 @@ class _WallFinder:
         return False
 
 
-def is_wall(pdef: PhaseDef, call_targets: Dict[int, Any], fns: Dict[str, FnDef], extern_cap) -> bool:
+def is_wall(
+    pdef: PhaseDef, call_targets: Dict[int, Any], fns: Dict[str, FnDef], extern_cap, moves: Dict[int, Any]
+) -> bool:
     first = pdef.transitions[0]
-    finder = _WallFinder(call_targets, fns, extern_cap)
+    finder = _WallFinder(call_targets, fns, extern_cap, moves)
     return finder.block(pdef.body, (first.table, first.from_state))
 
 

@@ -153,9 +153,31 @@ def test_invariant_guards_do_not_outlive_writes() -> None:
     print("[PASS] test_invariant_guards_do_not_outlive_writes")
 
 
+def test_write_inside_an_array_column_is_in_the_diff() -> None:
+    src = """
+table A [cap 64] { state S { id: u32, path: [u8; 4] } }
+
+fn main() -> i64 {
+    _ := A.spawn_S(1u32, [1u8, 2u8, 3u8, 4u8])
+    before := A.snapshot()
+    for e in A.S { e.path[1] = 9u8 }
+    patch := A.diff(before)
+    A.restore(before)
+    A.apply_patch(patch)
+    for e in A.S { return i64(e.path[1]) }
+    0
+}
+"""
+    with tempfile.TemporaryDirectory() as td:
+        _, run = build_and_run(src, td)
+    assert run.returncode == 9, (run.returncode, run.stderr)
+    print("[PASS] test_write_inside_an_array_column_is_in_the_diff")
+
+
 if __name__ == "__main__":
     test_check_is_made_once()
     test_bad_index_still_traps_on_its_row()
     test_foreign_code_keeps_the_per_row_check()
     test_stale_facts_around_table_loops()
     test_invariant_guards_do_not_outlive_writes()
+    test_write_inside_an_array_column_is_in_the_diff()

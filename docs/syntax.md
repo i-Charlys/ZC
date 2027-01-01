@@ -735,7 +735,7 @@ fn main() -> i64 {
 
 - A phase waits for the source state of its **first** transition and runs when that state has rows. Each round runs, in the order written, the phases that have rows.
 - There is no `stop`: move the row to a state no phase waits for.
-- Every cycle of states must cross a **wall**: a phase that reaches the host on every run (a C call other than libm and `mem*`, I/O, a wait), at top level or in a `for` over its own source state. Otherwise `E5405`. The number of turns has no limit; each turn does.
+- Every cycle of states must cross a **wall**: a phase that reaches the host on every run (a C call other than libm, `mem*` and the C functions that only compute or read memory such as `toupper` or `strcmp`, I/O, a wait), at top level or in a `for` over its own source state that comes before anything able to take rows out of that state. Otherwise `E5405`. A C function of your own counts as a wall even if it only computes. The number of turns has no limit; each turn does.
 - What the declarations miss (a called function that moves or spawns rows) is caught at run time: the program traps after more wall-less rounds than the rows of the scheduled tables times their states.
 - A phase gives back its arrays and runs its `defer` each time it returns, so a turn cannot pile up memory. Rows are bounded by each table's capacity. Handles from the host (files, reservations) are not tracked yet.
 - A search that may never finish does a bounded number of steps per turn and stays in its state. Nothing proves it ends, so the phase says so with `#[may_not_end]`, which also lets it come round without a wall.
