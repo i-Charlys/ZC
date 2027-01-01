@@ -8196,9 +8196,33 @@ class TypeChecker:
             if v1 == v2 and st1 == st2 and off1 != off2:
                 return True
             g = math.gcd(abs(st1), abs(st2))
+            # unsigned and `*%` arithmetic wrap at a power of two, and casts truncate at one:
+            # a residue modulo 3 survives neither (`3 *% i` reaches every u64)
+            if g & (g - 1) != 0 and not (self._index_is_exact(s1) and self._index_is_exact(s2)):
+                return False
             if g > 1 and (off1 - off2) % g != 0:
                 return True
         return False
+
+    def _index_is_exact(self, step: Tuple[Any, Any]) -> bool:
+        """True if an index is computed over the integers: signed `+ - *` (they trap) only."""
+        if step[0] == "ic":
+            return True
+
+        def _exact(e: Optional[Expr]) -> bool:
+            if isinstance(e, (LitExpr, IdentExpr)):
+                return True
+            if isinstance(e, BinExpr) and e.op in ("+", "-", "*"):
+                ty = self.expr_types.get(id(e))
+                return (
+                    isinstance(ty, PrimTy)
+                    and ty.name.startswith("i")
+                    and _exact(e.left)
+                    and _exact(e.right)
+                )
+            return False
+
+        return _exact(step[1])
 
     def _canonical_buffer_root(self, name: str) -> str:
         """Resolve a slice variable name to its canonical underlying root buffer name."""
