@@ -145,8 +145,12 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
         # A plain build has no GPU to use for `par(gpu)`; some hosts cannot run it at all.
         if proc.returncode == 0:
             want = proc.stdout
-    for share in shares:
-        proc = run([vk], ZC_VK_SHARE=str(share), ZC_VK_TRACE="1")
+    # Each share once whole, then the largest sizes again with results coming back in pieces.
+    runs = [(share, "0") for share in shares]
+    if expect_vulkan and "size100003" in name:
+        runs += [(share, "4096") for share in shares if share >= 50]
+    for share, chunk in runs:
+        proc = run([vk], ZC_VK_SHARE=str(share), ZC_VK_CHUNK=chunk, ZC_VK_TRACE="1")
         if proc.returncode != 0:
             raise AssertionError(f"{name} share={share}: exit {proc.returncode}\n{proc.stderr}")
         if want is None:
@@ -156,6 +160,8 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
         if proc.stdout != want:
             raise AssertionError(f"{name} share={share}: got {proc.stdout!r}, CPU says {want!r}\n{proc.stderr}")
         used = "vulkan [" in proc.stderr
+        if chunk != "0" and "came back in" not in proc.stderr:
+            raise AssertionError(f"{name} share={share}: expected pieces\n{proc.stderr}")
         if expect_vulkan and share >= 50 and "size100003" in name and not used:
             raise AssertionError(f"{name} share={share}: Vulkan was not used\n{proc.stderr}")
         if not expect_vulkan and used:
@@ -251,10 +257,10 @@ def main() -> int:
         # A computation that changes sides between rounds ends on the same bits.
         vk, _ = build(work, "rounds", ROUNDS, vulkan=True)
         cpu = run([vk], ZC_VK_SHARE="0")
-        moved = run([vk], ZC_VK_SHARE="vary", ZC_VK_TRACE="1")
+        moved = run([vk], ZC_VK_SHARE="vary", ZC_VK_CHUNK="2048", ZC_VK_TRACE="1")
         if cpu.returncode != 0 or moved.returncode != 0 or cpu.stdout != moved.stdout:
             raise AssertionError(f"rounds: {cpu.stdout!r} on the CPU, {moved.stdout!r} moving\n{moved.stderr[-2000:]}")
-        sides = {("vulkan [" in line) for line in moved.stderr.splitlines() if line.startswith("zc-vk:")}
+        sides = {("vulkan [" in line) for line in moved.stderr.splitlines() if line.startswith("zc-vk: cpu [")}
         if sides != {True, False}:
             raise AssertionError(f"rounds: expected both sides, got {sides}")
         print(f"[PASS] rows change sides between rounds, same bits ({cpu.stdout.split()[1]} rounds)")

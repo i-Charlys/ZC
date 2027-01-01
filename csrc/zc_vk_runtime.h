@@ -23,6 +23,8 @@
  *                       `vary`: another part at each loop, so that rows change sides
  *   ZC_VK_DEVICE=N      physical device number (default: best non-CPU, else first)
  *   ZC_VK_THREADS=N     CPU threads for the rows and the copies (default: all cores)
+ *   ZC_VK_CHUNK=rows    results come back in pieces of about this many rows while
+ *                       the device computes the next ones (default 262144, 0 off)
  *   ZC_VK_TRACE=1       print on stderr which side ran which rows
  */
 #ifndef ZC_VK_RUNTIME_H
@@ -44,6 +46,7 @@
 
 #define ZC_VK_MAX_ARGS 16
 #define ZC_VK_MAX_PUSH 32 /* 32-bit words, the minimum every device accepts */
+#define ZC_VK_PIECES 16   /* at most this many pieces per loop */
 
 /* One captured slice, in the order of the shader's bindings. */
 typedef struct {
@@ -70,6 +73,9 @@ typedef struct {
     uint64_t lo;
     uint64_t hi;
     uint64_t sent_ns;
+    uint64_t piece_rows; /* rows per piece */
+    uint32_t pieces;     /* 1 unless the results come back piece by piece */
+    uint64_t back;       /* rows already copied back: [lo, back) */
     ZcVkTimes times;
 } ZcVkJob;
 
@@ -82,6 +88,7 @@ typedef struct {
 #ifdef ZC_VK_AVAILABLE
 #include <dlfcn.h>
 #include <pthread.h>
+#include <sched.h>
 #define VK_NO_PROTOTYPES
 #include <vulkan/vulkan.h>
 
@@ -99,7 +106,8 @@ typedef struct {
     X(vkResetCommandBuffer) X(vkCmdBindPipeline) X(vkCmdBindDescriptorSets) \
     X(vkCmdPushConstants) X(vkCmdDispatchBase) X(vkCmdPipelineBarrier) \
     X(vkCreateQueryPool) X(vkCmdResetQueryPool) X(vkCmdWriteTimestamp) X(vkGetQueryPoolResults) \
-    X(vkCreateFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) X(vkGetFenceStatus)
+    X(vkCreateFence) X(vkResetFences) X(vkQueueSubmit) X(vkWaitForFences) X(vkGetFenceStatus) \
+    X(vkCreateEvent) X(vkResetEvent) X(vkGetEventStatus) X(vkCmdSetEvent)
 
 #define ZC_VK_DECL(n) static PFN_##n zc_p_##n;
 ZC_VK_INSTANCE_FNS(ZC_VK_DECL)
@@ -116,7 +124,9 @@ static struct {
     VkPhysicalDeviceProperties props;
     VkQueryPool stamps; /* null when the queue has no timestamps */
     uint64_t launch_ns; /* last measured send + wake-up cost */
-    int clock_bad;      /* the device timestamps disagreed with the host clock */
+    int clock;          /* device timestamps: 1 believed, 0 not checked, -1 wrong */
+    VkEvent piece[ZC_VK_PIECES]; /* set by the device as each piece is finished */
+    uint32_t npieces;   /* events created */
     pthread_mutex_t lock; /* held from begin to end */
 } zc_vk = {.lock = PTHREAD_MUTEX_INITIALIZER};
 #endif
@@ -305,6 +315,11 @@ static inline int zc_vk_open_locked(void) {
     if (zc_p_vkCreateFence(zc_vk.dev, &fci, NULL, &zc_vk.fence) != VK_SUCCESS) {
         return -1;
     }
+    VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
+    while (zc_vk.npieces < ZC_VK_PIECES &&
+           zc_p_vkCreateEvent(zc_vk.dev, &eci, NULL, &zc_vk.piece[zc_vk.npieces]) == VK_SUCCESS) {
+        zc_vk.npieces += 1;
+    }
     if (qf[family].timestampValidBits == 64) {
         VkQueryPoolCreateInfo qpci = {.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO,
                                       .queryType = VK_QUERY_TYPE_TIMESTAMP,
@@ -466,6 +481,11 @@ static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const 
         uint64_t to = (uint64_t)((int64_t)hi + a->max_off);
         zc_vk_copy((uint8_t *)k->map[i] + from * 4u, (const uint8_t *)a->data + from * 4u, (to - from) * 4u);
     }
+    for (uint32_t c = 0; job->pieces > 1 && c < job->pieces; ++c) {
+        if (zc_p_vkResetEvent(zc_vk.dev, zc_vk.piece[c]) != VK_SUCCESS) {
+            return -1;
+        }
+    }
     job->sent_ns = zc_vk_now();
     job->times.copy_in_ns = job->sent_ns - t0;
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
@@ -486,7 +506,22 @@ static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const 
         zc_p_vkCmdResetQueryPool(zc_vk.cmd, zc_vk.stamps, 0, 2);
         zc_p_vkCmdWriteTimestamp(zc_vk.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, zc_vk.stamps, 0);
     }
-    zc_p_vkCmdDispatchBase(zc_vk.cmd, base, 0, 0, groups, 1, 1);
+    if (job->pieces == 1) {
+        zc_p_vkCmdDispatchBase(zc_vk.cmd, base, 0, 0, groups, 1, 1);
+    } else {
+        /* After each piece, make its rows visible to the host and say so. */
+        const uint32_t step = (uint32_t)(job->piece_rows / k->local);
+        VkMemoryBarrier pb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                              .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                              .dstAccessMask = VK_ACCESS_HOST_READ_BIT};
+        for (uint32_t c = 0; c < job->pieces; ++c) {
+            uint32_t from = c * step;
+            zc_p_vkCmdDispatchBase(zc_vk.cmd, base + from, 0, 0, groups - from < step ? groups - from : step, 1, 1);
+            zc_p_vkCmdPipelineBarrier(zc_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0,
+                                      1, &pb, 0, NULL, 0, NULL);
+            zc_p_vkCmdSetEvent(zc_vk.cmd, zc_vk.piece[c], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
+        }
+    }
     if (zc_vk.stamps != VK_NULL_HANDLE) {
         zc_p_vkCmdWriteTimestamp(zc_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, zc_vk.stamps, 1);
     }
@@ -504,6 +539,94 @@ static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const 
         return -1;
     }
     return 0;
+}
+
+/* `out[i] = i *% 2654435761`, emitted by zclang. Only used to time the device. */
+static const uint32_t zc_vk_cal_words[] = {
+    0x07230203u, 0x00010300u, 0x5a430001u, 0x00000021u, 0x00000000u, 0x00020011u, 0x00000001u, 0x0003000eu,
+    0x00000000u, 0x00000001u, 0x0006000fu, 0x00000005u, 0x00000014u, 0x6e69616du, 0x00000000u, 0x0000000au,
+    0x00060010u, 0x00000014u, 0x00000011u, 0x00000100u, 0x00000001u, 0x00000001u, 0x00080005u, 0x0000000au,
+    0x475f6c67u, 0x61626f6cu, 0x766e496cu, 0x7461636fu, 0x496e6f69u, 0x00000044u, 0x00030005u, 0x0000000fu,
+    0x0074756fu, 0x00040005u, 0x00000012u, 0x705f637au, 0x00000063u, 0x00040005u, 0x00000014u, 0x6e69616du,
+    0x00000000u, 0x00040047u, 0x0000000au, 0x0000000bu, 0x0000001cu, 0x00040047u, 0x0000000bu, 0x00000006u,
+    0x00000004u, 0x00030047u, 0x0000000cu, 0x00000002u, 0x00050048u, 0x0000000cu, 0x00000000u, 0x00000023u,
+    0x00000000u, 0x00040047u, 0x0000000fu, 0x00000022u, 0x00000000u, 0x00040047u, 0x0000000fu, 0x00000021u,
+    0x00000000u, 0x00030047u, 0x00000010u, 0x00000002u, 0x00050048u, 0x00000010u, 0x00000000u, 0x00000023u,
+    0x00000000u, 0x00020013u, 0x00000001u, 0x00020014u, 0x00000002u, 0x00040015u, 0x00000003u, 0x00000020u,
+    0x00000000u, 0x00040015u, 0x00000004u, 0x00000020u, 0x00000001u, 0x00030016u, 0x00000005u, 0x00000020u,
+    0x00040017u, 0x00000006u, 0x00000003u, 0x00000003u, 0x0004002bu, 0x00000003u, 0x00000007u, 0x00000000u,
+    0x00040020u, 0x00000008u, 0x00000001u, 0x00000006u, 0x00040020u, 0x00000009u, 0x00000001u, 0x00000003u,
+    0x0004003bu, 0x00000008u, 0x0000000au, 0x00000001u, 0x0003001du, 0x0000000bu, 0x00000003u, 0x0003001eu,
+    0x0000000cu, 0x0000000bu, 0x00040020u, 0x0000000du, 0x0000000cu, 0x0000000cu, 0x00040020u, 0x0000000eu,
+    0x0000000cu, 0x00000003u, 0x0004003bu, 0x0000000du, 0x0000000fu, 0x0000000cu, 0x0003001eu, 0x00000010u,
+    0x00000003u, 0x00040020u, 0x00000011u, 0x00000009u, 0x00000010u, 0x0004003bu, 0x00000011u, 0x00000012u,
+    0x00000009u, 0x00030021u, 0x00000013u, 0x00000001u, 0x00040020u, 0x0000001au, 0x00000009u, 0x00000003u,
+    0x0004002bu, 0x00000003u, 0x0000001fu, 0x9e3779b1u, 0x00050036u, 0x00000001u, 0x00000014u, 0x00000000u,
+    0x00000013u, 0x000200f8u, 0x00000015u, 0x00050041u, 0x00000009u, 0x00000018u, 0x0000000au, 0x00000007u,
+    0x0004003du, 0x00000003u, 0x00000019u, 0x00000018u, 0x00050041u, 0x0000001au, 0x0000001bu, 0x00000012u,
+    0x00000007u, 0x0004003du, 0x00000003u, 0x0000001cu, 0x0000001bu, 0x000500b0u, 0x00000002u, 0x0000001du,
+    0x00000019u, 0x0000001cu, 0x000300f7u, 0x00000017u, 0x00000000u, 0x000400fau, 0x0000001du, 0x00000016u,
+    0x00000017u, 0x000200f8u, 0x00000016u, 0x00060041u, 0x0000000eu, 0x0000001eu, 0x0000000fu, 0x00000007u,
+    0x00000019u, 0x00050084u, 0x00000003u, 0x00000020u, 0x00000019u, 0x0000001fu, 0x0003003eu, 0x0000001eu,
+    0x00000020u, 0x000200f9u, 0x00000017u, 0x000200f8u, 0x00000017u, 0x000100fdu, 0x00010038u,
+};
+
+/* Some drivers report device times that cannot be true (Honeykrisp in Mesa 25.1:
+ * 50 us for a 15 ms run). Check once, on work long enough for the host clock to
+ * judge: the shader time must be most of the round trip. */
+static inline void zc_vk_calibrate_locked(void) {
+    static ZcVkKernel k = {.words = zc_vk_cal_words, .bytes = sizeof(zc_vk_cal_words), .local = 256u,
+                           .nargs = 1u, .push_words = 1u};
+    const uint32_t rows = 1u << 20;
+    if (zc_vk.stamps == VK_NULL_HANDLE || zc_vk_build_locked(&k) != 0 || zc_vk_buffer_locked(&k, 0, rows * 4u) != 0) {
+        return;
+    }
+    VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    VkSubmitInfo si = {.sType = VK_STRUCTURE_TYPE_SUBMIT_INFO, .commandBufferCount = 1, .pCommandBuffers = &zc_vk.cmd};
+    VkMemoryBarrier mb = {.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER,
+                          .srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT,
+                          .dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT};
+    for (int repeat = 4; repeat <= 64 && zc_vk.clock == 0; repeat *= 4) {
+        if (zc_p_vkResetCommandBuffer(zc_vk.cmd, 0) != VK_SUCCESS ||
+            zc_p_vkBeginCommandBuffer(zc_vk.cmd, &bi) != VK_SUCCESS) {
+            return;
+        }
+        zc_p_vkCmdBindPipeline(zc_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k.pipeline);
+        zc_p_vkCmdBindDescriptorSets(zc_vk.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, k.layout, 0, 1, &k.set, 0, NULL);
+        zc_p_vkCmdPushConstants(zc_vk.cmd, k.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, 4u, &rows);
+        zc_p_vkCmdResetQueryPool(zc_vk.cmd, zc_vk.stamps, 0, 2);
+        zc_p_vkCmdWriteTimestamp(zc_vk.cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, zc_vk.stamps, 0);
+        for (int r = 0; r < repeat; ++r) {
+            zc_p_vkCmdDispatchBase(zc_vk.cmd, 0, 0, 0, rows / k.local, 1, 1);
+            zc_p_vkCmdPipelineBarrier(zc_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                                      VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
+        zc_p_vkCmdWriteTimestamp(zc_vk.cmd, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, zc_vk.stamps, 1);
+        if (zc_p_vkEndCommandBuffer(zc_vk.cmd) != VK_SUCCESS ||
+            zc_p_vkResetFences(zc_vk.dev, 1, &zc_vk.fence) != VK_SUCCESS) {
+            return;
+        }
+        uint64_t t0 = zc_vk_now(), stamp[2];
+        if (zc_p_vkQueueSubmit(zc_vk.queue, 1, &si, zc_vk.fence) != VK_SUCCESS ||
+            zc_p_vkWaitForFences(zc_vk.dev, 1, &zc_vk.fence, VK_TRUE, UINT64_C(10000000000)) != VK_SUCCESS) {
+            return;
+        }
+        uint64_t host = zc_vk_now() - t0;
+        if (zc_p_vkGetQueryPoolResults(zc_vk.dev, zc_vk.stamps, 0, 2, sizeof(stamp), stamp, sizeof(stamp[0]),
+                                       VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+            return;
+        }
+        uint64_t dev = (uint64_t)((double)(stamp[1] - stamp[0]) * (double)zc_vk.props.limits.timestampPeriod);
+        if (host > zc_vk.launch_ns + UINT64_C(2000000)) {
+            zc_vk.clock = dev >= (host - zc_vk.launch_ns) / 2 && dev <= host + UINT64_C(1000000) ? 1 : -1;
+        }
+    }
+    zc_p_vkDestroyBuffer(zc_vk.dev, k.buf[0], NULL);
+    zc_p_vkFreeMemory(zc_vk.dev, k.mem[0], NULL);
+    k.buf[0] = VK_NULL_HANDLE;
+    k.mem[0] = VK_NULL_HANDLE;
+    k.cap[0] = 0;
+    (void)zc_p_vkResetCommandBuffer(zc_vk.cmd, 0);
 }
 
 /* Why these rows cannot go to Vulkan, or NULL. */
@@ -536,11 +659,8 @@ static inline const char *zc_vk_refusal(const ZcVkKernel *k, const ZcVkArg *args
 }
 #endif /* ZC_VK_AVAILABLE */
 
-/* Send rows [lo, hi) to the device without waiting. `lo` must be a multiple of
- * `k->local`. Returns NULL when the job is in flight, else why it was not sent
- * (the host rows are then untouched). */
-static inline const char *zc_vk_begin(ZcVkJob *job, ZcVkKernel *k, const ZcVkArg *args,
-                                      const uint32_t *push, int64_t lo, int64_t hi) {
+static inline const char *zc_vk_begin_pieces(ZcVkJob *job, ZcVkKernel *k, const ZcVkArg *args,
+                                             const uint32_t *push, int64_t lo, int64_t hi, uint64_t piece) {
 #ifdef ZC_VK_AVAILABLE
     const char *why = zc_vk_refusal(k, args, lo, hi);
     if (why != NULL) {
@@ -554,6 +674,14 @@ static inline const char *zc_vk_begin(ZcVkJob *job, ZcVkKernel *k, const ZcVkArg
     }
     if (zc_vk.state == 0) {
         zc_vk.state = zc_vk_open_locked() == 0 ? 1 : -1;
+        if (zc_vk.state == 1) {
+            zc_vk_calibrate_locked();
+            if (zc_vk_trace()) {
+                fprintf(stderr, "zc-vk: device clock %s, launch %llu us\n",
+                        zc_vk.clock > 0 ? "checked" : zc_vk.clock < 0 ? "rejected" : "not checked",
+                        (unsigned long long)(zc_vk.launch_ns / 1000));
+            }
+        }
     }
     if (zc_vk.state == 1 && k->state == 0 && k->nargs <= zc_vk.props.limits.maxPerStageDescriptorStorageBuffers) {
         k->state = zc_vk_build_locked(k) == 0 ? 1 : -1;
@@ -565,6 +693,18 @@ static inline const char *zc_vk_begin(ZcVkJob *job, ZcVkKernel *k, const ZcVkArg
     job->args = args;
     job->lo = (uint64_t)lo;
     job->hi = (uint64_t)hi;
+    job->back = (uint64_t)lo;
+    job->pieces = 1;
+    job->piece_rows = groups * k->local;
+    if (piece != 0 && zc_vk.npieces > 1) {
+        uint64_t want = (uint64_t)(hi - lo) / piece;
+        want = want > zc_vk.npieces ? zc_vk.npieces : want;
+        if (want > 1) {
+            uint64_t step = (groups + want - 1) / want;
+            job->piece_rows = step * k->local;
+            job->pieces = (uint32_t)((groups + step - 1) / step);
+        }
+    }
     const VkPhysicalDeviceLimits *lim = &zc_vk.props.limits;
     int fits = k->nargs <= lim->maxPerStageDescriptorStorageBuffers;
     for (uint32_t i = 0; fits && i < k->nargs; ++i) {
@@ -586,8 +726,17 @@ static inline const char *zc_vk_begin(ZcVkJob *job, ZcVkKernel *k, const ZcVkArg
     (void)push;
     (void)lo;
     (void)hi;
+    (void)piece;
     return "built without Vulkan headers";
 #endif
+}
+
+/* Send rows [lo, hi) to the device without waiting. `lo` must be a multiple of
+ * `k->local`. Returns NULL when the job is in flight, else why it was not sent
+ * (the host rows are then untouched). */
+static inline const char *zc_vk_begin(ZcVkJob *job, ZcVkKernel *k, const ZcVkArg *args,
+                                      const uint32_t *push, int64_t lo, int64_t hi) {
+    return zc_vk_begin_pieces(job, k, args, push, lo, hi, 0);
 }
 
 /* 1 when zc_vk_end will not block. */
@@ -600,47 +749,75 @@ static inline int zc_vk_done(const ZcVkJob *job) {
 #endif
 }
 
-/* Wait and copy the written rows back. Returns 0, or -1 if the device was lost,
- * in which case the host rows are untouched and the caller runs them itself.
- * `trip_ns` is 0 when the device had already finished before the call, because
- * the host clock then cannot tell when that was. `device_ns` does not depend on that. */
+#ifdef ZC_VK_AVAILABLE
+static inline void zc_vk_bring_back(ZcVkJob *job, uint64_t to) {
+    const ZcVkKernel *k = job->kernel;
+    for (uint32_t i = 0; i < k->nargs; ++i) {
+        if (job->args[i].written) {
+            zc_vk_copy((uint8_t *)job->args[i].data + job->back * 4u, (const uint8_t *)k->map[i] + job->back * 4u,
+                       (to - job->back) * 4u);
+        }
+    }
+    job->back = to;
+}
+#endif
+
+/* Wait and copy the written rows back. Returns 0, or -1 if the device was lost:
+ * the rows [lo, job->back) are then done and the rest untouched (`back` stays at
+ * `lo` unless the job was sent in pieces). `trip_ns` is 0 when the device had
+ * already finished before the call, because the host clock then cannot tell when
+ * that was. */
 static inline int zc_vk_end(ZcVkJob *job) {
 #ifdef ZC_VK_AVAILABLE
-    ZcVkKernel *k = job->kernel;
     const int waited = zc_p_vkGetFenceStatus(zc_vk.dev, zc_vk.fence) == VK_NOT_READY;
+    uint64_t finished = 0; /* when the host first saw the fence */
+    for (uint32_t c = 0; job->pieces > 1 && c + 1 < job->pieces; ++c) {
+        int ready = 0;
+        while (!ready && finished == 0) {
+            VkResult ev = zc_p_vkGetEventStatus(zc_vk.dev, zc_vk.piece[c]);
+            VkResult fs = zc_p_vkGetFenceStatus(zc_vk.dev, zc_vk.fence);
+            ready = ev == VK_EVENT_SET;
+            if (fs == VK_SUCCESS) {
+                finished = zc_vk_now();
+            } else if (fs != VK_NOT_READY || (ev != VK_EVENT_SET && ev != VK_EVENT_RESET) ||
+                       zc_vk_now() - job->sent_ns > UINT64_C(10000000000)) {
+                break;
+            } else if (!ready) {
+                sched_yield();
+            }
+        }
+        if (!ready && finished == 0) {
+            break;
+        }
+        zc_vk_bring_back(job, job->lo + (c + 1u) * job->piece_rows);
+    }
     if (zc_p_vkWaitForFences(zc_vk.dev, 1, &zc_vk.fence, VK_TRUE, UINT64_C(10000000000)) != VK_SUCCESS) {
-        /* The shader only wrote its own copies, so the host rows are still intact. */
+        /* The shader only wrote its own copies: rows not brought back are intact. */
         zc_vk.state = -1;
         pthread_mutex_unlock(&zc_vk.lock);
         return -1;
     }
     uint64_t t0 = zc_vk_now();
-    job->times.trip_ns = waited ? t0 - job->sent_ns : 0;
+    if (finished == 0) {
+        finished = t0;
+    }
+    job->times.trip_ns = waited ? finished - job->sent_ns : 0;
+    job->times.elapsed_ns = finished - job->sent_ns;
     uint64_t stamp[2];
-    if (!zc_vk.clock_bad && zc_vk.stamps != VK_NULL_HANDLE &&
+    if (zc_vk.clock >= 0 && zc_vk.stamps != VK_NULL_HANDLE &&
         zc_p_vkGetQueryPoolResults(zc_vk.dev, zc_vk.stamps, 0, 2, sizeof(stamp), stamp, sizeof(stamp[0]),
                                    VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
-        job->times.device_ns =
-            (uint64_t)((double)(stamp[1] - stamp[0]) * (double)zc_vk.props.limits.timestampPeriod);
-    }
-    /* Some drivers report device times that cannot be true (Honeykrisp in Mesa
-     * 25.1: 50 us for a 15 ms trip). When the host saw the end itself, the shader
-     * time must fill the trip up to the cost of sending and waking up. */
-    const uint64_t trip = job->times.trip_ns, dev = job->times.device_ns;
-    if (trip != 0 && dev != 0) {
+        uint64_t dev = (uint64_t)((double)(stamp[1] - stamp[0]) * (double)zc_vk.props.limits.timestampPeriod);
+        const uint64_t trip = job->times.trip_ns;
         const uint64_t slack = zc_vk.launch_ns * 4u > UINT64_C(1000000) ? zc_vk.launch_ns * 4u : UINT64_C(1000000);
-        if (dev > trip + slack || trip > dev + slack) {
-            zc_vk.clock_bad = 1;
-            job->times.device_ns = 0;
+        /* A waited job judges the clock again, against its own trip. */
+        if (trip != 0 && (dev > trip + slack || trip > dev + slack)) {
+            zc_vk.clock = -1;
+        } else if (zc_vk.clock == 1 || trip != 0) {
+            job->times.device_ns = dev;
         }
     }
-    job->times.elapsed_ns = t0 - job->sent_ns;
-    for (uint32_t i = 0; i < k->nargs; ++i) {
-        if (job->args[i].written) {
-            zc_vk_copy((uint8_t *)job->args[i].data + job->lo * 4u, (const uint8_t *)k->map[i] + job->lo * 4u,
-                       (job->hi - job->lo) * 4u);
-        }
-    }
+    zc_vk_bring_back(job, job->hi);
     job->times.copy_out_ns = zc_vk_now() - t0;
     pthread_mutex_unlock(&zc_vk.lock);
     return 0;
@@ -690,7 +867,9 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
 #endif
     ZcVkJob job;
     if (why == NULL) {
-        why = zc_vk_begin(&job, k, args, push, mid, hi);
+        const char *c = getenv("ZC_VK_CHUNK");
+        long piece = c != NULL ? strtol(c, NULL, 10) : 262144;
+        why = zc_vk_begin_pieces(&job, k, args, push, mid, hi, piece > 0 ? (uint64_t)piece : 0u);
     }
     if (why != NULL) {
         zc_vk_all_cpu(lo, hi, cpu_fn, ctx, why);
@@ -700,7 +879,9 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         zc_par_for_range(lo, mid, 1024, zc_vk_threads(), cpu_fn, ctx);
     }
     if (zc_vk_end(&job) != 0) {
-        zc_vk_all_cpu(mid, hi, cpu_fn, ctx, "device lost");
+        /* Rows already brought back are done: running them again could apply
+         * `+=` twice. */
+        zc_vk_all_cpu((int64_t)job.back, hi, cpu_fn, ctx, "device lost");
         return;
     }
     if (zc_vk_trace()) {
@@ -710,8 +891,11 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         fprintf(stderr, " (copy in %llu us, trip %llu us, shader %llu us%s, copy out %llu us, %u threads)\n",
                 (unsigned long long)(job.times.copy_in_ns / 1000), (unsigned long long)(job.times.trip_ns / 1000),
                 (unsigned long long)(job.times.device_ns / 1000),
-                zc_vk.clock_bad ? " [device clock rejected]" : "",
+                zc_vk.clock < 0 ? " [device clock rejected]" : "",
                 (unsigned long long)(job.times.copy_out_ns / 1000), zc_vk_threads());
+        if (job.pieces > 1) {
+            fprintf(stderr, "zc-vk: results came back in %u pieces\n", job.pieces);
+        }
 #endif
     }
 }
