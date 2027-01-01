@@ -51,7 +51,7 @@ for file in "$@"; do
 			NOKPROBE*) echo "$line" ;;
 			*) ! echo "$exported" | grep -qx "$symbol" || echo "$line" ;;
 			esac
-		done
+		done | awk -F'[(,)]' '!/^EXPORT/ || !seen[$2]++'  # #if branches repeat them
 	} > "$linux/$file"
 	echo "ZC source: $zc"
 	echo "installed: $linux/$file (original in $file.orig)"

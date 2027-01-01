@@ -3,6 +3,11 @@
 #define ZCLANG_RT_H
 #include <linux/string.h>
 
+/* ZC has one 64-bit integer. The C functions it declares by itself spell
+ * theirs "long" (size_t), which is the same ABI but not the same C type. */
+#define uint64_t unsigned long
+#define int64_t long
+
 #ifndef UINT64_C
 #define INT64_C(c) c##LL
 #define UINT32_C(c) c##U

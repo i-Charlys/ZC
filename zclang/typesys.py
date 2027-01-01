@@ -2088,6 +2088,8 @@ def is_ffi_allowed_type(
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
             return None
+        if isinstance(ty.elem, PtrTy):
+            return is_ffi_allowed_type(ty.elem, enums, structs, is_return=False)
         if isinstance(ty.elem, FnTy):
             return _c_fn_ptr_error(ty.elem, is_ffi_allowed_type, enums, structs)
         return f"pointer type `{ty.pretty()}` is not supported across `extern \"C\"`"
@@ -2163,6 +2165,8 @@ def is_exported_c_abi_type(
         ):
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
+            return is_exported_c_abi_type(ty.elem, enums, structs, is_return=False, _seen=_seen)
+        if isinstance(ty.elem, PtrTy):  # a pointer to a pointer is as good as what it ends on
             return is_exported_c_abi_type(ty.elem, enums, structs, is_return=False, _seen=_seen)
         if isinstance(ty.elem, FnTy):
             return _c_fn_ptr_error(ty.elem, is_exported_c_abi_type, enums, structs)

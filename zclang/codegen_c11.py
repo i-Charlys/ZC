@@ -850,6 +850,7 @@ class _C11Codegen:
         self._type_names: Dict[str, str] = {}
         self._registered_type_keys: Set[str] = set()
         self._const_defs: List[str] = []
+        self._late_static_defs: List[str] = []
         self._bytes_defs: List[str] = []
         self._bytes_literals: Dict[bytes, str] = {}
         self._const_bindings: Dict[str, _VarBinding] = {}
@@ -3113,6 +3114,8 @@ class _C11Codegen:
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
                 return f"{qual}void *"
+            if isinstance(ty.elem, PtrTy):  # the qualifier follows the `*` it belongs to
+                return f"{self._c_type(ty.elem)} {qual}*"
             return f"{qual}{self._c_type(ty.elem)} *"
         if isinstance(ty, EnumTy):
             if ty.name in self.fbip_enums:
@@ -3508,6 +3511,8 @@ class _C11Codegen:
 
     def _const_scalar_lit_c(self, expr: Expr, expected_ty: Type) -> Optional[str]:
         """Return C11 constant initializer expression for a pure scalar literal, or None."""
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr) and expr.callee.name == "addr_of":
+            return self._addr_of_c(expr)
         if isinstance(expr, LitExpr):
             if expr.kind in ("int", "byte") and isinstance(expr.value, int):
                 return self._emit_int_lit_c(expr.value, expected_ty)
@@ -3540,6 +3545,41 @@ class _C11Codegen:
         if ic is not None and not ic.is_option and self._enum_is_int_backed(ic.enum_name):
             return f"ZC_TAG_{_mangle_ident(ic.enum_name)}_{_mangle_ident(ic.ctor_name)}"
         return None
+
+    def _addr_of_c(self, expr: Any) -> str:
+        target = expr.args[0]
+        if not isinstance(target, IdentExpr):
+            plain = getattr(target, "str_value", None)
+            symbol = _c_string_literal(str(target.value) if plain is None else plain)
+        elif target.name in self.tc.statics:
+            item = self.tc.statics[target.name][1]
+            symbol = "&" + (target.name if item.extern_c else f"zc_static_{_mangle_ident(target.name)}")
+        elif target.name not in self.tc.fns:  # declared by an `extern "C"` block
+            symbol = f"&{target.name}"
+        else:
+            finfo = self.tc.fns[target.name]
+            if finfo.extern_abi != "C":
+                symbol = f"&zc_fn_{_mangle_ident(target.name)}"
+            else:
+                symbol = f"&{target.name}"
+                # The public wrapper is defined last: declare it before it is named.
+                if any(isinstance(i, FnDef) and i.name == target.name for i in self.prog.items):
+                    params = ", ".join(self._c_val_type(p.ty) for p in finfo.params) or "void"
+                    ret = "void" if is_unit_or_void(finfo.return_type) else self._c_val_type(finfo.return_type)
+                    proto = f"{ret} {target.name}({params});"
+                    if proto not in self._const_defs:
+                        self._const_defs.append(proto)
+        offset = expr.args[1].value if len(expr.args) == 2 else 0
+        base = f"(const char *){symbol} + {offset}" if offset else symbol
+        return f"((uint64_t)(uintptr_t)({base}))"
+
+    @staticmethod
+    def _holds_address(expr: Any) -> bool:
+        if isinstance(expr, CallExpr):
+            return True  # `addr_of` is the only call a static initializer may hold
+        if isinstance(expr, ArrayLitExpr):
+            return any(_C11Codegen._holds_address(e) for e in expr.elems)
+        return isinstance(expr, ArrayRepeatExpr) and _C11Codegen._holds_address(expr.value)
 
     def _emit_statics(self) -> None:
         """Emit `static` globals with C storage and bind their names for function bodies."""
@@ -3578,7 +3618,12 @@ class _C11Codegen:
                         span=item.span,
                     )
                 init_c = f" = {value}"
-            self._const_defs.append(" ".join([*words, c_ty, c_name]) + init_c + ";")
+            definition = " ".join([*words, c_ty, c_name]) + init_c + ";"
+            if item.init is not None and self._holds_address(item.init):
+                # Functions are declared later: define after them, name it here.
+                self._late_static_defs.append(definition)
+                definition = " ".join([*words, c_ty, c_name]) + ";"
+            self._const_defs.append(definition)
             self._const_bindings[name] = _VarBinding(
                 zc_name=name,
                 c_name=c_name,
@@ -4176,6 +4221,10 @@ class _C11Codegen:
             lines.extend(self._emit_exported_c_abi_wrappers())
             lines.append("")
 
+        if self._late_static_defs:
+            lines.extend(self._late_static_defs)
+            lines.append("")
+
         if "main" in self.tc.fns and not self.lib_mode:
             lines.extend(self._emit_c_main())
 
@@ -4238,6 +4287,8 @@ class _C11Codegen:
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
                 return f"{qual}void *"
+            if isinstance(ty.elem, PtrTy):
+                return f"{self._pub_c_type(ty.elem, for_header=for_header)} {qual}*"
             return f"{qual}{self._pub_c_type(ty.elem, for_header=for_header)} *"
         if isinstance(ty, FlagsTy):
             return self._pub_c_type(ty.underlying, for_header=for_header) if for_header else f"ZcFlags_{_mangle_ident(ty.name)}"
@@ -23551,6 +23602,9 @@ class _C11Codegen:
             template = _c_string_literal(text(expr.args[0]))
             self._emit_line(f"__asm__{qualifier}({template} : " + " : ".join(sections) + ");")
             return "0u"
+
+        if bname == "addr_of":
+            return self._addr_of_c(expr)
 
         if bname == "field_ptr":
             field = expr.args[0]

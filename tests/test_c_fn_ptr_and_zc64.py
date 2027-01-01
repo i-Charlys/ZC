@@ -136,6 +136,63 @@ unsigned long run(struct box *bx, u32 seed)
 }
 """
 
+GLOBALS_C = r"""typedef unsigned long size_t;
+struct ops { int (*f)(int); const char *name; long n; char tag[5]; struct ops *next; };
+static int twice(int x) { return 2 * x; }
+static int thrice(int x) { return 3 * x; }
+static struct ops second = { thrice, "three", 3, "cd", 0 };
+struct ops tbl[] = { { twice, "two", sizeof(struct ops), "ab", &second }, { .name = "none", .n = -1 } };
+struct { long a; int b; } anon = { 5, 6 };
+int counter = 3;
+static int *pc = &counter;
+long big = sizeof(struct ops) * 2;
+static const char *names[] = { "x", "yz", 0 };
+static const struct ops frozen = { .n = 11 };
+static struct ops empty;
+static int desi[4] = { [2] = 9, [0] = 1 };
+
+struct list { struct list *next, *prev; };
+struct list head = { &head, &head };
+extern struct ops other;
+extern struct ops more[];
+static struct ops kept __attribute__((section(".data.kept"), used)) = { .n = 21 };
+static struct ops *addr(void) { return &other; }
+
+long run(long k)
+{
+	long r = 0;
+	size_t i;
+	for (i = 0; i < sizeof(tbl) / sizeof(tbl[0]); i++) {
+		if (tbl[i].f)
+			r += tbl[i].f((int)k);
+		r += tbl[i].n + tbl[i].name[0];
+	}
+	r += tbl[0].next->f(2) + tbl[0].next->name[1];
+	r += anon.a * anon.b + *pc + big + names[1][1] + frozen.n + empty.n;
+	r += desi[0] + desi[2] * 10 + sizeof(names);
+	struct ops *p = &second;
+	p->n += k;
+	r += second.n;
+	empty.n = k;
+	r += empty.n;
+	anon.b += 1;
+	r += anon.b;
+	counter++;
+	r += *pc;
+	r += other.n + more[1].n + addr()->n + kept.n;
+	r += head.next == &head && head.prev->next == &head;
+	return r;
+}
+"""
+
+GLOBALS_MAIN_C = r"""#include <stdio.h>
+long run(long k);
+struct ops { int (*f)(int); const char *name; long n; char tag[5]; struct ops *next; };
+struct ops other = { .n = 100 }, more[2] = { { .n = 1 }, { .n = 1000 } };
+extern int counter;
+int main(void) { long s = 0; for (long k = -5; k < 50; k++) { long r = run(k); s = s * 31 + r; } printf("%ld %d\n", s, counter); return 0; }
+"""
+
 ARRAYS_MAIN_C = r"""
 #include <stdio.h>
 #include <stdlib.h>
@@ -475,6 +532,25 @@ class TestNative64Zc(unittest.TestCase):
                 subprocess.run(
                     [CC, "-std=gnu11", "-O2", "-fno-strict-aliasing", f"-I{REPO_ROOT / 'csrc'}", "-o", str(exe),
                      str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
+                    capture_output=True, text=True, timeout=120, check=True,
+                )
+                out.append(subprocess.run([str(exe)], capture_output=True, text=True,
+                                          timeout=60, check=True).stdout)
+        self.assertEqual(out[0], out[1])
+
+    def test_global_structs_and_addresses_in_data(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(GLOBALS_C), source=GLOBALS_C), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "orig.c").write_text(GLOBALS_C, encoding="utf-8")
+            (work / "main.c").write_text(GLOBALS_MAIN_C, encoding="utf-8")
+            out = []
+            for lib in ("orig.c", "m.c"):
+                exe = work / lib.replace(".c", "")
+                subprocess.run(
+                    [CC, "-std=gnu11", "-O2", "-fno-strict-aliasing", "-w", f"-I{REPO_ROOT / 'csrc'}",
+                     "-o", str(exe), str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
                     capture_output=True, text=True, timeout=120, check=True,
                 )
                 out.append(subprocess.run([str(exe)], capture_output=True, text=True,

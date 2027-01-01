@@ -568,6 +568,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "raw_write",
         "volatile_read",
         "volatile_write",
+        "addr_of",
         "asm",
         "asm_volatile",
         "asm_out",
@@ -2758,6 +2759,33 @@ class TypeChecker:
         self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="field_ptr")
         return self._record_expr(expr, PtrTy(finfo.ty, is_const=base_ty.is_const))
 
+    def _check_addr_of(self, expr: Any) -> Type:
+        """`addr_of(symbol[, bytes])`: the address of a function, a `static` or a
+        string literal as `u64`. It is a link-time constant, so data may hold it.
+        """
+        def known(node: Any) -> bool:
+            if isinstance(node, BytesLitExpr):
+                return node.from_plain_str
+            if isinstance(node, LitExpr):
+                return node.kind == "str"
+            return isinstance(node, IdentExpr) and (
+                node.name in self.fns
+                or node.name in self.extern_fns
+                or any(isinstance(i, StaticDef) and i.name == node.name for i in self.prog.items)
+            )
+
+        offset_ok = len(expr.args) == 1 or (
+            len(expr.args) == 2 and isinstance(expr.args[1], LitExpr) and expr.args[1].kind == "int"
+        )
+        if not offset_ok or not known(expr.args[0]):
+            raise ZcError.single(
+                code="E2001",
+                message="`addr_of` takes a function, `static` or string literal, and an optional byte offset",
+                span=expr.span,
+            )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="addr_of")
+        return self._record_expr(expr, U64_TY)
+
     def _check_inline_asm(self, expr: Any, name: str) -> Type:
         """`asm(template, operands...)`: GCC extended asm, passed through unchanged.
 
@@ -2834,6 +2862,8 @@ class TypeChecker:
 
     def _require_constant_data(self, expr: Expr) -> None:
         """A `static` initializer is data: literals, array and struct literals, constants."""
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr) and expr.callee.name == "addr_of":
+            return
         if isinstance(expr, (LitExpr, BytesLitExpr)):
             return
         if isinstance(expr, IdentExpr) and expr.name in self.consts:
@@ -8678,6 +8708,15 @@ class TypeChecker:
                     )
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="abs")
                 return self._record_expr(expr, rty)
+
+            if name == "addr_of":
+                if self._raw_depth <= 0:
+                    raise ZcError.single(
+                        code="E2008",
+                        message="`addr_of(...)` is only allowed in `raw { ... }` or a `static` initializer",
+                        span=expr.span,
+                    )
+                return self._check_addr_of(expr)
 
             if name in ("asm", "asm_volatile"):
                 if self._raw_depth <= 0:

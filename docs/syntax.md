@@ -618,3 +618,12 @@ raw {
 Inside `raw`, `as_ptr(p.field)` with `p: *S` is C's `&p->field`. Read and write
 a field through it with `raw_read` / `raw_write`.
 
+## Addresses in data
+
+`addr_of(x)` is the address of a function, a `static` or a string literal, as
+`u64`. `addr_of(x, n)` adds `n` bytes. It is a link-time constant, so a
+`static` may hold it; in code it needs `raw`.
+
+```zc
+static TABLE: [u64; 2] := [addr_of(compare), addr_of("name")]
+```

@@ -20,7 +20,7 @@ import re
 from typing import Dict, List, Optional, Set, Tuple
 
 from zclang.c_lift_native64 import _extract_kernel_directives
-from zclang.c_lift_layout import LayoutError, ask as ask_layout
+from zclang.c_lift_layout import DataObject, LayoutError, ask as ask_layout, compile_data, read_object, string_at
 from zclang.c_lift_ast import (
     CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
@@ -85,8 +85,8 @@ class Ty:
             core = self.name
         else:
             core = self.base
-        if self.ptr:
-            return f"{'const ' if self.const else ''}{'*' * self.ptr}{core}"
+        if self.ptr:  # `const` is what the C type ends on: it belongs to the last `*`
+            return f"{'*' * (self.ptr - 1)}{'const ' if self.const else ''}*{core}"
         return core
 
     def deref(self) -> "Ty":
@@ -358,6 +358,10 @@ class _Fn:
                     var = self.tr.use_global(named.name)
                     if not var.length:
                         raise ZC64Error(f"`sizeof` of an array of unknown size in `{self.fn.name}`")
+                    if var.ty.is_address:
+                        return var.length * 8
+                    if var.ty.base == "struct":
+                        return var.length * self.tr.aggregate(var.ty.name).size
                     return var.length * _INT_BITS[var.ty.base][0] // 8
             saved = list(self.pre)
             if isinstance(named, CMember):  # a whole array or struct member
@@ -584,6 +588,9 @@ class _Fn:
 
     def global_value(self, name: str) -> Tuple[str, Ty, Optional[int]]:
         var = self.tr.use_global(name)
+        if var.is_object:
+            s, ty = self.tr.object_pointer(name)
+            return (s, ty, None) if var.length is not None else (f"raw_read({s})", var.ty, None)
         if var.length is not None:  # an array decays to a pointer to its first element
             return f"as_ptr({var.name})", Ty(var.ty.base, 1, not var.mutable), None
         if var.ty.is_address:
@@ -695,6 +702,15 @@ class _Fn:
             if e.name in self.struct_locals:
                 return _ident(e.name), pointer_to(ty), None
             return f"as_ptr({_ident(e.name)})", pointer_to(ty), None
+        if isinstance(e, CIdent) and e.name in self.tr.globals:
+            var = self.tr.use_global(e.name)
+            if var.length is None and var.is_object:
+                s, ty = self.tr.object_pointer(e.name)
+                return s, ty, None
+            if var.length is None:
+                s = f"as_ptr({var.name})"
+                ty = replace(pointer_to(var.ty), const=not var.mutable)
+                return (f"({s} as {ty.zc()})" if var.ty.is_address else s), ty, None
         if isinstance(e, CMember):
             ptr, field_ty, count = self.field_ptr(e)
             if field_ty.is_address:
@@ -721,6 +737,9 @@ class _Fn:
             if var.length is not None:
                 raise ZC64Error(f"cannot assign to `{t.name}` in `{self.fn.name}`")
             v = self.value(value, var.ty)
+            if var.is_object:
+                self.pre.append(f"raw_write({self.tr.object_pointer(t.name)[0]}, {v})")
+                return self.global_value(t.name)[0]
             self.pre.append(f"{var.name} = {f'({v}) as u64' if var.ty.is_address else v}")
             return self.global_value(t.name)[0]
         if isinstance(t, CIdent):
@@ -777,6 +796,12 @@ class _Fn:
             s, t, _ = self.expr(e.base)
         elif isinstance(e.base, CIdent) and e.base.name in self.struct_locals:
             s, t = _ident(e.base.name), Ty("struct", 1, False, self.scope[e.base.name].name)
+        elif (isinstance(e.base, CIdent) and e.base.name not in self.scope and e.base.name in self.tr.globals
+              and not self.tr.globals[e.base.name].type.array_dims):
+            var = self.tr.use_global(e.base.name)
+            if not var.is_object:
+                raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
+            s, t = self.tr.object_pointer(e.base.name)
         elif (isinstance(e.base, CIdent) and e.base.name in self.scope
               and self.scope[e.base.name].base == "struct" and not self.scope[e.base.name].ptr):
             s, t = f"as_ptr({_ident(e.base.name)})", Ty("struct", 1, False, self.scope[e.base.name].name)
@@ -1296,6 +1321,13 @@ class _Global:
     length: Optional[int]       # None for a scalar or a pointer
     mutable: bool
     lines: Tuple[str, ...] = ()
+    # A struct, or an array of structs or pointers: stored as words, reached by cast.
+    is_object: bool = False
+
+
+def _is_default_section(name: str) -> bool:
+    """A section the compiler picks by itself; any other one was asked for."""
+    return name in (".text", ".data", ".bss") or name.startswith((".rodata", ".data.rel"))
 
 
 def _is_defined(g) -> bool:
@@ -1336,6 +1368,7 @@ class Translator:
         # External functions this module calls, declared once at the top.
         self.externs: Dict[str, Tuple[List[Ty], Ty]] = {}
         self.used_globals: Dict[str, _Global] = {}
+        self.needed: Set[str] = set()  # functions the output has to hold
         self.packed: Dict[tuple, str] = {}
         self.globals = {}
         for g in unit.globals:
@@ -1582,22 +1615,55 @@ class Translator:
             _require_symbol(name)
         length: Optional[int] = None
         value = ""
+        element = None
         if ct.array_dims:
             if len(ct.array_dims) != 1:
                 raise ZC64Error(f"global `{name}`: multi-dimensional arrays are not supported yet")
-            ty = self.ty(replace(ct, array_dims=()))
-            if not ty.is_int:
-                raise ZC64Error(f"global `{name}`: only arrays of integers are supported yet")
-            items: List[int] = []
+            element = replace(ct, array_dims=())
+        aggregate = (element or ct).kind in ("struct", "union") and not ct.ptr_depth
+        if aggregate and not ct.name:
+            # `static struct { .. } x;`: name the type after the variable.
+            index = "[0]" if element else ""
+            self.unnamed[f"{name}_t"] = (f"__typeof__({name}{index})", ct.inline_fields)
+            element = element and replace(element, name=f"{name}_t")
+            ct = replace(ct, name=f"{name}_t")
+        ty = self.ty(element or ct)
+        is_object = aggregate or (element is not None and not ty.is_int)
+        zname = _ident(name)
+        words = "" if g.is_static else ('pub extern "C" ' if defined else 'extern "C" ')
+        var = _Global(zname, ty, None, not g.is_const, is_object=is_object)
+        self.used_globals[name] = var  # first, as data may point back at itself
+        section = g.link_section
+
+        if is_object and defined:
+            obj, asm, align, count = self.emitted(name, element is not None)
+            value, zc_type = self.words_of(name, obj, asm, align)
+            constant = g.is_const and not ct.ptr_depth  # in a section of its own
+            var.mutable = not (constant or obj.section.startswith((".rodata", ".data.rel.ro")))
+            var.length = count
+            if not section and not _is_default_section(obj.section):
+                section = obj.section
+        elif is_object:  # defined elsewhere: only its address is known
+            var.length = None if element is None else next((d for d in ct.array_dims if isinstance(d, int)), 0)
+            zc_type = "u8"
+        elif element is not None:
+            items: Optional[List[int]] = []
             if isinstance(g.init, CStrLit):
                 items = list(g.init.value.encode("latin-1")) + [0]
-            elif isinstance(g.init, CInitList):
-                if any(g.init.designators):
-                    raise ZC64Error(f"global `{name}`: designated initializers are not supported yet")
-                items = [self.constant(item, name) for item in g.init.items]
+            elif isinstance(g.init, CInitList) and not any(g.init.designators):
+                try:
+                    items = [self.constant(item, name) for item in g.init.items]
+                except ZC64Error:
+                    items = None
             elif g.init is not None:
-                raise ZC64Error(f"the initializer of global `{name}` is not supported yet")
+                items = None
             length = ct.array_dims[0] if isinstance(ct.array_dims[0], int) else None
+            if items is None:  # designators or sizeof: take the bytes the compiler wrote
+                obj, _, _, length = self.emitted(name, True)
+                width = _INT_BITS[ty.base][0] // 8
+                items = [int.from_bytes(obj.data[i : i + width], "little") for i in range(0, obj.size, width)]
+                if obj.addresses:
+                    raise ZC64Error(f"global `{name}`: addresses in an integer array are not supported yet")
             if length is None:
                 if items:
                     length = len(items)
@@ -1609,33 +1675,118 @@ class Translator:
                 items = (items + [0] * length)[:length]  # C zero-fills and drops the extra NUL
                 value = "[" + ", ".join(_lit(v, ty) for v in items) + "]"
             zc_type = f"{ty.base}[{length}]" if length else ty.base
-        elif ct.kind in ("struct", "union") and not ct.ptr_depth:
-            raise ZC64Error(f"global {ct.kind} `{name}` is not supported yet")
+            var.length = length
         else:
-            ty = self.ty(ct)
             if ty.is_address:
                 if ty.base == "struct":
-                    self.struct_fields(ty.name)
-                if g.init is not None and self.constant(g.init, name) != 0:
-                    raise ZC64Error(f"the initializer of global `{name}` is not supported yet")
+                    self.mentioned.add(ty.name)
                 zc_type = "u64"
             else:
                 zc_type = ty.zc()
-                if g.init is not None:
+            if ct.ptr_depth:
+                var.mutable = True
+            if g.init is not None:
+                try:
                     v = self.constant(g.init, name)
-                    value = ("true" if v else "false") if ty.base == "bool" else _lit(v, ty)
-        mutable = not g.is_const or (not ct.array_dims and ct.ptr_depth > 0)
-        words = "" if g.is_static else ('pub extern "C" ' if defined else 'extern "C" ')
-        zname = _ident(name)
-        decl = f"{words}static {'mut ' if mutable else ''}{zname}: {zc_type}"
+                    if ty.is_address:
+                        if v != 0:
+                            raise ZC64Error("a pointer with a fixed address")
+                    else:
+                        value = ("true" if v else "false") if ty.base == "bool" else _lit(v, ty)
+                except ZC64Error:
+                    obj, asm, _, _ = self.emitted(name, False)
+                    if 0 in obj.addresses:
+                        if zc_type != "u64":
+                            raise ZC64Error(f"the initializer of global `{name}` is not supported yet") from None
+                        value = self.address_value(name, asm, *obj.addresses[0])
+                    else:
+                        number = int.from_bytes(obj.data, "little")
+                        value = f"{number}u64" if ty.is_address else _lit(number, ty)
+        decl = f"{words}static {'mut ' if var.mutable else ''}{zname}: {zc_type}"
         if value:
             decl += f" := {value}"
         lines = [decl]
-        if g.link_section:
-            lines.insert(0, f'#[link_section(section = "{g.link_section}")]')
-        var = _Global(zname, ty, length, mutable, tuple(lines))
-        self.used_globals[name] = var
+        if section:
+            lines.insert(0, f'#[link_section(section = "{section}")]')
+        var.lines = tuple(lines)
         return var
+
+    def emitted(self, name: str, is_array: bool) -> Tuple[DataObject, str, int, Optional[int]]:
+        """What the C compiler writes for the global `name`.
+
+        Returns its bytes, the assembly around them, its alignment and, for an
+        array, its number of elements.
+        """
+        if not self.source:
+            raise ZC64Error(f"the initializer of global `{name}` needs the C source (pass `source=`)")
+        probe = [f"__alignof__({name})"]
+        if is_array:
+            probe.append(f"sizeof({name}) / sizeof(({name})[0])")
+        try:
+            numbers = ask_layout(self.source, probe)
+            asm = compile_data(self.source, [name])
+            obj = read_object(asm, name)
+        except LayoutError as e:
+            raise ZC64Error(str(e)) from None
+        if re.search(rf"^\s*\.weak\s+{re.escape(name)}$", asm, re.M):
+            raise ZC64Error(f"weak data is not supported yet (`{name}`)")
+        return obj, asm, numbers[0], numbers[1] if is_array else None
+
+    def words_of(self, name: str, obj: DataObject, asm: str, align: int) -> Tuple[str, str]:
+        """(ZC initializer, ZC type) holding exactly the bytes and addresses of `obj`."""
+        width = 8 if obj.addresses else min(align, 8)
+        if align > 8 or not obj.size or obj.size % width or any(at % 8 for at in obj.addresses):
+            raise ZC64Error(f"global `{name}`: its size or alignment is not supported yet")
+        count = obj.size // width
+        zc_type = f"u{8 * width}[{count}]"
+        if not obj.addresses and not any(obj.data):
+            return f"[0u{8 * width}; {count}]", zc_type
+        values = [
+            self.address_value(name, asm, *obj.addresses[at]) if at in obj.addresses
+            else f"{int.from_bytes(obj.data[at : at + width], 'little')}u{8 * width}"
+            for at in range(0, obj.size, width)
+        ]
+        return "[" + ", ".join(values) + "]", zc_type
+
+    def address_value(self, name: str, asm: str, symbol: str, offset: int) -> str:
+        """`addr_of(..)` for an address the compiler wrote into the global `name`."""
+        tail = f", {offset}" if offset else ""
+        if offset >= 0:
+            if symbol.startswith(".L"):
+                try:
+                    text = string_at(asm, symbol)
+                except LayoutError as e:
+                    raise ZC64Error(str(e)) from None
+                if all(32 <= b < 127 or b in (9, 10) for b in text):
+                    escaped = text.decode().replace("\\", "\\\\").replace('"', '\\"')
+                    return f'addr_of("{escaped}"{tail})'.replace("\n", "\\n").replace("\t", "\\t")
+                raise ZC64Error(f"global `{name}` points at a string with unusual bytes: not supported yet")
+            if symbol in self.defined:
+                self.needed.add(symbol)
+                return f"addr_of({_ident(symbol)}{tail})"
+            if symbol in self.globals:
+                return f"addr_of({self.use_global(symbol).name}{tail})"
+            target = self.prototypes.get(symbol)
+            if target is not None and not target.is_variadic and not symbol.startswith("__builtin_"):
+                _require_symbol(symbol)
+                self.externs[symbol] = (
+                    [self.by_value(self.ty(p.type)) for p in target.params],
+                    self.by_value(self.ty(target.ret_type)),
+                )
+                return f"addr_of({symbol}{tail})"
+        raise ZC64Error(f"global `{name}` points at `{symbol}`, which is not supported yet")
+
+    def object_pointer(self, name: str) -> Tuple[str, Ty]:
+        """Pointer to a global struct, or to the first element of an array of them."""
+        var = self.use_global(name)
+        if var.ty.is_fnptr:
+            raise ZC64Error(f"reading the array of function pointers `{name}` is not supported yet")
+        ty = Ty(var.ty.base, var.ty.ptr + 1, var.ty.const, var.ty.name)
+        spelled = ty.zc()
+        if not var.mutable:  # read-only storage: the outermost pointer may not write
+            ty = ty if var.ty.ptr else replace(ty, const=True)
+            spelled = f"const *{var.ty.zc()}"
+        return f"(as_ptr({var.name}) as {spelled})", ty
 
     def check_module_level(self) -> None:
         """Fail on what is neither a function nor a global: the object would lose it."""
@@ -1645,11 +1796,11 @@ class Translator:
     def translate(self) -> str:
         bodies: List[str] = []
         self.check_module_level()
+        self.needed = set(self.roots())
         for name, g in self.globals.items():
             # What other files can see, and what a section collects, must exist.
             if _is_defined(g) and (not g.is_static or g.link_section):
                 self.use_global(name)
-        self.needed = set(self.roots())
         done: Dict[str, List[str]] = {}
         while self.needed - done.keys():
             # Source order, so that the output does not depend on hashing.
