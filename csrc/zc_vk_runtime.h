@@ -561,7 +561,12 @@ static inline int zc_vk_buffer_locked(ZcVkKernel *k, uint32_t i, uint64_t bytes)
             return -1;
         }
         /* Fresh pages are paid for once, here: a timed run must not meet them. */
+        const uint64_t fresh = zc_vk_now();
         zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_zero_part, k->map[i]);
+        if (zc_vk_trace()) {
+            fprintf(stderr, "zc-vk: setup: %llu MB of device memory touched in %llu us\n",
+                    (unsigned long long)(bytes >> 20), (unsigned long long)((zc_vk_now() - fresh) / 1000u));
+        }
         k->cap[i] = bytes;
     }
     VkDescriptorBufferInfo info = {k->buf[i], 0, VK_WHOLE_SIZE};
@@ -1061,8 +1066,12 @@ static inline void zc_vk_drive(ZcVkKernel *k, const ZcVkArg *args, const uint32_
  * first loop does not time the driver's set-up. */
 static inline int zc_vk_prepare(ZcVkKernel *k) {
     pthread_mutex_lock(&zc_vk.lock);
+    const int opening = zc_vk.state == 0, building = k->state == 0;
+    const uint64_t t0 = zc_vk_now();
+    uint64_t opened = t0;
     if (zc_vk.state == 0) {
         zc_vk.state = zc_vk_open_locked() == 0 ? 1 : -1;
+        opened = zc_vk_now();
         if (zc_vk.state == 1) {
             zc_vk_calibrate_locked();
             if (zc_vk_trace()) {
@@ -1076,6 +1085,10 @@ static inline int zc_vk_prepare(ZcVkKernel *k) {
         k->state = zc_vk_build_locked(k) == 0 ? 1 : -1;
     }
     const int ok = zc_vk.state == 1 && k->state == 1;
+    if (zc_vk_trace() && (opening || building)) {
+        fprintf(stderr, "zc-vk: setup: device %llu us, clock check and shader %llu us\n",
+                (unsigned long long)((opened - t0) / 1000u), (unsigned long long)((zc_vk_now() - opened) / 1000u));
+    }
     pthread_mutex_unlock(&zc_vk.lock);
     return ok;
 }
@@ -1159,7 +1172,44 @@ static inline void zc_vk_trace_loop(const ZcVkLoop *l, int64_t lo, int64_t met, 
 #endif /* ZC_VK_AVAILABLE */
 
 #ifdef ZC_VK_AVAILABLE
-static inline void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi); /* below */
+static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi, int64_t whole); /* below */
+#endif
+
+#ifdef ZC_VK_AVAILABLE
+/* The first call of a kernel pays for opening the device and building the shader
+ * (tens of milliseconds with some drivers). The CPU threads start on the rows at
+ * once while this thread does that; what they have not taken when it is ready
+ * goes to auto mode. A short loop is simply done by then. */
+static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi) {
+    ZcVkRows rows;
+    zc_vk_rows_open(&rows, lo, hi, l->fn, l->ctx);
+    pthread_t threads[ZC_PAR_MAX_THREADS];
+    ZcVkHand hands[ZC_PAR_MAX_THREADS];
+    const uint32_t nthreads = zc_vk_threads();
+    const uint32_t started = zc_vk_hands(&rows, nthreads - 1u, threads, hands);
+    const int ready = zc_vk_prepare(l->k);
+    pthread_mutex_lock(&rows.lock);
+    const int64_t first = ready ? rows.front : rows.back;
+    if (ready) {
+        rows.front = rows.back; /* the CPU threads stop after their current run */
+    }
+    pthread_mutex_unlock(&rows.lock);
+    zc_vk_rows_close(&rows, started, threads);
+    if (zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)first,
+                ready ? "ran while the device was set up" : "no usable Vulkan device");
+    }
+    if (first < hi) {
+        zc_vk_auto_split(l, first, hi, hi - lo);
+    }
+}
+
+static inline int zc_vk_is_cold(const ZcVkKernel *k) {
+    pthread_mutex_lock(&zc_vk.lock);
+    const int cold = zc_vk.state == 0 || (zc_vk.state == 1 && k->state == 0);
+    pthread_mutex_unlock(&zc_vk.lock);
+    return cold;
+}
 #endif
 
 /* One whole loop, on the CPU threads, on Vulkan, or on both. */
@@ -1182,10 +1232,14 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
     if (why == NULL && share < 0 && hi - lo < (share == ZC_VK_AUTO && least > 4096 ? 4096 : least)) {
         why = "too few rows to be worth a trip";
     }
+    ZcVkLoop loop = {k, args, push, cpu_fn, ctx, (uint64_t)zc_vk_env("ZC_VK_CHUNK", 262144), {0}};
+    if (why == NULL && share == ZC_VK_AUTO && zc_vk_is_cold(k)) {
+        zc_vk_cold_start(&loop, lo, hi);
+        return;
+    }
     if (why == NULL && !zc_vk_prepare(k)) {
         why = "no usable Vulkan device";
     }
-    ZcVkLoop loop = {k, args, push, cpu_fn, ctx, (uint64_t)zc_vk_env("ZC_VK_CHUNK", 262144), {0}};
     int64_t met = hi;
     if (why == NULL && share >= 0) {
         why = zc_vk_split_run(&loop, lo, hi, share, &met);
@@ -1201,7 +1255,7 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         zc_vk_both_run(&loop, lo, hi, &met);
         zc_vk_trace_loop(&loop, lo, met, hi, "both");
     } else if (share == ZC_VK_AUTO) {
-        zc_vk_auto_split(&loop, lo, hi);
+        zc_vk_auto_split(&loop, lo, hi, hi - lo);
     }
 #else
     (void)k;
@@ -1301,7 +1355,7 @@ static inline uint64_t zc_vk_split_submit(void *ctx, uint32_t group, uint64_t fi
 
 /* Auto mode: zc_split.h measures inside the first call, then compares the CPU,
  * the device and both by the clock. */
-static inline void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi) {
+static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi, int64_t whole) {
     const int64_t local = (int64_t)l->k->local;
     int64_t first = (lo + local - 1) / local * local;
     first = first < hi ? first : hi;
@@ -1317,7 +1371,8 @@ static inline void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi) {
         zc_vk_cpu_run(first, hi, l->fn, l->ctx); /* the device is taken */
         return;
     }
-    const int size = 63 - __builtin_clzll((unsigned long long)(hi - first));
+    /* learned per size of the whole loop, even when setup let the CPU start it */
+    const int size = 63 - __builtin_clzll((unsigned long long)whole);
     const ZcVkGroup group = {l->k, l->args, l->push};
     ZcVkDevice dev = {.groups = &group, .ngroups = 1};
     const ZcDevice device = {&dev, zc_vk_split_submit, zc_vk_dev_done, zc_vk_dev_collect};
@@ -1332,6 +1387,7 @@ static inline void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi) {
     work.group->cpu_ctx = l;
     const uint64_t t0 = zc_vk_now();
     zc_split_wave(&split, &work, 1);
+    work.group->cpu_ctx = NULL; /* `l` does not outlive this call */
     if (zc_vk_trace()) {
         fprintf(stderr, "zc-vk: auto split: %lld rows, %llu to the device after measuring, %llu us\n",
                 (long long)(hi - first), (unsigned long long)work.device_rows,

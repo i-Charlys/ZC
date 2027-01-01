@@ -18533,7 +18533,7 @@ class _C11Codegen:
     def _par_loop_preamble_lines() -> List[str]:
         return [
             "/* ZC 5.0 zero-heap persistent static multi-core worker pool for `par for` / `par reduce` */",
-            "#define ZC_PAR_MAX_WORKERS 16u",
+            "#define ZC_PAR_MAX_WORKERS 64u",
             "#ifndef ZC_PAR_CACHELINE",
             "#  if defined(__aarch64__) || defined(_M_ARM64) || defined(__APPLE__)",
             "#    define ZC_PAR_CACHELINE 128",

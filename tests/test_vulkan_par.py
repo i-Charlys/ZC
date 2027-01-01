@@ -165,7 +165,8 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
         # in auto the device may only get its probe, which can be a single piece
         if chunk != "0" and share != "auto" and "came back in" not in proc.stderr:
             raise AssertionError(f"{name} share={share}: expected pieces\n{proc.stderr}")
-        if expect_vulkan and (share in ("both", "auto") or share >= 50) and "size100003" in name and not used:
+        # (a first auto call may be over before the device is even set up)
+        if expect_vulkan and share != "auto" and (share == "both" or share >= 50) and "size100003" in name and not used:
             raise AssertionError(f"{name} share={share}: Vulkan was not used\n{proc.stderr}")
         if not expect_vulkan and used:
             raise AssertionError(f"{name}: should have stayed on the CPU\n{proc.stderr}")

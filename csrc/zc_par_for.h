@@ -4,7 +4,7 @@
  * Strictly ISO C11 header-only runtime:
  *   - ZERO dynamic heap allocation (no malloc/calloc/realloc/free, no <stdlib.h>)
  *   - ZERO IEEE binary-radix fractional types (exact integer arithmetic only)
- *   - Fixed-capacity stack worker slots (ZC_PAR_MAX_THREADS = 16)
+ *   - Fixed-capacity stack worker slots (ZC_PAR_MAX_THREADS = 64)
  *   - Portable POSIX <pthread.h> (Linux/macOS) + Win32 CreateThread (#ifdef _WIN32)
  *   - Mechanically certified by `lean4/ZcParForCert.lean` (Lean 4.36.0 Core)
  *
@@ -70,7 +70,7 @@ extern "C" {
  * Constants & Low-Level UB-Free Integer Helpers
  * ============================================================================ */
 
-#define ZC_PAR_MAX_THREADS  16u
+#define ZC_PAR_MAX_THREADS  64u
 #define ZC_PAR_MAX_ACCESSES 32u
 
 static inline uint64_t zc_par_i64_to_u64(int64_t s) {
