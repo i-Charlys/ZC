@@ -802,7 +802,7 @@ fn main() -> i32 {
 }
 ```
 
-The program becomes the new file with every table as it was: rows, handles, views, waiting `#[task]` rows and received totals. Open files and sockets stay open. The new file is read before it is run: if its tables differ in name, capacity, states, column names or types, or if a task's waits are cut differently, `zc_reload` returns 2 and the old code goes on (1: unreadable, 3: could not hand over). Locals of `main`, memory owned by C code, threads and program arguments are not carried: call it from `main`, not from inside a task, once buffered input has been consumed. A waiting task resumes at the wait with the same number, in the new code. POSIX only; under `#[sandbox]` it needs `ffi` among the capabilities of `main`.
+The program becomes the new file with every table as it was: rows, handles, views, waiting `#[task]` rows and received totals. Open files and sockets stay open. The new file is read before it is run: if its tables differ in name, capacity, states, column names or types, or if a task's waits are cut differently, `zc_reload` returns 2 and the old code goes on (1: unreadable, 3: could not hand over). Locals of `main`, memory owned by C code, threads and program arguments are not carried: call it from `main`, not from inside a task, once buffered input has been consumed. A waiting task resumes at the wait with the same number, in the new code. POSIX only (macOS has no `fexecve`, so there the file is run by its path); under `#[sandbox]` it needs `ffi` among the capabilities of `main`.
 
 ## 12. Toolchain CLI
 

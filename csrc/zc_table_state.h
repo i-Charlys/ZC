@@ -270,6 +270,16 @@ static inline bool zc_table_is_lazy(const ZcStateTable *tbl, uint32_t state, uin
 #  define ZC_TABLE_SETTLE_COL(t, s, c)  ((void)0)
 #endif
 
+/* True while some columns of `tbl` are held by situation: read them through the getters. */
+static inline bool zc_table_has_situations(const ZcStateTable *tbl) {
+#ifdef ZC_TABLE_LAZY
+    return tbl->lazy != NULL;
+#else
+    (void)tbl;
+    return false;
+#endif
+}
+
 static inline uint8_t *zc_table_col_bytes_ptr(
     ZcStateTable *tbl,
     uint32_t state,
@@ -960,6 +970,34 @@ static inline int zc_table_get_col(
         zc_table_col_bytes_cptr(tbl, (uint32_t)meta->state, col) + (size_t)meta->dense_idx * esz,
         esz
     );
+    return ZC_TABLE_OK;
+}
+
+/* Dense access for code that knows `tbl` holds no situations. */
+static inline int zc_table_set_dense_raw(
+    ZcStateTable *tbl, uint32_t state, uint32_t col, uint32_t dense_idx, const void *val_ptr
+) {
+    size_t esz;
+    if (tbl == NULL || val_ptr == NULL || state >= tbl->num_states ||
+        col >= tbl->num_cols || dense_idx >= tbl->states[state].count) {
+        return ZC_TABLE_ERR_ARG;
+    }
+    esz = (size_t)tbl->cols[col].elem_size;
+    memcpy(tbl->arena_base + tbl->states[state].col_data_off[col] + (size_t)dense_idx * esz, val_ptr, esz);
+    zc_table_mark_dirty(tbl, state, col, dense_idx);
+    return ZC_TABLE_OK;
+}
+
+static inline int zc_table_get_dense_raw(
+    const ZcStateTable *tbl, uint32_t state, uint32_t col, uint32_t dense_idx, void *out_val_ptr
+) {
+    size_t esz;
+    if (tbl == NULL || out_val_ptr == NULL || state >= tbl->num_states ||
+        col >= tbl->num_cols || dense_idx >= tbl->states[state].count) {
+        return ZC_TABLE_ERR_ARG;
+    }
+    esz = (size_t)tbl->cols[col].elem_size;
+    memcpy(out_val_ptr, tbl->arena_base + tbl->states[state].col_data_off[col] + (size_t)dense_idx * esz, esz);
     return ZC_TABLE_OK;
 }
 
@@ -1666,7 +1704,7 @@ static inline void zc_table_settle(ZcStateTable *tbl) {
         }
     }
     if (lz->uses < lz->need) {
-        lz->penalty = lz->penalty > 126u ? 255u : lz->penalty * 2u + 1u;
+        lz->penalty = lz->penalty > 254u ? 1023u : lz->penalty * 4u + 3u;
     } else {
         lz->penalty = 0u;
     }
@@ -1743,7 +1781,7 @@ static inline ZcTableLazy *zc_table_lazy_enter(ZcTableLazy *lz, ZcStateTable *tb
         }
         if (found == 0u) {
             if (count == lz->limit) {
-                lz->penalty = lz->penalty > 126u ? 255u : lz->penalty * 2u + 1u;
+                lz->penalty = lz->penalty > 254u ? 1023u : lz->penalty * 4u + 3u;
                 lz->backoff = lz->penalty;
                 return NULL;
             }

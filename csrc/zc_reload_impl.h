@@ -21,7 +21,9 @@
 #include "zc_table_state.h"
 
 extern char **environ;
+#if !defined(__APPLE__)
 extern int fexecve(int fd, char *const argv[], char *const envp[]);
+#endif
 
 #define ZC_RELOAD_ENV "ZC_RELOAD_FD"
 
@@ -92,7 +94,13 @@ static inline int32_t zc_reload_exec(
         if (setenv(ZC_RELOAD_ENV, number, 1) == 0) {
             fflush(NULL);
             char *argv[] = { (char *)path, NULL };
+#if defined(__APPLE__)
+            /* No fexecve: run by path. A file swapped since the check is still refused by
+             * zc_reload_load if its tables differ, which stops the new program. */
+            execve(path, argv, environ);
+#else
             fexecve(exe, argv, environ); /* the very file that was checked */
+#endif
             unsetenv(ZC_RELOAD_ENV);
         }
     }

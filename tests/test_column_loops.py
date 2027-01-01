@@ -169,7 +169,7 @@ def test_bad_index_still_traps_on_its_row() -> None:
 
 
 def test_foreign_code_keeps_the_per_row_check() -> None:
-    src = "extern \"C\" {\n    fn labs(x: i64) -> i64\n}\n" + TABLE + SUM + main_fn(
+    src = "extern \"C\" {\n    fn zc_some_foreign(x: i64) -> i64\n}\n" + TABLE + SUM + main_fn(
         COSTS + "    _ := T.spawn_A(1u32, 0u32)\n    return (total(costs)) as i64\n"
     )
     with tempfile.TemporaryDirectory() as td:

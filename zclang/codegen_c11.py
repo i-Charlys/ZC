@@ -863,7 +863,8 @@ class _C11Codegen:
         self._column_ubs: Set[Tuple[str, int]] = set()
         self._direct_cols: Dict[Tuple[str, str], str] = {}
         self._direct_stores: Dict[Tuple[str, str], Tuple[str, bool]] = {}
-        self._loop_columns: Optional[Callable[[str], None]] = None
+        # Tables no situation holds for as long as the loop being emitted runs.
+        self._raw_tables: Set[str] = set()
         self._col_bounded_idx: Set[int] = set()
         self._zc20_phase_defs: List[str] = []
         self._phase_times = phase_times
@@ -15478,7 +15479,8 @@ class _C11Codegen:
                     ptr = self._direct_cols.get((expr.target.name, expr.field))
                     if ptr is not None:
                         return f"zc_tbl_{tm}_load_col_{cid}({ptr}, ({rv_val}).dense_idx)"
-                return f"zc_tbl_{tm}_get_col_{cid}(({rv_val}).tbl, ({rv_val}).state, ({rv_val}).dense_idx)"
+                raw = "raw_" if recv_ty.table_name in self._raw_tables else ""
+                return f"zc_tbl_{tm}_{raw}get_col_{cid}(({rv_val}).tbl, ({rv_val}).state, ({rv_val}).dense_idx)"
             if expr.field == "len" and isinstance(recv_ty, (FixedArrayTy, SliceTy, VarArrayTy)):
                 if isinstance(recv_ty, FixedArrayTy):
                     return f"INT64_C({recv_ty.size})"
@@ -21804,6 +21806,22 @@ class _C11Codegen:
                 defs.append("    memcpy(&v, col + (size_t)di * sizeof(v), sizeof(v));")
                 defs.append("    return v;")
                 defs.append("}")
+                if self.uses_zc20_phases:
+                    # For the copy of a loop that runs with no situations: no test per access.
+                    # Phases turn the column bounds off, so there is none to keep here.
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_raw_get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                    )
+                    defs.append(f"    {c_ty} v;")
+                    defs.append("    memset(&v, 0, sizeof(v));")
+                    defs.append(f"    (void)zc_table_get_dense_raw(tbl, st, {cid}u, di, &v);")
+                    defs.append("    return v;")
+                    defs.append("}")
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_raw_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
+                    )
+                    defs.append(f"    (void)zc_table_set_dense_raw(tbl, st, {cid}u, di, &v);")
+                    defs.append("}")
                 tracked = (tname, cid) in self._column_ubs
                 if tracked:
                     # One bound for every instance and state of the table: rows
@@ -22507,6 +22525,10 @@ class _C11Codegen:
         A loop with a covered `arr[row.col]` is emitted twice, behind one test of
         the column's upper bound. The second copy keeps the per-row check, so a
         bad value still traps on the row that holds it.
+
+        A loop that depends only on its row (`zclang/situations.py`) also gets a
+        copy that goes through situations. The plain loop stays as it was, so a
+        program with nothing to share runs the same code as `--no-situations`.
         """
         muts, _ = self._collect_mutated_in_block(stmt.body)
         for nm in sorted(muts):
@@ -22518,20 +22540,35 @@ class _C11Codegen:
         tm = _mangle_ident(fe.table_name)
         plan = plan_columns(stmt, self.tc, self._column_bounds_ok and self._cert_sink is None)
         tinfo = self.tc.tables[fe.table_name]
+        sinfo = tinfo.state_map[fe.state_name]
+        share, cache, lazy = self._plan_situations(stmt, fe, tinfo, sinfo)
+        # Those two loops walk row handles, not dense indices: they stay as they are.
+        if fe.upto_view is not None or self._may_remove_rows(stmt.body, set()):
+            cache = lazy = False
+        # A loop reading columns directly would force the situations back into the
+        # rows. While there are some, it reads them through the getters instead.
+        follow = (
+            not (cache or lazy)
+            and plan is not None
+            and bool(plan.direct or plan.stores)
+            and self._may_be_left_lazy(fe, tinfo)
+        )
+
         def _loop(bounded: Set[int]) -> None:
             outer_direct = dict(self._direct_cols)
             outer_stores = dict(self._direct_stores)
             outer_bounded = set(self._col_bounded_idx)
             marks: List[str] = []
 
-            def _take_columns(table: str) -> None:
-                """Column pointers of the table the loop really walks: rows left
-                untouched run it over one row per situation, in a shadow table."""
-                sid = self.tc.tables[fe.table_name].state_map[fe.state_name].state_id
+            if plan is not None:
+                sid = sinfo.state_id
                 # A view that follows the column is told of each row by the setter.
                 stores = tuple(
                     c for c in plan.stores if not self._views_may_read(fe.table_name, fe.state_name, c)
                 )
+                table = self._fresh_tmp("coltbl")
+                const = "" if stores else "const "
+                self._emit_line(f"{const}ZcStateTable *{table} = {self._emit_expr(stmt.iterable)};")
                 for col in sorted(set(plan.direct) | set(stores)):
                     cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
                     ptr = self._fresh_tmp("col")
@@ -22552,8 +22589,7 @@ class _C11Codegen:
                     if col in plan.direct:
                         self._direct_cols[(stmt.var, col)] = ptr
             self._col_bounded_idx |= bounded
-            self._loop_columns = _take_columns if plan is not None else None
-            self._emit_for_each_stmt(stmt)
+            self._emit_for_each_stmt(stmt, start=start)
             for mark in marks:
                 self._emit_line(mark)
             self._direct_cols = outer_direct
@@ -22561,32 +22597,109 @@ class _C11Codegen:
             self._col_bounded_idx = outer_bounded
             self._guard_state = entry.copy()
 
-        if plan is None:
-            _loop(set())
-            return
-        self._emit_line("{")
-        self._indent += 1
-        if not plan.limits:
-            _loop(set())
-        else:
-            tests = []
-            for col, limit in sorted(plan.limits.items()):
-                cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
-                self._column_ubs.add((fe.table_name, cid))
-                tests.append(f"(uint64_t)zc_tbl_{tm}_ub_{cid} < UINT64_C({limit})")
-            self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+        def _plain() -> None:
+            if plan is None:
+                _loop(set())
+                return
+            self._emit_line("{")
             self._indent += 1
-            _loop(plan.bounded_index_ids)
+            if not plan.limits:
+                _loop(set())
+            else:
+                tests = []
+                for col, limit in sorted(plan.limits.items()):
+                    cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                    self._column_ubs.add((fe.table_name, cid))
+                    tests.append(f"(uint64_t)zc_tbl_{tm}_ub_{cid} < UINT64_C({limit})")
+                self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+                self._indent += 1
+                _loop(plan.bounded_index_ids)
+                self._indent -= 1
+                self._emit_line("} else {")
+                self._indent += 1
+                _loop(set())
+                self._indent -= 1
+                self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+
+        def _plain_raw() -> None:
+            # Only a pure body qualifies for `plain`, so nothing in it can create situations.
+            added = self.uses_zc20_phases and fe.table_name not in self._raw_tables
+            if added:
+                self._raw_tables.add(fe.table_name)
+            _plain()
+            if added:
+                self._raw_tables.discard(fe.table_name)
+
+        start: Optional[str] = None
+        if follow:
+            self._emit_line(f"if (zc_table_has_situations({self._emit_expr(stmt.iterable)})) {{")
+            self._indent += 1
+            self._emit_for_each_stmt(stmt)
+            self._guard_state = entry.copy()
             self._indent -= 1
             self._emit_line("} else {")
             self._indent += 1
-            _loop(set())
+            _plain_raw()
+            self._indent -= 1
+            self._emit_line("}")
+            return
+        if not (cache or lazy):
+            _plain()
+            return
+
+        self._emit_line("{")
+        self._indent += 1
+        start = self._fresh_tmp("from")
+        self._emit_line(f"uint32_t {start} = 0u;")
+        situations = "NULL"
+        if lazy:
+            situations = self._emit_lazy_enter(share, fe, tinfo, sinfo, self._emit_expr(stmt.iterable))
+        sit = self._emit_situation_cache(share, tinfo) if cache else None
+        # Situations or a cache that is awake: go through the getters.
+        if sit is None:
+            self._emit_line(f"if ({situations} != NULL) {{")
+        else:
+            awake = f"{situations} == NULL && " if lazy else ""
+            self._emit_line(
+                f"bool {sit['on']} = {awake}{sit['tag']}_sleep == 0u && ZC_SIT_TRY({sit['busy']});"
+            )
+            if cache:
+                self._emit_line(f"if ({awake}!{sit['on']} && {sit['tag']}_sleep != 0u) {{ --{sit['tag']}_sleep; }}")
+            either = f"{situations} != NULL || " if lazy else ""
+            self._emit_line(f"if ({either}{sit['on']}) {{")
+        self._indent += 1
+        self._emit_for_each_stmt(stmt, situations=situations if lazy else None, sit=sit, stop=start)
+        self._guard_state = entry.copy()
+        self._indent -= 1
+        self._emit_line("}")
+        # The loop as written, for the rows the above did not do.
+        if lazy:
+            self._emit_line(f"if ({situations} == NULL) {{")
+            self._indent += 1
+            _plain_raw()
+        else:
+            _plain()
+        if lazy:
             self._indent -= 1
             self._emit_line("}")
         self._indent -= 1
         self._emit_line("}")
 
-    def _emit_for_each_stmt(self, stmt: ForEachStmt) -> None:
+    def _emit_for_each_stmt(
+        self,
+        stmt: ForEachStmt,
+        start: Optional[str] = None,
+        situations: Optional[str] = None,
+        sit: Optional[Dict[str, Any]] = None,
+        stop: Optional[str] = None,
+    ) -> None:
+        """One copy of a table loop, from dense index `start`.
+
+        With `situations` or `sit`, it runs over the situations or through the
+        cache, and leaves in `stop` the first row it did not do.
+        """
         fe = self.tc.for_each_info[id(stmt)]
         tinfo = self.tc.tables[fe.table_name]
         sinfo = tinfo.state_map[fe.state_name]
@@ -22601,20 +22714,18 @@ class _C11Codegen:
         cnt_tmp = self._fresh_tmp("cnt")
         di_tmp = self._fresh_tmp("di")
         row_c = self._fresh_c_var(stmt.var)
+        if situations is not None:
+            tbl_expr = f"{situations} != NULL ? {situations}->shadow : {tbl_expr}"
         self._emit_line(f"ZcStateTable *{tbl_tmp} = {tbl_expr};")
         self._emit_line(f"uint32_t {cnt_tmp} = {tbl_tmp}->states[{sinfo.state_id}u].count;")
-        plan, cache, lazy = self._plan_situations(stmt, fe, tinfo, sinfo)
-        # A loop that can remove rows is never planned: the cache stays off there.
         removes = self._may_remove_rows(stmt.body, set())
         walked = removes or limit_expr is not None  # the loop goes over row handles
-        if lazy and not walked:
-            self._emit_lazy_enter(plan, fe, tinfo, sinfo, tbl_tmp, cnt_tmp)
-        sit = self._emit_situation_cache(plan, tinfo) if cache and not walked else None
-        take_columns, self._loop_columns = self._loop_columns, None
-        if take_columns is not None:
-            take_columns(tbl_tmp)
         if not walked:
-            self._emit_line(f"for (uint32_t {di_tmp} = 0u; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
+            if stop is not None:
+                self._emit_line(f"uint32_t {di_tmp} = 0u;")
+                self._emit_line(f"for (; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
+            else:
+                self._emit_line(f"for (uint32_t {di_tmp} = {start or '0u'}; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
             self._indent += 1
         else:
             # Removing a row moves the last one into its place, so walk the handles
@@ -22663,7 +22774,7 @@ class _C11Codegen:
         )
         saved_writes = self._situation_writes
         if sit is not None:
-            self._emit_situation_lookup(sit, fe, sinfo, row_c)
+            self._emit_situation_lookup(sit, fe, sinfo, row_c, di_tmp, stop)
         for sub_st in stmt.body.stmts:
             self._emit_stmt(sub_st)
         if stmt.body.tail_expr is not None:
@@ -22676,6 +22787,8 @@ class _C11Codegen:
         self._pop_scope(emit_cleanup=True)
         self._indent -= 1
         self._emit_line("}")
+        if stop is not None:
+            self._emit_line(f"{stop} = {di_tmp};")
         if sit is not None:
             self._emit_line(f"if ({sit['on']}) {{ ZC_SIT_DONE({sit['busy']}); }}")
 
@@ -22683,8 +22796,14 @@ class _C11Codegen:
     # One computation per distinct situation (see `zclang/situations.py`)
     # ------------------------------------------------------------------
 
+    def _may_be_left_lazy(self, fe: Any, tinfo: Any) -> bool:
+        """True if a phase may leave rows of this table untouched."""
+        if self._situations is None or fe.is_instance or tinfo.capacity < 256 or self._threaded_table_loops:
+            return False
+        return any(c[0] == fe.table_name for info in self.tc.phases.values() for c in info.writes)
+
     def _plan_situations(
-        self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any, record: bool = True
+        self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any
     ) -> Tuple[Optional[Any], bool, bool]:
         """`(plan, cache, lazy)`: how a `for e in Table.State` loop may avoid per-row work."""
         if self._situations is None:
@@ -22717,7 +22836,7 @@ class _C11Codegen:
             cache, lazy = not why_cache, not why_lazy
             why = "; ".join(w for w in (why_lazy, why_cache) if w)
         # The column plan may emit the same loop twice: report it once.
-        if record and self._situation_sink is not None and stmt.span not in self._situation_seen:
+        if self._situation_sink is not None and stmt.span not in self._situation_seen:
             self._situation_seen.append(stmt.span)
             where = self._cur_fn.name.removeprefix(PHASE_FN_PREFIX) if self._cur_fn is not None else "?"
             self._situation_sink.append(
@@ -22750,8 +22869,8 @@ class _C11Codegen:
         return out
 
     def _emit_lazy_enter(
-        self, plan: Any, fe: Any, tinfo: Any, sinfo: Any, tbl_tmp: str, cnt_tmp: str
-    ) -> None:
+        self, plan: Any, fe: Any, tinfo: Any, sinfo: Any, table: str
+    ) -> str:
         """Let the loop run over one row per situation instead of every table row."""
         self.uses_lazy_rows = True
         unified = self._table_unified_cols[fe.table_name]
@@ -22788,11 +22907,8 @@ class _C11Codegen:
         emit(f"{tag}.shadow = &{tag}_shadow;")
         self._indent -= 1
         emit("}")
-        emit(f"ZcTableLazy *{tag}_in = zc_table_lazy_enter(&{tag}, {tbl_tmp}, {sinfo.state_id}u);")
-        emit(f"if ({tag}_in != NULL) {{")
-        emit(f"    {tbl_tmp} = {tag}_in->shadow;")
-        emit(f"    {cnt_tmp} = {tbl_tmp}->states[{sinfo.state_id}u].count;")
-        emit("}")
+        emit(f"ZcTableLazy *{tag}_in = zc_table_lazy_enter(&{tag}, {table}, {sinfo.state_id}u);")
+        return f"{tag}_in"
 
     def _emit_situation_cache(self, plan: Any, tinfo: Any) -> Dict[str, Any]:
         """Declare the static cache of one loop and try to take it for this call."""
@@ -22816,18 +22932,20 @@ class _C11Codegen:
         tag = self._fresh_tmp("sit")
         sit = {
             "tag": tag, "keys": keys, "vals": vals, "nkey": nkey, "nval": nval,
-            "entries": entries, "bits": entries.bit_length() - 1,
+            "entries": entries, "bits": entries.bit_length() - 1, "sample": min(entries, 8192),
             "on": f"{tag}_on", "busy": f"{tag}_busy",
         }
         self._emit_line(
             f"static struct {{ uint64_t key[{nkey}u]; uint64_t val[{nval}u]; uint64_t wrote; bool used; }} {tag}_tab[{entries}u];"
         )
-        self._emit_line(f"static uint32_t {tag}_busy, {tag}_seen, {tag}_hits, {tag}_sleep;")
-        self._emit_line(f"bool {tag}_on = ZC_SIT_TRY({tag}_busy);")
+        # `sleep` counts the calls still to skip; `penalty` is the last such count.
+        self._emit_line(f"static uint32_t {tag}_busy, {tag}_seen, {tag}_hits, {tag}_sleep, {tag}_penalty;")
         return sit
 
-    def _emit_situation_lookup(self, sit: Dict[str, Any], fe: Any, sinfo: Any, row_c: str) -> None:
-        tag, n = sit["tag"], sit["entries"]
+    def _emit_situation_lookup(
+        self, sit: Dict[str, Any], fe: Any, sinfo: Any, row_c: str, di_c: str, stop: str
+    ) -> None:
+        tag, n = sit["tag"], sit["sample"]
         tm = _mangle_ident(fe.table_name)
         sm = _mangle_ident(fe.state_name)
         args = f"{row_c}.tbl, {row_c}.state, {row_c}.dense_idx"
@@ -22837,14 +22955,19 @@ class _C11Codegen:
         emit(f"uint64_t {tag}_key[{sit['nkey']}u] = {{0u}};")
         emit(f"uint64_t {tag}_wrote = 0u;")
         emit(f"uint32_t {tag}_at = 0u;")
-        # A window with few repeats puts the cache to sleep for 32 windows.
-        emit(f"if ({tag}_on && {tag}_seen == {n}u) {{")
-        emit(f"    if ({tag}_hits < {n // 8}u) {{ {tag}_sleep = {32 * n}u; }}")
+        # A sample with few repeats leaves the rest to the plain loop, and the next
+        # calls too: twice as many each time the cache does not pay again.
+        emit(f"if ({sit['on']} && {tag}_seen == {n}u) {{")
+        emit(f"    bool {tag}_poor = {tag}_hits < {n // 8}u;")
         emit(f"    {tag}_seen = 0u; {tag}_hits = 0u;")
+        emit(f"    if ({tag}_poor) {{")
+        emit(f"        {tag}_penalty = {tag}_penalty > 510u ? 1023u : {tag}_penalty * 2u + 1u;")
+        emit(f"        {tag}_sleep = {tag}_penalty;")
+        emit("        break;")
+        emit("    }")
+        emit(f"    {tag}_penalty = 0u;")
         emit("}")
-        emit(f"bool {tag}_use = {tag}_on && {tag}_sleep == 0u;")
-        emit(f"if ({tag}_on && {tag}_sleep != 0u) {{ --{tag}_sleep; }}")
-        emit(f"if ({tag}_use) {{")
+        emit(f"if ({sit['on']}) {{")
         self._indent += 1
         for name, off in sit["keys"]:
             cid = self._table_col_ids[(fe.table_name, fe.state_name, name)]
@@ -22892,7 +23015,7 @@ class _C11Codegen:
         args = f"{row_c}.tbl, {row_c}.state, {row_c}.dense_idx"
         sinfo = self.tc.tables[fe.table_name].state_map[fe.state_name]
         emit = self._emit_line
-        emit(f"if ({tag}_use) {{")
+        emit(f"if ({tag}_on) {{")
         self._indent += 1
         emit(f"{tag}_tab[{tag}_at].used = true;")
         emit(f"{tag}_tab[{tag}_at].wrote = {tag}_wrote;")
@@ -22916,6 +23039,7 @@ class _C11Codegen:
         tm = _mangle_ident(rty.table_name)
         sm = _mangle_ident(rty.state_name)
         cid = self._table_col_ids[(rty.table_name, rty.state_name, target.field)]
+        raw = "raw_" if rty.table_name in self._raw_tables else ""
         col_ty = self.tc.tables[rty.table_name].state_map[rty.state_name].col_map[target.field].ty
         c_ty = self._c_val_type(col_ty)
         rhs_val = self._emit_expr(stmt.value)
@@ -22925,7 +23049,7 @@ class _C11Codegen:
         else:
             old_tmp = self._fresh_tmp("oldv")
             self._emit_line(
-                f"{c_ty} {old_tmp} = zc_tbl_{tm}_get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx);"
+                f"{c_ty} {old_tmp} = zc_tbl_{tm}_{raw}get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx);"
             )
             # Through the same emitter as any `a op b`, so a column is checked like a local:
             # signed overflow, `MIN / -1` and division by zero trap.
@@ -22943,7 +23067,7 @@ class _C11Codegen:
             else None
         )
         if store is None:
-            self._emit_line(f"zc_tbl_{tm}_set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
+            self._emit_line(f"zc_tbl_{tm}_{raw}set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
         else:
             ptr, whole = store
             self._emit_line(f"zc_tbl_{tm}_store_col_{cid}({ptr}, {rv_tmp}.dense_idx, {new_tmp});")

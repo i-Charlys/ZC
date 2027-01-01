@@ -28,10 +28,11 @@ def _same_as_per_row(src: str, cached_loops: int) -> str:
         td = Path(d)
         plain = _build_and_run(src, td, "plain", no_situations=True, opt="O3")
         cached = _build_and_run(src, td, "cached", opt="O3", extra_cflags=["-Wpedantic"])
-        checked = _build_and_run(src, td, "ubsan", opt="O1", sanitize="ubsan")
+        ubsan = "none" if sys.platform == "win32" else "ubsan"  # MinGW ships no libubsan
+        checked = _build_and_run(src, td, "ubsan", opt="O1", sanitize=ubsan)
         c_code = (td / "cached.c").read_text()
-        assert c_code.count("= ZC_SIT_TRY(") == cached_loops, c_code.count("= ZC_SIT_TRY(")
-        assert "= ZC_SIT_TRY(" not in (td / "plain.c").read_text()
+        assert c_code.count("&& ZC_SIT_TRY(") == cached_loops, c_code.count("&& ZC_SIT_TRY(")
+        assert "&& ZC_SIT_TRY(" not in (td / "plain.c").read_text()
         assert plain and plain == cached == checked, f"plain={plain!r} cached={cached!r} ubsan={checked!r}"
         return plain
 

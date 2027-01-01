@@ -54,12 +54,7 @@ fn worker(id: i64, n: i64) {
     note(-1)
 }
 
-#[task]
-fn echo(fd: i64) {
-    task_readable(fd)
-    note(i64(getchar()))
-}
-
+@ECHO_TASK@
 fn main() -> i32 {
     _ := Log.spawn_One(0, 0)
     for id in 1..=3 { worker_spawn(id, 10) }
@@ -69,13 +64,23 @@ fn main() -> i32 {
     // The same tasks again on the real clock, and one woken by a descriptor.
     for id in 1..=3 { worker_spawn(id, 10) }
     worker_run()
-    echo_spawn(0)
+@ECHO_RUN@    0
+}
+"""
+
+# Descriptor waits are POSIX only.
+CONTROL_FLOW = CONTROL_FLOW.replace("@ECHO_TASK@", "" if os.name == "nt" else """#[task]
+fn echo(fd: i64) {
+    task_readable(fd)
+    note(i64(getchar()))
+}
+""").replace("@ECHO_RUN@", """    for r in Log.One { check(r.sum == 205 * 12 && r.steps == 6) }
+    check(worker_pending() == 0)
+""" if os.name == "nt" else """    echo_spawn(0)
     echo_run()
     for r in Log.One { check(r.sum == 205 * 12 + 65 && r.steps == 7) }
     check(worker_pending() == 0 && echo_pending() == 0)
-    0
-}
-"""
+""")
 
 # What wakes a waiting row, as poll(POLLIN) would: data, end of file, a regular
 # file or a bad number at once, and a descriptor closed under the waiter.
