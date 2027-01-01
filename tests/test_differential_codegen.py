@@ -472,7 +472,7 @@ class Interp:
 
 
 # ---------------------------------------------------------------- driver
-# Regressions found by this generator, kept as exact programs: (name, source, must_trap).
+# Regressions kept as exact programs: (name, source, must_trap). The ones that finish print `x: 4`.
 PINNED = [
     (
         "u32_div_by_zero_traps",  # was raw C `/`: undefined behaviour, the program exited 0
@@ -493,18 +493,27 @@ PINNED = [
         "fn main() -> i32 { run(3u8, 4i64)\n 0i32 }\n",
         False,
     ),
+    (
+        "soa_scalar_tail_is_not_lost",  # GCC 12.4 / 13.3 / 14.1 read z[8].x back as +0.0
+        "soa struct S2 { x: f32, y: f32 }\n"
+        "fn neg_all(mut s: S2[9]) { for i in 0..9 { s[i].x = -s[i].x } }\n"
+        "fn main() -> i32 {\n z := [S2 { x: 0.0f32, y: 0.0f32 }; 9]\n neg_all(z)\n"
+        " a0 := 1.0f32 / z[0].x\n a8 := 1.0f32 / z[8].x\n"
+        " zc_ffi_print_i64(c\"x\", a0 < 0.0f32 and a8 < 0.0f32 ? 4 : 11)\n 0i32 }\n",
+        False,
+    ),
 ]
 EXTERN = 'extern "C" {\n    fn zc_ffi_print_i64(label: cstr, val: i64)\n}\n'
 
 
-def build_and_run(name: str, source: str, tmp: pathlib.Path, cc: str, sanitize: bool):
+def build_and_run(name: str, source: str, tmp: pathlib.Path, cc: str, sanitize: bool, opt: str = "O3"):
     """Yield (label, completed run) for each build of `source`; raise BuildError if zc fails."""
     src = tmp / f"{name}.zc"
     src.write_text(source, encoding="utf-8")
     exe = tmp / f"{name}.exe"
     c_out = tmp / f"{name}.c"
     build = subprocess.run(
-        [sys.executable, str(ZC_BIN), str(src), str(FFI), "--cc", cc, "--emit-c", str(c_out), "-o", str(exe)],
+        [sys.executable, str(ZC_BIN), str(src), str(FFI), "--cc", cc, "--opt", opt, "--emit-c", str(c_out), "-o", str(exe)],
         capture_output=True, text=True, timeout=120,
     )
     if build.returncode != 0:
@@ -527,10 +536,11 @@ class BuildError(Exception):
     pass
 
 
-def check(name: str, source: str, want_out, want_trap, tmp: pathlib.Path, cc: str, sanitize: bool) -> str | None:
+def check(name: str, source: str, want_out, want_trap, tmp: pathlib.Path, cc: str, sanitize: bool,
+          opt: str = "O3") -> str | None:
     """Return None when every build matches the reference, else a description."""
     try:
-        for label, run in build_and_run(name, source, tmp, cc, sanitize):
+        for label, run in build_and_run(name, source, tmp, cc, sanitize, opt):
             got = run.stdout.split("\n")[:-1]
             if "runtime error:" in run.stderr or "AddressSanitizer" in run.stderr:
                 return f"[{label}] sanitizer report (reference trap: {want_trap}):\n{run.stderr[:1500]}"
@@ -572,7 +582,12 @@ def main() -> int:
         def one_pinned(case):
             name, body, must_trap = case
             want_out = None if must_trap else ["x: 4"]
-            return name, check(name, EXTERN + body, want_out, "trap" if must_trap else None, tmp, ns.cc, sanitize)
+            for opt in ("O2", "O3"):
+                err = check(f"{name}_{opt}", EXTERN + body, want_out, "trap" if must_trap else None,
+                            tmp, ns.cc, sanitize, opt)
+                if err:
+                    return name, f"--opt {opt}: {err}"
+            return name, None
 
         def one_seed(seed: int):
             p = Gen(seed).program()

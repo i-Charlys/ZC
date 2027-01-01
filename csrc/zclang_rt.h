@@ -9,6 +9,17 @@
 #ifndef ZCLANG_RT_H
 #define ZCLANG_RT_H
 
+/* GCC wrong-code: `ipa-modref` can lose the store made by a scalar tail after a vector loop (the
+ * shape of every `soa` loop), so the element reads back as if never written, silently.
+ * Reproduced on 12.4, 13.3 and 14.1; not on 11.4, 12.5, 13.4, 14.2 or 15.2.
+ * Set here rather than on zc's command line so that `--emit-c` output is covered too. */
+#if defined(__GNUC__) && !defined(__clang__)
+#  if (__GNUC__ == 12 && __GNUC_MINOR__ < 5) || (__GNUC__ == 13 && __GNUC_MINOR__ < 4) || \
+      (__GNUC__ == 14 && __GNUC_MINOR__ < 2)
+#    pragma GCC optimize ("no-ipa-modref")
+#  endif
+#endif
+
 #if !defined(_WIN32)
 #  ifndef _DEFAULT_SOURCE
 #    define _DEFAULT_SOURCE
