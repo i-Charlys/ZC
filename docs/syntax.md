@@ -664,6 +664,22 @@ A test on a running total, a value compared with another value, or a subtotal th
 
 `source_spawn(id, each)` only counts the values expected, `source_send(id, v)` adds `v` into `Out` at once, and `source_pending()` is the number of values still expected. The totals are complete only when it is 0: that is the wall, and reading them earlier sees partial sums. A value is not checked against its own source's count. `zc file.zc --walls` says for each wait whether it is a wall, and why. A table column holds at most 64 bytes.
 
+### New code, same tables: `zc_reload`
+
+```zc
+cimport "zc_reload.h"
+
+fn main() -> i32 {
+    if !zc_reloaded() {
+        // set the tables up, once
+    }
+    // ... and when new code is ready, between two batches of work:
+    why := zc_reload("./program-v2") // returns only if it did not happen
+}
+```
+
+The program becomes the new file with every table as it was: rows, handles, views, waiting `#[task]` rows and received totals. Open files and sockets stay open. The new file is read before it is run: if its tables differ in name, capacity, states, column names or types, or if a task's waits are cut differently, `zc_reload` returns 2 and the old code goes on (1: unreadable, 3: could not hand over). Locals of `main`, memory owned by C code, threads and program arguments are not carried: call it from `main`, not from inside a task, once buffered input has been consumed. A waiting task resumes at the wait with the same number, in the new code. POSIX only; under `#[sandbox]` it needs `ffi` among the capabilities of `main`.
+
 ## 12. Toolchain CLI
 
 | Command | Purpose |

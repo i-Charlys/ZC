@@ -3498,6 +3498,9 @@ class _C11Codegen:
         lines.extend(self._fn_defs)
         lines.append("")
 
+        if "zc_reload.h" in self.prog.cimport_headers:
+            lines.extend(self._reload_defs())
+
         if self._exported_fns:
             lines.extend(self._emit_exported_c_abi_wrappers())
             lines.append("")
@@ -20523,6 +20526,53 @@ class _C11Codegen:
         if align <= 1:
             return val
         return (val + (align - 1)) & ~(align - 1)
+
+    def _layout_text(self, ty: Type) -> str:
+        """A column type spelled with its fields, so a changed struct is a changed table."""
+        if isinstance(ty, FixedArrayTy):
+            return f"[{self._layout_text(ty.elem)};{ty.size}]"
+        if isinstance(ty, StructTy) and ty.name in self.tc.structs:
+            fields_ = ",".join(f"{f.name}:{self._layout_text(f.ty)}" for f in self.tc.structs[ty.name].fields)
+            return f"{ty.name}({fields_})"
+        return ty.pretty()
+
+    def _reload_defs(self) -> List[str]:
+        """`zc_reload` / `zc_reloaded` of zc_reload.h: every table of the program, by name."""
+        names = sorted(self.tc.tables)
+        if not names:
+            raise ZcError.single(code="E2001", message="zc_reload.h keeps tables, and this program has none",
+                                 span=self.prog.span)
+        signature = "".join(
+            f"{t}[{self.tc.tables[t].capacity}]{{" + "".join(
+                f"{st.name}(" + ",".join(f"{c.name}:{self._layout_text(c.ty)}" for c in st.columns) + ")"
+                for st in self.tc.tables[t].states
+            ) + "}" for t in names
+        )
+        slots = []
+        for t in names:
+            tm = _mangle_ident(t)
+            slots.append(f"    {{ &zc_tbl_{tm}, zc_tbl_{tm}_snap_bufs[0], sizeof(zc_tbl_{tm}_snap_bufs[0]) }},")
+        views = [_mangle_ident(v) for v in sorted(self.tc.incremental_views)]
+        out = ['#include "zc_reload_impl.h"', "",
+               f'static const char zc_reload_marker[] = "ZCRELOAD1:{signature}";',
+               "static const zc_reload_slot zc_reload_slots[] = {", *slots, "};",
+               "int32_t zc_reload(const char *path) {",
+               f"    return zc_reload_exec(path, zc_reload_marker, sizeof(zc_reload_marker), zc_reload_slots, {len(names)}u);",
+               "}",
+               "bool zc_reloaded(void) {",
+               f"    if (zc_reload_load(zc_reload_slots, {len(names)}u) == 0) {{ return false; }}",
+               "    /* Views hold no state of their own: tell them about every row again. */"]
+        for t in names:
+            tm = _mangle_ident(t)
+            for index, st in enumerate(self.tc.tables[t].states):
+                sm = _mangle_ident(st.name)
+                out += [f"    for (uint32_t di = 0u; di < zc_tbl_{tm}.states[{st.state_id}u].count; di++) {{",
+                        f"        uint32_t slot = zc_table_dense_handle(&zc_tbl_{tm}, {st.state_id}u, di).slot;",
+                        f"        zc_tbl_{tm}_notify_{sm}(&zc_tbl_{tm}, di, slot, 1);",
+                        *[f"        zc_view_{v}_sync();" for v in views],
+                        "    }"]
+        out += ["    return true;", "}", ""]
+        return out
 
     def _init_zc20_table_layouts(self) -> None:
         for tname, tinfo in self.tc.tables.items():

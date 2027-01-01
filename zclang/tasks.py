@@ -40,6 +40,7 @@ key taken from the value, and a second stage using the same operation qualify.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import fields, is_dataclass, replace
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -373,9 +374,13 @@ class _Writer:
 
     def source(self) -> str:
         t, v = self.table, self.view
-        cols = ["zc_pc", "zc_due", "zc_fd", *self.sp.cols]
+        # A resume point is a number: a reload may only hand rows to code whose
+        # waits are cut the same way, so the cut is part of the table's layout.
+        cut = repr([tuple(x for x in how if isinstance(x, (str, int))) for how in self.sp.ends])
+        shape = "zc_cut_" + hashlib.sha1(cut.encode()).hexdigest()[:8]
+        cols = ["zc_pc", "zc_due", "zc_fd", *self.sp.cols, shape]
         decl = "\n".join(f"{c}: i64" for c in cols)
-        zeros = {"zc_pc": "0", "zc_due": "0", "zc_fd": "-1", **self.sp.cols}
+        zeros = {"zc_pc": "0", "zc_due": "0", "zc_fd": "-1", **self.sp.cols, shape: "0"}
         args = ", ".join(
             self.hole(IdentExpr(name=c, span=self.fn.span)) if c in {p.name for p in self.fn.params} else zeros[c]
             for c in cols
