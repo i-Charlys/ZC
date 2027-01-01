@@ -52,10 +52,10 @@ if _ARCHIVE.is_file():
 
     importlib.util.spec_from_file_location = _zip_aware_spec
 
-from zclang.driver import main
+from zclang.cli_gc import run_cli
 
 if __name__ == "__main__":
-    raise SystemExit(main(prog="zc"))
+    raise SystemExit(run_cli(prog="zc"))
 """
 
 
@@ -174,7 +174,7 @@ def _write_posix_launcher(bin_zc: Path, prefix: Path) -> None:
         'export ZC_HOME="${ZC_HOME:-$ZC_PREFIX}"\n'
         'if [ -d "$ZC_PREFIX/zclang" ]; then\n'
         '    export PYTHONPATH="$ZC_PREFIX${PYTHONPATH:+:$PYTHONPATH}"\n'
-        '    exec python3 -B -c "import sys; from zclang.driver import main; raise SystemExit(main(sys.argv[1:], prog=\'zc\'))" "$@"\n'
+        '    exec python3 -B -c "from zclang.cli_gc import run_cli; raise SystemExit(run_cli(prog=\'zc\'))" "$@"\n'
         "fi\n"
         'exec python3 -B "$ZC_PREFIX/lib/zc.pyz" "$@"\n'
     )
@@ -191,7 +191,7 @@ def _write_windows_launcher(bin_zc_cmd: Path) -> None:
         'if not defined ZC_HOME set "ZC_HOME=%ZC_PREFIX%"\r\n'
         'if exist "%ZC_PREFIX%\\zclang\\driver.py" (\r\n'
         '    set "PYTHONPATH=%ZC_PREFIX%;%PYTHONPATH%"\r\n'
-        '    python -B -c "import sys; from zclang.driver import main; raise SystemExit(main(sys.argv[1:], prog=\'zc\'))" %*\r\n'
+        '    python -B -c "from zclang.cli_gc import run_cli; raise SystemExit(run_cli(prog=\'zc\'))" %*\r\n'
         "    exit /b %ERRORLEVEL%\r\n"
         ")\r\n"
         'python -B "%ZC_PREFIX%\\lib\\zc.pyz" %*\r\n'

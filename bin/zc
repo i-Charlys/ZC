@@ -10,7 +10,7 @@ _REPO_ROOT = str(Path(__file__).resolve().parent.parent)
 if _REPO_ROOT not in sys.path:
     sys.path.insert(0, _REPO_ROOT)
 
-from zclang.driver import main  # noqa: E402
+from zclang.cli_gc import run_cli  # noqa: E402
 
 if __name__ == "__main__":
-    raise SystemExit(main(prog="zc"))
+    raise SystemExit(run_cli(prog="zc"))
