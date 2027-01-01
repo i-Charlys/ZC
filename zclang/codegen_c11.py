@@ -2933,6 +2933,13 @@ class _C11Codegen:
             return f"FN_{ps}_R_{self._type_key(ty.return_type)}"
         return "UNK"
 
+    def _as_column(self, ty: Type, value: str) -> str:
+        """`value` converted to a column's C type. An array or a struct is a struct
+        in C, and ISO C has no cast from a struct to its own type."""
+        if isinstance(ty, (FixedArrayTy, StructTy)):
+            return f"({value})"
+        return f"({self._c_val_type(ty)})({value})"
+
     def _c_val_type(self, ty: Type) -> str:
         """C11 value type (replaces `unit`/`void` with `uint8_t` for fields/vars)."""
         if is_unit_or_void(ty):
@@ -14805,7 +14812,7 @@ class _C11Codegen:
             return f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
         if isinstance(target, FieldExpr):
             rty = self.tc.type_of(target.target)
-            if isinstance(rty, RowViewTy) and isinstance(self.tc.type_of(target), FixedArrayTy):
+            if isinstance(rty, RowViewTy) and isinstance(self.tc.type_of(target), (FixedArrayTy, StructTy)):
                 rv = self._emit_expr(target.target)
                 cid = self._table_col_ids[(rty.table_name, rty.state_name, target.field)]
                 tm = _mangle_ident(rty.table_name)
@@ -21855,11 +21862,13 @@ class _C11Codegen:
                     f"    (void)zc_table_set_dense_sized(tbl, st, {cid}u, di, &v, sizeof(v));"
                 )
                 defs.append("}")
-                if isinstance(cty, FixedArrayTy):
-                    # Element access to an array column, without copying the array.
+                if isinstance(cty, (FixedArrayTy, StructTy)):
+                    # Element or field access in a column, without copying the value.
+                    # The caller may write through it: mark first, or a diff misses it.
                     defs.append(
                         f"static inline ZC_MAYBE_UNUSED {c_ty} *zc_tbl_{tm}_ref_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
                     )
+                    defs.append(f"    zc_table_mark_dirty(tbl, st, {cid}u, di);")
                     defs.append(f"    return ({c_ty} *)(void *)(zc_table_col_bytes_ptr(tbl, st, {cid}u) + (size_t)di * sizeof({c_ty}));")
                     defs.append("}")
             defs.append("")
@@ -22380,6 +22389,58 @@ class _C11Codegen:
             defs.append("}")
             defs.append("")
 
+    # Call kinds that run no code able to reach a table behind the caller.
+    _PLAIN_CALLS = frozenset({
+        "builtin", "ctor", "struct_ctor", "flags_ctor", "flags_method", "option_some", "result_ok",
+        "result_err", "row_method", "view_method", "wire_encode", "wire_size", "wire_validate",
+    })
+
+    def _leaves_columns(self, node: object, table: str, seen: Set[str]) -> bool:
+        """After running `node`, are the cells of `table` still where a loop left them?
+
+        No if it can run a phase (rows may then be held by situation), move or
+        replace rows, or take a snapshot (dirty marks are cleared). Unknown calls say no.
+        """
+        if isinstance(node, (list, tuple)):
+            return all(self._leaves_columns(n, table, seen) for n in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return True
+        if isinstance(node, (RawBlockExpr, ClosureExpr, ParForStmt, ParReduceExpr, ParallelExpr)):
+            return False
+        named: Optional[str] = None  # a function this node runs, or hands to something that may
+        if isinstance(node, CallExpr):
+            ct = self.tc.call_targets.get(id(node))
+            if ct is None:
+                if not (isinstance(node.callee, IdentExpr) and self._purity.is_pure(node.callee.name)):
+                    return False
+            elif ct.kind == "fn":
+                named = ct.name
+                if named not in self.tc.fns:
+                    return False
+            elif ct.kind == "extern":
+                if self._exported_fns:
+                    return False  # C may call back into the program
+            elif ct.kind == "table_method":
+                op = ct.name.split(":")[0]
+                if ct.enum_name == table and op not in ("count", "get", "is_valid", "spawn"):
+                    return False
+            elif ct.kind == "method":
+                if not ct.name.startswith("swizzle"):
+                    return False
+            elif ct.kind not in self._PLAIN_CALLS:
+                return False
+        elif isinstance(node, IdentExpr) and node.name in self.tc.fns:
+            named = node.name
+        if named is not None and named not in seen:
+            if named.startswith(PHASE_FN_PREFIX):
+                return False
+            seen.add(named)
+            if not self._leaves_columns(self.tc.fns[named].ast_node.body, table, seen):
+                return False
+        return all(
+            self._leaves_columns(getattr(node, f.name), table, seen) for f in fields(node) if f.name != "span"
+        )
+
     def _may_remove_rows(self, node: object, seen: Set[str]) -> bool:
         """Can running `node` take a row out of a table state? Unknown calls say yes."""
         if isinstance(node, (list, tuple)):
@@ -22554,7 +22615,10 @@ class _C11Codegen:
             self.tc,
             self._column_bounds_ok and self._cert_sink is None,
             lambda n: self._lookup_var(n) is None and self._purity.is_pure(n),
+            lambda call: self._leaves_columns(call, fe.table_name, set()),
         )
+        if plan is not None and self._may_remove_rows(stmt.body, set()):
+            plan = None
         tinfo = self.tc.tables[fe.table_name]
         sinfo = tinfo.state_map[fe.state_name]
         share, cache, lazy = self._plan_situations(stmt, fe, tinfo, sinfo)
@@ -23067,7 +23131,7 @@ class _C11Codegen:
         new_tmp = self._fresh_tmp("colv")
         row_name = target.target.name if isinstance(target.target, IdentExpr) else None
         if stmt.op is None:
-            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({rhs_val});")
+            self._emit_line(f"{c_ty} {new_tmp} = {self._as_column(col_ty, rhs_val)};")
         else:
             old_tmp = self._fresh_tmp("oldv")
             loaded = self._direct_cols.get((row_name, target.field))
@@ -23153,11 +23217,8 @@ class _C11Codegen:
             self._emit_line(f"uint32_t {di_tmp} = zc_table_get_dense_idx({tbl_tmp}, {h_tmp});")
             for ci, aval in zip(sinfo.columns, arg_vals):
                 cid = self._table_col_ids[(tname, sname, ci.name)]
-                # An array is a struct in C: ISO C has no cast to its own type.
-                if not isinstance(ci.ty, FixedArrayTy):
-                    aval = f"({self._c_val_type(ci.ty)})({aval})"
                 self._emit_line(
-                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, {aval});"
+                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, {self._as_column(ci.ty, aval)});"
                 )
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({tbl_tmp}, {di_tmp}, {h_tmp}.slot, 1);")
             return h_tmp
@@ -23227,7 +23288,7 @@ class _C11Codegen:
                 value = self._emit_expr(arg)
                 v_tmp = self._fresh_tmp("mv")
                 c_ty = self._c_val_type(dst_s.col_map[cname].ty)
-                self._emit_line(f"{c_ty} {v_tmp} = ({c_ty})({value});")
+                self._emit_line(f"{c_ty} {v_tmp} = {self._as_column(dst_s.col_map[cname].ty, value)};")
                 extra_vals.append(v_tmp)
             self._emit_line(
                 f"zc_rt_assert(zc_table_is_valid({tbl_tmp}, {h_tmp}) && zc_table_get_state({tbl_tmp}, {h_tmp}) == (int32_t){src_s.state_id}u, \"move_state invalid source state\");"
