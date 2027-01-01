@@ -1582,7 +1582,8 @@ def build_cc_compile_flags(
     # These fire on what the ZC source says (`x == x`, `byte >= 0`, `x = x`), not on a
     # codegen defect, so under `-Werror` they would reject valid programs.
     flags.extend(["-Wno-tautological-compare", "-Wno-type-limits"])
-    if cc_kind in ("clang", "zig"):
+    if cc_kind != "ccomp":
+        # Clang's names. `gcc` and `cc` are Clang on macOS; real GCC ignores an unknown `-Wno-*`.
         flags.extend(
             ["-Wno-self-assign", "-Wno-parentheses-equality", "-Wno-tautological-constant-out-of-range-compare"]
         )
