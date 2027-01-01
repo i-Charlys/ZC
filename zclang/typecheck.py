@@ -1040,6 +1040,8 @@ class TypeChecker:
         self._active_for_bounds: List[Tuple[str, Expr, Expr, bool]] = []
         self._in_extern_arg: bool = False
         self._loop_labels: List[Optional[str]] = []
+        # Written bounds of the `par for` being checked, for narrowing casts of its index
+        self._par_range: Optional[Tuple[int, int]] = None
         self._block_frames: List[_BlockYieldFrame] = []
         self._raw_depth: int = 0
         self._strict_pub_modules: Set[str] = set()
@@ -8856,7 +8858,9 @@ class TypeChecker:
         if isinstance(expr, CastExpr):
             ty = self.expr_types.get(id(expr))
             if ty is not None and is_int_type(ty):
-                return self._extract_par_affine(expr.expr, loop_var, local_affine)
+                inner = self._extract_par_affine(expr.expr, loop_var, local_affine)
+                if inner is not None and self._par_cast_keeps_apart(expr, inner):
+                    return inner
             return None
         if isinstance(expr, BinExpr):
             la = self._extract_par_affine(expr.left, loop_var, local_affine)
@@ -8879,6 +8883,25 @@ class TypeChecker:
                 scale = 1 << b2
                 return (a1 * scale, b1 * scale)
         return None
+
+    def _par_cast_keeps_apart(self, cast: CastExpr, inner: Optional[Tuple[int, int]]) -> bool:
+        """True if the cast cannot send two iterations to one index: it does not
+        narrow, or every value of `inner` over a written range fits the target."""
+        src = self.expr_types.get(id(cast.expr))
+        dst = self.expr_types.get(id(cast))
+        si = parse_int_prim_name(getattr(src, "name", ""))
+        di = parse_int_prim_name(getattr(dst, "name", ""))
+        if si is None or di is None:
+            return src == dst
+        if di[1] >= si[1]:
+            return True
+        if inner is None or self._par_range is None:
+            return False
+        a, b = inner
+        lo, hi = self._par_range
+        ends = (a * lo + b, a * max(hi - 1, lo) + b)
+        low, high = (-(1 << (di[1] - 1)), (1 << (di[1] - 1)) - 1) if di[0] else (0, (1 << di[1]) - 1)
+        return low <= min(ends) and max(ends) <= high
 
     @staticmethod
     def _lvalue_root_and_first_index(expr: Expr) -> Tuple[Optional[str], Optional[IndexExpr]]:
@@ -9023,7 +9046,7 @@ class TypeChecker:
                 return e
             if isinstance(e, CastExpr):
                 ty = self.expr_types.get(id(e))
-                if ty is None or is_int_type(ty):
+                if ty is None or (is_int_type(ty) and self._par_cast_keeps_apart(e, None)):
                     return _expand(e.expr, depth + 1)
             if isinstance(e, IdentExpr) and e.name in local_exprs and local_exprs[e.name] is not None:
                 return _expand(local_exprs[e.name], depth + 1)  # type: ignore[arg-type]
@@ -9214,7 +9237,19 @@ class TypeChecker:
                         if all_inv:
                             return ("bilinear", "|".join(sorted(other_syms)), stride_sym, scale_i)
 
-        return None
+        # `a * i + b + h - k`, where `h` and `k` hold one value for the whole loop
+        a = b = 0
+        syms: List[Tuple[int, str]] = []
+        for sgn, t in terms:
+            part = self._extract_par_affine(t, loop_var, local_affine)
+            if part is not None:
+                a, b = a + sgn * part[0], b + sgn * part[1]
+                continue
+            inv = _is_invariant_sym(t)
+            if not isinstance(inv, str):
+                return None
+            syms.append((sgn, inv))
+        return ("offset", a, b, tuple(sorted(syms))) if syms else None
 
     def _verify_par_body_accesses(
         self,
@@ -9577,6 +9612,21 @@ class TypeChecker:
 
             if isinstance(st, ReturnStmt) and st.value is not None:
                 _walk_expr(st.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                return
+
+            # A deferred or ghost block writes like any other; a table scan binds its variable.
+            if isinstance(st, (DeferStmt, GhostStmt)):
+                _walk_block(st.body, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                return
+
+            if isinstance(st, ForEachStmt):
+                _walk_expr(st.iterable, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                el = set(local_names) | {st.var}
+                ea = dict(local_affine)
+                ea[st.var] = None
+                ee = dict(local_exprs)
+                ee[st.var] = None
+                _walk_block(st.body, el, ea, ee, local_for_bounds, local_guard_bounds)
 
         def _walk_expr(
             e: Expr,
@@ -9818,7 +9868,7 @@ class TypeChecker:
                         kind="farkas_disjoint_write",
                         facts={"array": arr_name, "loop_var": loop_var, "access": kind_s},
                     )
-                if desc[0] == "affine" and is_write and desc[1] == 0:
+                if desc[0] in ("affine", "offset") and is_write and desc[1] == 0:
                     raise ZcError.single(
                         code="E5101",
                         message=(
@@ -9848,7 +9898,10 @@ class TypeChecker:
                     if o_idx == w_idx:
                         continue  # Injective in loop_var by construction
                     assert o_desc is not None
-                    if w_desc[0] == "affine" and o_desc[0] == "affine":
+                    # Two indices with the same invariant offset differ as their affine parts do
+                    w_off = w_desc[3] if w_desc[0] == "offset" else ()
+                    o_off = o_desc[3] if o_desc[0] == "offset" else ()
+                    if w_desc[0] in ("affine", "offset") and o_desc[0] in ("affine", "offset") and w_off == o_off:
                         a1, b1 = w_desc[1], w_desc[2]
                         a2, b2 = o_desc[1], o_desc[2]
                         if a1 == a2 and b1 == b2:
@@ -9856,13 +9909,14 @@ class TypeChecker:
                         witness = self._find_diophantine_witness(a1, b1, a2, b2)
                         if witness is not None:
                             i_w, i_o, idx_val = witness
+                            shift = "".join(f" {'+' if g > 0 else '-'} {n}" for g, n in w_off)
                             other_act = "writes" if o_is_write else "reads"
                             raise ZcError.single(
                                 code="E5101",
                                 message=(
                                     f"Farkas loop-carried dependency on `{arr_name}`: "
-                                    f"iteration {loop_var}={i_w} writes `{arr_name}[{idx_val}]` while "
-                                    f"iteration {loop_var}={i_o} {other_act} `{arr_name}[{idx_val}]`"
+                                    f"iteration {loop_var}={i_w} writes `{arr_name}[{idx_val}{shift}]` while "
+                                    f"iteration {loop_var}={i_o} {other_act} `{arr_name}[{idx_val}{shift}]`"
                                 ),
                                 span=w_sp,
                                 hint="use disjoint affine index sets or sequential `for` for loop-carried recurrences",
@@ -10503,6 +10557,7 @@ class TypeChecker:
         outer_names = self._current_outer_var_names()
         outer_types = self._current_outer_var_types()
         start_c = self._eval_guard_const_int(stmt.start)
+        end_c = self._eval_guard_const_int(stmt.end)
         start_nonneg = (
             (isinstance(idx_ty, PrimTy) and idx_ty.name.startswith("u"))
             or (start_c is not None and start_c >= 0)
@@ -10522,6 +10577,7 @@ class TypeChecker:
         finally:
             self._pop_scope()
             self._loop_labels = saved_labels
+        self._par_range = None if start_c is None or end_c is None else (start_c, end_c)
         self._verify_par_body_accesses(
             stmt.body,
             loop_var=stmt.var,
@@ -10531,6 +10587,7 @@ class TypeChecker:
             start_nonneg=start_nonneg,
             is_gpu=stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"),
         )
+        self._par_range = None
         if stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
             self._check_gpu_admissibility(
                 stmt,

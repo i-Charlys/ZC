@@ -3208,6 +3208,40 @@ def _written_by_calls(tc: Any, node: Any) -> Set[str]:
     return out
 
 
+def _grown_counters(cond: Expr, body: Block) -> Tuple[Expr, ...]:
+    """`v >= 1` for each `v` that the condition bounds from above and the body
+    multiplies (`v *= c` with `c >= 2`, or `v += v`)."""
+    names = {
+        lhs.name if op in _CMP_UP else rhs.name
+        for op, lhs, rhs in _cmp_conjuncts(cond)
+        if (op in _CMP_UP and isinstance(lhs, IdentExpr)) or (op in _CMP_DOWN and isinstance(rhs, IdentExpr))
+    }
+
+    def _grows(node: Any, name: str) -> bool:
+        if isinstance(node, (tuple, list)):
+            return any(_grows(c, name) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == name:
+            v = node.value
+            if node.op == "*" and isinstance(v, LitExpr) and isinstance(v.value, int) and v.value >= 2:
+                return True
+            if node.op == "+" and isinstance(v, IdentExpr) and v.name == name:
+                return True
+        return any(_grows(getattr(node, f.name), name) for f in fields(node))
+
+    return tuple(
+        BinExpr(
+            op=">=",
+            left=IdentExpr(name=name, span=cond.span),
+            right=LitExpr(kind="int", value=1, suffix=None, span=cond.span),
+            span=cond.span,
+        )
+        for name in sorted(names)
+        if _grows(body, name)
+    )
+
+
 def _variant_candidates(cond: Expr) -> List[Expr]:
     """Rank functions suggested by the comparisons of a loop condition."""
     if isinstance(cond, BinExpr) and cond.op == "&&":
@@ -4873,20 +4907,31 @@ class _FnBodyWalker:
         Each candidate is tried as if the programmer had written it. Only a full
         proof counts, so inference never adds a run-time check or a new trap.
         """
-        from zclang.contract_verifier import _ContractVerifier
+        from zclang.contract_verifier import TIER_PROVED, _ContractVerifier
 
+        written = stmt.invariants
+        positive = _grown_counters(stmt.cond, stmt.body)
         for cand in _variant_candidates(stmt.cond):
-            # The AST is frozen; the clause is set only for the duration of the proof.
-            object.__setattr__(stmt, "decreases", cand)
-            try:
-                # Only the enclosing function: nothing else decides this loop.
-                verifier = _ContractVerifier(self.v.prog, self.tc, strict=False)
-                verifier._verify_fn(self.fdef)
-            finally:
-                object.__setattr__(stmt, "decreases", None)
-            proved = verifier.proved_expr_ids
-            if all(id(e) in proved for e in (cand, *stmt.invariants)):
-                return True
+            # A counter that doubles only moves if it is positive, so that is
+            # offered as an invariant, to be proved like the variant itself.
+            for extra in ((), positive) if positive else ((),):
+                # The AST is frozen; the clauses are set only for the duration of the proof.
+                object.__setattr__(stmt, "decreases", cand)
+                object.__setattr__(stmt, "invariants", (*written, *extra))
+                try:
+                    # Only the enclosing function: nothing else decides this loop.
+                    verifier = _ContractVerifier(self.v.prog, self.tc, strict=False)
+                    verifier._verify_fn(self.fdef)
+                finally:
+                    object.__setattr__(stmt, "decreases", None)
+                    object.__setattr__(stmt, "invariants", written)
+                # Every obligation of every clause: an invariant whose step holds
+                # but which is false on entry is recorded under the same id.
+                ids = {id(e) for e in (cand, *written, *extra)}
+                if ids <= verifier.proved_expr_ids and all(
+                    r.status == TIER_PROVED for r in verifier.records if r.expr_id in ids
+                ):
+                    return True
         return False
 
     @staticmethod

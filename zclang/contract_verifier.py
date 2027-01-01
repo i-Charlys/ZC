@@ -2963,7 +2963,9 @@ class _ContractVerifier:
         if limits is None:
             return []
         if expr.op == ">>":
-            return [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(limits[1] >> min(k, 128)))]
+            if k >= limits[1].bit_length():
+                return []  # a shift by the width or more is not a division
+            k = 1 << k
         out = [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(limits[1] // k))]
         if left is not None:
             out.append(_Ineq.le(value.scale(k), left))

@@ -462,7 +462,7 @@ fn sum_to(n: i64) -> i64
   - **`RUNTIME_CHECKED` (`W5205`, or `E5205` with `--strict`):** degrades to checked runtime assertion.
 - `requires`, `ensures`, `invariant`, `decreases`, `result` are contextual (not reserved keywords).
 - A `while` must be shown to end. In order of preference:
-  - no clause, when the counter's updates or a measure read off the condition (`hi - lo`, `x`) settle it statically. An unsigned counter that is not obviously safe is checked at run time: it must keep moving in one direction (`loop counter progress failed`);
+  - no clause, when the counter's updates or a measure read off the condition (`hi - lo`, `x`) settle it statically (a counter that doubles counts too, once it is proved positive). An unsigned counter that is not obviously safe is checked at run time: it must keep moving in one direction (`loop counter progress failed`);
   - a condition that assigns a variable (`while (v := ch.try_recv())`) is accepted to drain a stream, with warning `W5001`; `#[may_not_end]` above the loop says this is intended;
   - `decreases(e)`: proved, or else checked at each iteration (`loop decreases failed`);
   - `decreases(_)`: no measure. Allowed when the loop changes only integer and `bool` variables, makes no call and has no inner `while`; it traps (`loop repeats a state`) exactly when it would never end, with no bound on how long that takes to notice. Memory the loop reads must not be written by another thread.
@@ -564,6 +564,7 @@ par(gpus, tile = 256, halo = 1) for i in 1..n - 1 {   // multi-GPU stencil
 s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // deterministic associative reduction (E5102)
 ```
 
+- A write index may add a value that stays the same for the whole loop (`t[half + i]`); every access to that array must add the same one. A cast that can truncate (`t[i as u8]` over a wide range) is not a distinct index.
 - Adjacent `for`/`par for` loops over identical `[lo, hi)` ranges are fused automatically when legal, contracting dead temporaries into registers (`#[no_fuse]`, `--no-fusion`, `--dump-fusion`).
 
 ### `par reduce` Semantics Matrix
