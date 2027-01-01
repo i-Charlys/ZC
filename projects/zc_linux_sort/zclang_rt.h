@@ -45,6 +45,13 @@ ZC_RT_DIVREM(zc_rt_u32_rem_chk, unsigned int, %, "unsigned remainder by zero")
 ZC_RT_DIVREM(zc_rt_u64_div_chk, unsigned long long, /, "unsigned division by zero")
 ZC_RT_DIVREM(zc_rt_u64_rem_chk, unsigned long long, %, "unsigned remainder by zero")
 
+static inline unsigned int zc_rt_shamt(unsigned long long s, unsigned int width)
+{
+	if (ZC_RT_UNLIKELY(s >= width))
+		zc_rt_trap("shift count out of range", 0, 0);
+	return (unsigned int)s;
+}
+
 static inline long long zc_rt_sext_i64(unsigned long long v, unsigned int bits)
 {
 	unsigned long long sign, mask;

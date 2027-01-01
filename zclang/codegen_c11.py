@@ -14201,6 +14201,7 @@ class _C11Codegen:
                         return f"(({c_ty})zc_rt_sat_add_uW((uint64_t){pl}, (uint64_t){pr}, {width}u))"
                     return f"(({c_ty})zc_rt_sat_sub_uW((uint64_t){pl}, (uint64_t){pr}))"
                 if op in ("<<", ">>"):
+                    pr = f"zc_rt_shamt((uint64_t){pr}, {width}u)"
                     if not signed:
                         if width <= 32:
                             base = f"(({c_ty})((uint32_t){pl} {op} (uint32_t){pr}))"
@@ -18238,7 +18239,7 @@ class _C11Codegen:
                 ii = parse_int_prim_name(res_ty.name)
                 assert ii is not None
                 _, width = ii
-                return f"(({res_c})zc_rt_sext_i64((uint64_t)zc_rt_abs_i64((int64_t){tx}), {width}u))"
+                return f"(({res_c})zc_rt_abs_chk((int64_t){tx}, {width}u))"
             return tx
 
         if bname == "raw_read":
@@ -20074,6 +20075,18 @@ class _C11Codegen:
             "u64": ("uint64_t", "uint64_t", "0ull", "UINT64_MAX"),
         }
         c_ty, u_ty, min_v, max_v = table[ty.name]
+        # signed `+ *` trap like the sequential loop; `+% *%` and unsigned wrap
+        if op in ("+", "*") and ty.name.startswith("i"):
+            fn = f"zc_rt_{'i64' if ty.name == 'i64' else 'i32'}_{'add' if op == '+' else 'mul'}_chk"
+            if ty.name in ("i64", "i32"):
+                step = lambda a, v: f"{a} = {fn}({a}, {v});"
+            else:
+                narrow = "add" if op == "+" else "mul"
+                step = lambda a, v: (
+                    f"{a} = ({c_ty})zc_rt_iW_{narrow}_chk((int64_t)({a}), (int64_t)({v}), {ty.name[1:]}u);"
+                )
+            return (c_ty, f"({c_ty}){0 if op == '+' else 1}", step)
+        op = op.rstrip("%")
         if op == "+":
             return (
                 c_ty,
@@ -20460,6 +20473,13 @@ class _C11Codegen:
         pid = self._par_id
 
         c_ty, ident_c, combine_fn = self._par_reduce_monoid_c(expr.op, res_ty)
+        # A signed sum narrower than 64 bits is added up in 64 bits and checked once: the
+        # loop still vectorizes, and the result does not depend on how the range is cut.
+        wide_sum = expr.op == "+" and res_ty.name in ("i8", "i16", "i32")
+        acc_ty = c_ty
+        if wide_sum:
+            acc_ty, ident_c = "int64_t", "INT64_C(0)"
+            combine_fn = lambda a, v: f"{a} += (int64_t)({v});"
 
         idx_ty = self.tc.type_of(expr.start)
         if not is_int_type(idx_ty):
@@ -20486,7 +20506,7 @@ class _C11Codegen:
         ctx_fields.append(f"    {slot_struct_name} acc[ZC_PAR_MAX_WORKERS];")
 
         self._par_loop_defs.append(
-            f"typedef struct {{\n    _Alignas(ZC_PAR_CACHELINE) {c_ty} val;\n}} {slot_struct_name};"
+            f"typedef struct {{\n    _Alignas(ZC_PAR_CACHELINE) {acc_ty} val;\n}} {slot_struct_name};"
         )
         self._par_loop_defs.append(
             f"typedef struct {{\n" + "\n".join(ctx_fields) + f"\n}} {ctx_struct_name};"
@@ -20533,7 +20553,7 @@ class _C11Codegen:
         self._unpack_par_loop_captures(captures, include_env=include_env)
 
         acc_c = self._fresh_c_var("zc_acc")
-        self._emit_line(f"{c_ty} {acc_c} = {ident_c};")
+        self._emit_line(f"{acc_ty} {acc_c} = {ident_c};")
 
         # Hoist read-only array/slice bounds checks & `ZC_RESTRICT` pointers once per worker chunk
         lo_bound_c = "zc_lo"
@@ -20739,12 +20759,17 @@ class _C11Codegen:
         self._emit_par_dispatch(
             lo_tmp, hi_tmp, fn_name, f"&{ctx_var}", f"&{nchunks_var}", prelude_heavy or self._par_body_is_heavy(expr.body)
         )
-        self._emit_line(f"{c_ty} {res_var} = {ident_c};")
+        self._emit_line(f"{acc_ty} {res_var} = {ident_c};")
         self._emit_line(f"for (uint32_t {k_var} = 0u; {k_var} < {nchunks_var}; {k_var}++) {{")
         self._indent += 1
         self._emit_line(combine_fn(res_var, f"{ctx_var}.acc[{k_var}].val"))
         self._indent -= 1
         self._emit_line("}")
+        if wide_sum:
+            return (
+                f"(({c_ty})zc_rt_iW_check_range({res_var}, {res_ty.name[1:]}u, "
+                "\"signed integer overflow in par reduce(+)\"))"
+            )
         return res_var
 
     def _emit_par_reduce_float_canonical(self, expr: ParReduceExpr, res_ty: Type) -> str:
@@ -21960,8 +21985,11 @@ class _C11Codegen:
             ctx_fields.append("    uint8_t _unused;")
 
         kernel_name = f"zc_gpu_red_{pid}"
+        base_op = expr.op.rstrip("%")
+        # signed `+ *` trap; `+% *%` and unsigned wrap
+        checked = expr.op in ("+", "*") and res_ty.name.startswith("i")
         embedded_vars = self._emit_gpu_kernel_bundle(
-            expr, kernel_name, reduce_op=expr.op, reduce_ty=res_ty
+            expr, kernel_name, reduce_op=base_op, reduce_ty=res_ty
         )
 
         ctx_struct_name = f"ZcGpuRedCtx_{pid}"
@@ -21986,7 +22014,9 @@ class _C11Codegen:
             "^": "ZC_GPU_RED_XOR",
             "min": "ZC_GPU_RED_MIN",
             "max": "ZC_GPU_RED_MAX",
-        }[expr.op]
+        }[base_op]
+        if checked:
+            op_enum += "_CHK"
 
         saved_state = (
             self._scopes, self._stmts, self._indent, self._cleanup_stack, self._cur_ret_type,
@@ -22045,9 +22075,10 @@ class _C11Codegen:
         space_enum = self._gpu_exec_space_enum_c(expr.exec_space)
         self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
         self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
-        self._emit_line(
-            f"{c_res_ty} {res_var} = ({c_res_ty}){red_fn}({space_enum}, {gidx_c}, {lo_tmp}, {hi_tmp}, {op_enum}, {fn_name}, &{ctx_var});"
-        )
+        call = f"{red_fn}({space_enum}, {gidx_c}, {lo_tmp}, {hi_tmp}, {op_enum}, {fn_name}, &{ctx_var})"
+        if checked and res_ty.name != "i64":
+            call = f"zc_rt_iW_check_range({call}, {res_ty.name[1:]}u, \"signed integer overflow in par reduce\")"
+        self._emit_line(f"{c_res_ty} {res_var} = ({c_res_ty}){call};")
         return res_var
 
     # ------------------------------------------------------------------
