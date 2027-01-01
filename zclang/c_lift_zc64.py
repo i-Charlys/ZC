@@ -228,20 +228,31 @@ def _zc_string(c_source: str) -> str:
             return chr(int(esc, 8))
         return _C_ESCAPES[esc]
 
+    # Work on bytes: a character typed as such in the source stands for its UTF-8 bytes.
+    return _zc_bytes(_C_ESCAPE_RE.sub(decode, c_source.encode("utf-8").decode("latin-1")))
+
+
+def _zc_bytes(text: str) -> str:
+    """A ZC string literal holding these bytes (one per character of `text`).
+
+    ZC strings are text, stored as UTF-8, so other byte sequences have no spelling.
+    """
+    try:
+        text = text.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        raise ZC64Error("string with bytes that are not UTF-8 is not supported yet") from None
     out = []
-    for ch in _C_ESCAPE_RE.sub(decode, c_source):
+    for ch in text:
         if ch in ('"', "\\"):
             out.append("\\" + ch)
         elif ch == "\n":
             out.append("\\n")
         elif ch == "\t":
             out.append("\\t")
-        elif 32 <= ord(ch) < 127:
+        elif 32 <= ord(ch) < 127 or ord(ch) > 127:
             out.append(ch)
-        elif ord(ch) < 256:
-            out.append(f"\\x{ord(ch):02x}")
         else:
-            out.append(ch)
+            out.append(f"\\x{ord(ch):02x}")
     return '"' + "".join(out) + '"'
 
 
@@ -320,7 +331,7 @@ def _surely_returns(st) -> bool:
 
 
 # Pointer work and asm; everything else the translator writes is checked code.
-_RAW_ONLY = r"\b(?:raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_ptr|asm|asm_volatile|null)\b|\bas \*|\bas const \*"
+_RAW_ONLY = r"\b(?:addr_of|raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_ptr|asm|asm_volatile|null)\b|\bas \*|\bas const \*"
 
 
 _PLAIN_NAME_RE = re.compile(r"[A-Za-z_]\w*")
@@ -379,6 +390,7 @@ class _Fn:
         self.pre: List[str] = []
         self.out: List[str] = []
         self.depth = 0
+        self.calls_pointer = False
         # What `break` leaves, innermost last: `["loop", label used]` or `["switch", label]`.
         self.exits: List[list] = []
 
@@ -556,7 +568,14 @@ class _Fn:
                 value = self.tr.enum_values[e.name]
                 ty = INT if -(1 << 31) <= value < (1 << 31) else Ty("i64" if value < (1 << 63) else "u64")
                 return _lit(value, ty), ty, value
+            if e.name == "__func__":
+                return self.expr(CStrLit(value=self.fn.name))
+            if e.name in self.tr.defined or e.name in self.tr.prototypes:
+                return self.function_value(e.name)
             raise ZC64Error(f"`{e.name}` is not a local, a parameter or a global in `{self.fn.name}`")
+        if isinstance(e, CStrLit):
+            # C strings are `char *`, though writing through one is undefined.
+            return f"(addr_of({_zc_bytes(e.value)}) as *i8)", Ty("i8", 1), None
         if isinstance(e, CBinOp):
             return self.binop(e)
         if isinstance(e, CUnaryOp):
@@ -784,6 +803,9 @@ class _Fn:
                 raise ZC64Error(f"address of a function pointer is not supported yet (in `{self.fn.name}`)")
             return Ty(t.base, t.ptr + 1, t.const, t.name)
 
+        if isinstance(e, CIdent) and e.name not in self.scope and e.name not in self.tr.globals \
+                and (e.name in self.tr.defined or e.name in self.tr.prototypes):
+            return self.function_value(e.name)  # `&f` is `f`
         if isinstance(e, CIdent) and e.name in self.scope:
             ty = self.scope[e.name]
             if e.name in self.struct_locals:
@@ -978,6 +1000,7 @@ class _Fn:
             s, t, _ = self.expr(callee)
             if not t.is_fnptr:
                 raise ZC64Error(f"call through a non function pointer in `{self.fn.name}`")
+            self.calls_pointer = True  # only allowed in `raw`, and a bare `f(x)` does not show it
             params, ret = list(t.params), t.ret or VOID
             head = s if re.fullmatch(r"\w+", s) else f"({s})"
         if len(params) != len(e.args):
@@ -1015,6 +1038,23 @@ class _Fn:
         typed = f"__builtin_{'s' if signed else 'u'}{_OVERFLOW_BUILTINS[name]}{'l' if bits == 64 else ''}_overflow"
         return self.builtin(typed, (result, result, Ty(result.base, 1)), BOOL, args)
 
+    def function_value(self, name: str) -> Tuple[str, Ty, None]:
+        """A function named without being called: the address C can call it by."""
+        target = self.tr.defined.get(name)
+        if target is None:
+            target = self.tr.prototypes[name]
+            _require_symbol(name)
+            if name.startswith("__builtin_") or target.is_variadic:
+                raise ZC64Error(f"address of `{name}` in `{self.fn.name}` is not supported yet")
+        params = [self.tr.by_value(self.tr.ty(p.type)) for p in target.params]
+        ret = self.tr.by_value(self.tr.ty(target.ret_type))
+        if name in self.tr.defined:
+            self.tr.needed.add(name)
+        else:
+            self.tr.externs[name] = (params, ret)
+        ty = Ty("fn", 1, params=tuple(params), ret=ret)
+        return f"(addr_of({_ident(name)}) as {ty.zc()})", ty, None
+
     # -- statements ------------------------------------------------------
 
     def effect(self, e: CExpr) -> None:
@@ -1040,8 +1080,28 @@ class _Fn:
                 self.pre.append(f"_ := {self.expr(e.expr)[0]}")
             else:
                 self.effect(e.expr)
-        else:
+        elif not self.is_inert(e):
             raise ZC64Error(f"unsupported expression statement {type(e).__name__} in `{self.fn.name}`")
+
+    def is_inert(self, e: CExpr) -> bool:
+        """True if evaluating `e` reads no memory and changes nothing, so it can go.
+
+        Kernel macros leave such statements behind: `typecheck()` compares the
+        addresses of two locals only to make the compiler compare their types.
+        """
+        if isinstance(e, (CIntLit, CCharLit, CSizeof, CStrLit)):
+            return True
+        if isinstance(e, CIdent):
+            return e.name in self.scope and not self.scope[e.name].volatile or e.name in self.tr.enum_values
+        if isinstance(e, CUnaryOp):
+            if e.op == "&":
+                return isinstance(e.operand, CIdent)
+            return e.op in ("-", "+", "~", "!") and self.is_inert(e.operand)
+        if isinstance(e, CBinOp):  # no division: it may trap
+            return e.op not in ("/", "%") and self.is_inert(e.left) and self.is_inert(e.right)
+        if isinstance(e, CCast):
+            return self.is_inert(e.expr)
+        return False
 
     def block(self, st: CStmt) -> None:
         self.depth += 1
@@ -1378,7 +1438,7 @@ class _Fn:
         words = [name for name in self.tr.externs]
         words += [g.name for g in self.tr.used_globals.values() if g.mutable]
         guarded = _RAW_ONLY + (rf"|\b(?:{'|'.join(map(re.escape, words))})\b" if words else "")
-        return any(re.search(guarded, line) for line in body)
+        return self.calls_pointer or any(re.search(guarded, line) for line in body)
 
     def address(self, e: CExpr) -> str:
         """ZC pointer to the C lvalue `e`, for an asm operand that lives in memory."""
