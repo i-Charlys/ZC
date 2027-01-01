@@ -19,8 +19,8 @@
  * submit / done / collect callbacks.
  *
  * Environment:
- *   ZC_VK_SHARE=auto    (default) each loop is timed: CPU alone, Vulkan alone or both,
- *                       whichever has been the fastest for this kernel and size
+ *   ZC_VK_SHARE=auto    (default) zc_split.h times the loop and picks the CPU alone,
+ *                       Vulkan alone or both, per kernel and size
  *   ZC_VK_SHARE=both    the CPU takes rows from the front and Vulkan from the back,
  *                       each as fast as it goes, until they meet
  *   ZC_VK_SHARE=0..100  a fixed percent of the rows for Vulkan, or `vary`: another
@@ -44,6 +44,7 @@
 #include <time.h>
 
 #include "zc_par_for.h"
+#include "zc_split.h"
 
 #if !defined(_WIN32)
 #include <unistd.h>
@@ -137,17 +138,6 @@ static struct {
 #endif
 
 /* One shader. The compiler emits one static instance per loop. */
-/* Rows per nanosecond seen for one kernel at one size (power of two of the rows);
- * 0 while unknown. Indexed by ZC_VK_ON_CPU, ZC_VK_ON_DEVICE, ZC_VK_ON_BOTH. */
-enum { ZC_VK_ON_CPU = 0, ZC_VK_ON_DEVICE = 1, ZC_VK_ON_BOTH = 2 };
-typedef struct {
-    double rate[3];
-    uint32_t calls;    /* since the first timing */
-    uint32_t next_try; /* the call at which another way is timed again */
-    uint32_t gap;      /* doubles each time the other way loses */
-    uint32_t turn;
-} ZcVkPlan;
-
 typedef struct ZcVkKernel_ {
     const uint32_t *words;
     size_t bytes;
@@ -164,7 +154,7 @@ typedef struct ZcVkKernel_ {
     void *map[ZC_VK_MAX_ARGS];
     uint64_t cap[ZC_VK_MAX_ARGS]; /* bytes */
 #endif
-    ZcVkPlan plan[32];
+    ZcSplitGroup split[32]; /* what auto mode learned, per size of loop (power of two) */
 } ZcVkKernel;
 
 /* `zc_par_for_range` runs on one thread when asked for 0, so the count is explicit. */
@@ -196,6 +186,11 @@ static inline void zc_vk_copy_part(int64_t lo, int64_t hi, uint32_t worker, void
 
 /* Copies are shared between the cores: reading device memory can be very slow
  * per core (about 250 MB/s on an Apple M1). Small ones stay on this thread. */
+static inline void zc_vk_zero_part(int64_t lo, int64_t hi, uint32_t worker, void *ctx) {
+    (void)worker;
+    memset((uint8_t *)ctx + lo, 0, (size_t)(hi - lo));
+}
+
 static inline void zc_vk_copy(void *dst, const void *src, uint64_t bytes) {
     ZcVkCopy c = {(uint8_t *)dst, (const uint8_t *)src};
     zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_copy_part, &c);
@@ -565,6 +560,8 @@ static inline int zc_vk_buffer_locked(ZcVkKernel *k, uint32_t i, uint64_t bytes)
             zc_p_vkMapMemory(zc_vk.dev, k->mem[i], 0, VK_WHOLE_SIZE, 0, &k->map[i]) != VK_SUCCESS) {
             return -1;
         }
+        /* Fresh pages are paid for once, here: a timed run must not meet them. */
+        zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_zero_part, k->map[i]);
         k->cap[i] = bytes;
     }
     VkDescriptorBufferInfo info = {k->buf[i], 0, VK_WHOLE_SIZE};
@@ -1159,125 +1156,11 @@ static inline void zc_vk_trace_loop(const ZcVkLoop *l, int64_t lo, int64_t met, 
     }
 }
 
-/* ---- auto: the measured rates choose --------------------------------------
- * A model of the two chips would have to guess what they cost each other (on
- * Apple's the CPU threads halve the speed at which results come back), so the
- * whole loop is timed and the fastest way wins. */
-static pthread_mutex_t zc_vk_plan_lock = PTHREAD_MUTEX_INITIALIZER;
-
-static inline int zc_vk_best(const ZcVkPlan *p) {
-    int best = ZC_VK_ON_CPU;
-    for (int m = 1; m < 3; ++m) {
-        if (p->rate[m] > p->rate[best]) {
-            best = m;
-        }
-    }
-    return best;
-}
-
-/* The way to run this call, or -1 when nothing is known yet. */
-static inline int zc_vk_choose(ZcVkPlan *p, int *trying) {
-    pthread_mutex_lock(&zc_vk_plan_lock);
-    int way = -1;
-    *trying = 0;
-    if (p->rate[ZC_VK_ON_CPU] > 0.0 && p->rate[ZC_VK_ON_DEVICE] > 0.0) {
-        p->calls += 1;
-        way = zc_vk_best(p);
-        if (p->calls >= p->next_try) {
-            /* "both" first when never timed, then the two losers in turn. */
-            way = p->rate[ZC_VK_ON_BOTH] == 0.0 ? ZC_VK_ON_BOTH : (way + 1 + (int)(p->turn++ & 1u)) % 3;
-            p->next_try = p->calls + p->gap; /* moved on by zc_vk_learn */
-            *trying = 1;
-        }
-    }
-    pthread_mutex_unlock(&zc_vk_plan_lock);
-    return way;
-}
-
-static inline void zc_vk_learn(ZcVkPlan *p, int way, int64_t rows, uint64_t ns, int trying) {
-    const double seen = (double)rows / (double)(ns + 1u);
-    pthread_mutex_lock(&zc_vk_plan_lock);
-    p->rate[way] = p->rate[way] > 0.0 ? 0.5 * (p->rate[way] + seen) : seen;
-    if (p->gap == 0) {
-        p->gap = 2;
-        p->next_try = 2;
-    }
-    if (trying) {
-        p->gap = zc_vk_best(p) == way ? 2u : p->gap < 1024u ? p->gap * 2u : 1024u;
-        p->next_try = p->calls + p->gap;
-    }
-    pthread_mutex_unlock(&zc_vk_plan_lock);
-}
-
-/* First time for this kernel and size: a small part on the CPU alone, a small
- * part on Vulkan alone, and the rest goes to the faster. Both parts are work
- * that had to be done anyway. */
-static inline void zc_vk_probe_run(ZcVkLoop *l, ZcVkPlan *p, int64_t lo, int64_t hi) {
-    const int64_t n = hi - lo, least = zc_vk_env("ZC_VK_MIN", 65536), local = (int64_t)l->k->local;
-    const int64_t on_cpu = n / 32 > least ? n / 32 : least;
-    const int64_t on_device = n / 16 > least ? n / 16 : least;
-    const int64_t a = lo + on_cpu;
-    int64_t b = (hi - on_device) / local * local;
-    b = b < a ? a : b;
-    int64_t met = hi;
-
-    const uint64_t t0 = zc_vk_now();
-    zc_vk_cpu_run(lo, a, l->fn, l->ctx);
-    const uint64_t t1 = zc_vk_now();
-    const char *why = zc_vk_split_run(l, b, hi, 100, &met);
-    if (why != NULL) {
-        zc_vk_all_cpu(a, hi, l->fn, l->ctx, why);
-        return;
-    }
-    const uint64_t t2 = zc_vk_now();
-    const int device_wins = (double)(hi - b) / (double)(t2 - t1 + 1u) > (double)on_cpu / (double)(t1 - t0 + 1u);
-    int winner = ZC_VK_ON_CPU;
-    met = b;
-    if (b > a && device_wins && zc_vk_split_run(l, a, b, 100, &met) == NULL) {
-        winner = ZC_VK_ON_DEVICE;
-    } else if (b > a) {
-        zc_vk_cpu_run(a, b, l->fn, l->ctx);
-        met = b;
-    }
-    const uint64_t t3 = zc_vk_now();
-    /* The rest is the larger run, so it says more about the winner than its probe. */
-    const int rest_device = winner == ZC_VK_ON_DEVICE;
-    const int rest_cpu = b > a && !rest_device;
-    zc_vk_learn(p, ZC_VK_ON_CPU, rest_cpu ? b - a : on_cpu, rest_cpu ? t3 - t2 : t1 - t0, 0);
-    zc_vk_learn(p, ZC_VK_ON_DEVICE, rest_device ? b - a : hi - b, rest_device ? t3 - t2 : t2 - t1, 0);
-    zc_vk_trace_loop(l, lo, met, hi, device_wins ? "auto: probe, vulkan wins" : "auto: probe, cpu wins");
-}
-
-static inline void zc_vk_auto_run(ZcVkLoop *l, int64_t lo, int64_t hi) {
-    static const char *const names[] = {"auto: cpu", "auto: vulkan", "auto: both"};
-    ZcVkPlan *p = &l->k->plan[63 - __builtin_clzll((unsigned long long)(hi - lo)) < 31
-                                 ? 63 - __builtin_clzll((unsigned long long)(hi - lo))
-                                 : 31];
-    int trying = 0;
-    const int way = zc_vk_choose(p, &trying);
-    if (way < 0) {
-        zc_vk_probe_run(l, p, lo, hi);
-        return;
-    }
-    int64_t met = hi;
-    const uint64_t t0 = zc_vk_now();
-    if (way == ZC_VK_ON_CPU) {
-        zc_vk_all_cpu(lo, hi, l->fn, l->ctx, trying ? "auto: cpu, timed again" : "auto: cpu is faster");
-    } else if (way == ZC_VK_ON_DEVICE) {
-        const char *why = zc_vk_split_run(l, lo, hi, 100, &met);
-        if (why != NULL) {
-            zc_vk_all_cpu(lo, hi, l->fn, l->ctx, why);
-            return; /* nothing learned: the device did not run */
-        }
-    } else {
-        zc_vk_both_run(l, lo, hi, &met);
-    }
-    zc_vk_learn(p, way, hi - lo, zc_vk_now() - t0, trying);
-    if (way != ZC_VK_ON_CPU) {
-        zc_vk_trace_loop(l, lo, met, hi, names[way]);
-    }
-}
 #endif /* ZC_VK_AVAILABLE */
+
+#ifdef ZC_VK_AVAILABLE
+static inline void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi); /* below */
+#endif
 
 /* One whole loop, on the CPU threads, on Vulkan, or on both. */
 static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t *push,
@@ -1294,7 +1177,9 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
     /* The CPU side stops the program on a bad index, so the whole range is checked first. */
     const char *why = zc_vk_refusal(k, args, lo, hi);
     const int64_t least = zc_vk_env("ZC_VK_MIN", 65536);
-    if (why == NULL && share < 0 && hi - lo < (share == ZC_VK_AUTO ? 2 * least + (int64_t)k->local : least)) {
+    /* In auto mode zc_split.h has its own floor; this one only spares opening the
+     * device for a handful of rows. */
+    if (why == NULL && share < 0 && hi - lo < (share == ZC_VK_AUTO && least > 4096 ? 4096 : least)) {
         why = "too few rows to be worth a trip";
     }
     if (why == NULL && !zc_vk_prepare(k)) {
@@ -1316,7 +1201,7 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         zc_vk_both_run(&loop, lo, hi, &met);
         zc_vk_trace_loop(&loop, lo, met, hi, "both");
     } else if (share == ZC_VK_AUTO) {
-        zc_vk_auto_run(&loop, lo, hi);
+        zc_vk_auto_split(&loop, lo, hi);
     }
 #else
     (void)k;
@@ -1398,5 +1283,62 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
     return true;
 #endif
 }
+
+#ifdef ZC_VK_AVAILABLE
+static inline void zc_vk_split_cpu(void *ctx, uint64_t first, uint64_t count) {
+    ZcVkLoop *l = (ZcVkLoop *)ctx;
+    zc_vk_cpu_run((int64_t)first, (int64_t)(first + count), l->fn, l->ctx);
+}
+
+static inline uint64_t zc_vk_split_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
+    const uint64_t ticket = zc_vk_dev_submit(ctx, group, first, count);
+    if (ticket != 0 && zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: auto split: vulkan [%llu, %llu)\n", (unsigned long long)first,
+                (unsigned long long)(first + count));
+    }
+    return ticket;
+}
+
+/* Auto mode: zc_split.h measures inside the first call, then compares the CPU,
+ * the device and both by the clock. */
+static inline void zc_vk_auto_split(ZcVkLoop *l, int64_t lo, int64_t hi) {
+    const int64_t local = (int64_t)l->k->local;
+    int64_t first = (lo + local - 1) / local * local;
+    first = first < hi ? first : hi;
+    if (first > lo) {
+        zc_vk_cpu_run(lo, first, l->fn, l->ctx);
+    }
+    if (first >= hi) {
+        return;
+    }
+    /* What was learned belongs to one loop at a time. */
+    static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+    if (pthread_mutex_trylock(&lock) != 0) {
+        zc_vk_cpu_run(first, hi, l->fn, l->ctx); /* the device is taken */
+        return;
+    }
+    const int size = 63 - __builtin_clzll((unsigned long long)(hi - first));
+    const ZcVkGroup group = {l->k, l->args, l->push};
+    ZcVkDevice dev = {.groups = &group, .ngroups = 1};
+    const ZcDevice device = {&dev, zc_vk_split_submit, zc_vk_dev_done, zc_vk_dev_collect};
+    const ZcSplit split = {.device = &device,
+                           .align = l->k->local,
+                           /* a lowered floor asks to see the device used, as before */
+                           .min_cpu_ns = getenv("ZC_VK_MIN") != NULL ? 1u : 0u};
+    ZcSplitWork work = {.group = &l->k->split[size < 31 ? size : 31],
+                        .first = (uint64_t)first,
+                        .rows = (uint64_t)(hi - first)};
+    work.group->cpu = zc_vk_split_cpu;
+    work.group->cpu_ctx = l;
+    const uint64_t t0 = zc_vk_now();
+    zc_split_wave(&split, &work, 1);
+    if (zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: auto split: %lld rows, %llu to the device after measuring, %llu us\n",
+                (long long)(hi - first), (unsigned long long)work.device_rows,
+                (unsigned long long)((zc_vk_now() - t0) / 1000u));
+    }
+    pthread_mutex_unlock(&lock);
+}
+#endif
 
 #endif /* ZC_VK_RUNTIME_H */

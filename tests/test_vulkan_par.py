@@ -284,9 +284,8 @@ def main() -> int:
         moved = run([work / "rounds.vk"], ZC_VK_SHARE="auto", ZC_VK_MIN="256", ZC_VK_TRACE="1")
         if moved.returncode != 0 or moved.stdout != rounds_want:
             raise AssertionError(f"rounds auto: {moved.stdout!r}, expected {rounds_want!r}\n{moved.stderr[-2000:]}")
-        for way in ("auto: probe", "auto: both"):
-            if way not in moved.stderr:
-                raise AssertionError(f"rounds auto: never ran `{way}`\n{moved.stderr[-2000:]}")
+        if "auto split:" not in moved.stderr or "vulkan [" not in moved.stderr:
+            raise AssertionError(f"rounds auto: zc_split never sent rows\n{moved.stderr[-2000:]}")
         print("[PASS] CPU and Vulkan meeting in the middle give the CPU's bits")
 
         # Signed `+` traps on overflow, which a shader cannot do: CPU only.
