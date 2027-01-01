@@ -980,6 +980,7 @@ class TestNative64Zc(unittest.TestCase):
                 translate_unit(parse_c_source(source), source=source)
 
     @unittest.skipUnless(CC, "no C compiler")
+    @unittest.skipIf(sys.platform == "darwin", "native64 is the Linux ABI, where uint64_t is `unsigned long`")
     def test_gcc_builtins_behave_like_the_original(self) -> None:
         self._same_output(BUILTIN_C, BUILTIN_C.replace(
             "typedef unsigned long size_t;", "#include <stddef.h>"), BUILTIN_MAIN_C)
