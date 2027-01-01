@@ -127,19 +127,29 @@ passes concordantes sauf mention, rustc 1.95.0, gcc 15.2.1, Go 1.27.5), ms :
   de la carte) : 1,25 fois mieux que ZC par voies, et non 6 fois comme face au
   code simple en parts égales (149 ms). Du C avec Vulkan écrit à la main ferait
   au moins aussi bien que ZC sur la carte.
-- Reste à prendre : que le compilateur fasse ce regroupement par voies depuis le
-  code simple (120 ms vers 30). gcc et rustc ne le font pas sur ce programme.
+- gcc et rustc ne font pas ce regroupement depuis le code simple ; ZC le fait
+  maintenant (voir plus bas).
 
 Sur un i7-12700K (autre fil, options natives) : ZC simple 38 ms, ZC par voies
 11, C par voies 10. Les versions C et Rust d'alors rendaient une mauvaise
 empreinte à 20 fils en parts égales (parts non multiples de la largeur des
 voies, corrigé depuis) ; cette ligne-là serait à remesurer.
 
-Regroupement automatique (fil de la carte graphique, commit e69ae04 de
-`claude/project-thread-jrwjbt`, pas encore dans cette branche). Sur la VM, le
-code ZC simple passe de 174 à 56 ms, contre 174 pour le C simple et 27 pour le C
-écrit par voies. Pour l'instant il faut un indice de boucle sur 32 bits
-(`0u32..n`) ; avec un indice 64 bits rien ne change. Pas encore mesuré sur M1.
+### Regroupement automatique : ZC devant le C simple
+
+Écrit par le fil de la carte graphique (`zclang/lanes.py`, branche
+`claude/project-thread-jrwjbt`, pas encore dans cette branche). Le même code ZC
+simple, sans rien réécrire, ms :
+
+| | C simple | ZC simple | C écrit à la main |
+|---|---:|---:|---:|
+| Mac mini M1, 8 fils (commit e69ae04) | 120 | 31 | 27 |
+| VM x86, 4 cœurs (commit 1ecddcb) | 174 | 61 à 65 | 27 |
+
+Depuis 1ecddcb, le compteur de boucle peut être sur 64 bits
+(`par for i in 0..out.len`) s'il ne sert qu'à indexer ; la mesure M1 date
+d'avant, avec un compteur 32 bits. La documentation de cette branche dit quand
+une boucle n'est pas regroupée.
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 
