@@ -1,0 +1,27 @@
+// Les memes boucles de table, en blocs (par defaut) ou en tableaux i64 :
+//   zc table.zc -o t && ./t
+//   zc table.zc -o t --no-block-columns && ./t
+import "std/io"
+import "std/time"
+
+table U [cap 16777216] { state A { x: i64 } }
+
+fn main() -> i64 {
+    n := 16777216
+    for i in 0..n { _h := U.spawn_A((i as i64 * 7) % 200) }
+    for _r in 0..3 {
+        t1 := now_ns()
+        s := 0
+        for _k in 0..10 { for e in U.A { s += e.x } }
+        print_i64("somme us", (now_ns() - t1) as i64 / 10000)
+        t2 := now_ns()
+        g := 0
+        for _k in 0..10 { for e in U.A { if e.x > 100 { g += 1 } } }
+        print_i64("filtre us", (now_ns() - t2) as i64 / 10000)
+        t3 := now_ns()
+        for _k in 0..10 { for e in U.A { e.x += 1 } }
+        print_i64("ajout us", (now_ns() - t3) as i64 / 10000)
+        print_i64("controle", s +% g)
+    }
+    0
+}

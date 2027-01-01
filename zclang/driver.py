@@ -984,10 +984,14 @@ def link_libs_for_compiler(compiler: str, *, target: Optional[str] = None) -> Li
             return []
         if "windows" in t_low or "mingw" in t_low:
             return ["-lm"]
+        if "linux" in t_low:
+            return ["-Wl,--as-needed", "-lpthread", "-lm"]
         return ["-lpthread", "-lm"]
     cc_stem = Path(compiler).stem.lower()
     if cc_stem in ("cl", "clang-cl"):
         return []
+    if sys.platform.startswith("linux") and cc_stem != "ccomp":
+        return ["-Wl,--as-needed", "-lpthread", "-lm"]
     return ["-lpthread", "-lm"]
 
 
@@ -1116,7 +1120,7 @@ def build_linker_tail_args(
             tail.extend(["-L", ld])
 
     for lb in deduped_libs:
-        tail.append(f"-l{lb}")
+        tail.append(lb if lb.startswith("-Wl,") else f"-l{lb}")
     return tail
 
 
@@ -1740,6 +1744,16 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
+    if (
+        eff_plat.startswith("linux")
+        and eff_backend != "compcert"
+        and not compile_only
+        and any(
+            fl in ("-fuse-ld=lld", "-fuse-ld=mold") or fl.endswith(("/ld.lld", "/mold"))
+            for fl in compile_flags
+        )
+    ):
+        cmd.append("-Wl,-z,rodynamic")
     if tiny and eff_backend != "compcert" and eff_plat != "darwin":
         if not debug_lines and sanitize == "none":
             cmd.append("-s")
@@ -2217,6 +2231,8 @@ def compile_source(
     critical_svg: Optional[str] = None,
     dump_situations: bool = False,
     no_situations: bool = False,
+    dump_columns: bool = False,
+    no_block_columns: bool = False,
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
@@ -2314,12 +2330,13 @@ def compile_source(
     if critical_path or critical_svg:
         _print_critical_path(prog, tc, phase_rep, durations_path, cores, critical_svg, filename)
 
-    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations:
+    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations and not dump_columns:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
     gpu_bundles: List[Any] = []
     situation_rows: List[Dict[str, Any]] = []
+    column_rows: List[Dict[str, Any]] = []
     c_code = emit_c11(
         prog,
         tc,
@@ -2345,7 +2362,21 @@ def compile_source(
         situations=not (no_situations or tiny or ram_budget is not None),
         situation_sink=situation_rows,
         vulkan=vulkan,
+        # Block columns reserve address space with mmap, on the host only. The Windows
+        # path of zc_col.h has never run, so tables keep plain arrays there.
+        block_columns=not (
+            no_block_columns or tiny or ram_budget is not None or target is not None
+            or eff_backend == "compcert" or target_info.os == "windows" or sys.platform == "win32"
+        ),
+        column_sink=column_rows,
     )
+
+    if dump_columns:
+        if not column_rows:
+            print("block columns: no `i64` table column to choose for")
+        for row in column_rows:
+            name = ".".join(p for p in (row["table"], row["state"], row["column"]) if p != "Default")
+            print(f"{name}: {'blocks' if row['blocks'] else 'plain i64, because ' + row['why_not']}")
 
     if dump_situations:
         if not situation_rows:
@@ -2916,6 +2947,18 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="no_situations",
         action="store_true",
         help="Compute every table row, never reuse the result of an identical one",
+    )
+    parser.add_argument(
+        "--dump-columns",
+        dest="dump_columns",
+        action="store_true",
+        help="Say which i64 table columns are stored in blocks at the width their values need, and why the others are not",
+    )
+    parser.add_argument(
+        "--no-block-columns",
+        dest="no_block_columns",
+        action="store_true",
+        help="Store every table column as a plain array",
     )
     parser.add_argument(
         "--no-fusion",
@@ -5431,6 +5474,7 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         and not ns.critical_path
         and not ns.critical_svg
         and not ns.dump_situations
+        and not ns.dump_columns
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
@@ -5533,6 +5577,8 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 critical_svg=ns.critical_svg,
                 dump_situations=ns.dump_situations,
                 no_situations=ns.no_situations,
+                dump_columns=ns.dump_columns,
+                no_block_columns=ns.no_block_columns,
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,

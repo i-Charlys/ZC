@@ -1,0 +1,76 @@
+import "std/col"
+import "std/span"
+import "std/io"
+import "std/time"
+
+fn plain(s: Span, n: i64) -> i64 ! i32 {
+    if !span_widen(s, (n * 8) as u64) { return Err(1i32) }
+    p := zc_span_data(s)
+    xs := raw { raw_slice(p as *i64, n) }
+    i := 0
+    while i < n {
+        xs[i] = (i * 7) % 200
+        i += 1
+    }
+    t0 := now_ns()
+    r := 0
+    j := 0
+    while j < n {
+        r = r +% xs[(j * 2654435761) & (n - 1)]
+        j += 1
+    }
+    print_i64("plain random read ns x100", (now_ns() - t0) as i64 * 100 / n)
+    t1 := now_ns()
+    j = 0
+    while j < n {
+        k := (j * 2654435761) & (n - 1)
+        xs[k] = xs[k] +% 1
+        j += 1
+    }
+    print_i64("plain random write ns x100", (now_ns() - t1) as i64 * 100 / n)
+    Ok(r)
+}
+
+fn col(n: i64) -> i64 ! i32 {
+    c := col_open(n as u64)?
+    defer col_close(c)
+    i := 0
+    while i < n {
+        _p := col_push(c, (i * 7) % 200)?
+        i += 1
+    }
+    t0 := now_ns()
+    r := 0
+    j := 0
+    while j < n {
+        r = r +% col_get(c, ((j * 2654435761) & (n - 1)) as u64)?
+        j += 1
+    }
+    print_i64("col random read ns x100", (now_ns() - t0) as i64 * 100 / n)
+    t1 := now_ns()
+    j = 0
+    while j < n {
+        k := ((j * 2654435761) & (n - 1)) as u64
+        v := col_get(c, k)?
+        _s := col_set(c, k, v +% 1)?
+        j += 1
+    }
+    print_i64("col random write ns x100", (now_ns() - t1) as i64 * 100 / n)
+    Ok(r)
+}
+
+fn run() -> i64 ! i32 {
+    n := 16777216
+    s := span_new(134217728u64)?
+    a := plain(s, n)?
+    b := col(n)?
+    print_i64("equal", if a == b { 1 } else { 0 })
+    Ok(0)
+}
+
+fn main() -> i64 {
+    switch run() {
+        Ok(_) => { 0 }
+        Err(e) => { e as i64 }
+    }
+}

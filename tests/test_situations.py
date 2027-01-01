@@ -421,6 +421,234 @@ def test_loops_that_depend_on_more_than_their_row_are_left_alone() -> None:
     _same_as_per_row(REFUSED, 0)
 
 
+# What the program holds in its own memory (rows left untouched, cached results)
+# is copied as it is by `fork` and thrown away with everything else by `exec`.
+# Whatever leaves the process (printing, C calls, shared memory, reload) has to
+# go through a read, and a read gets the value of the row.
+PROC_H = """
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <sys/mman.h>
+#include <sys/wait.h>
+#include <unistd.h>
+static inline int64_t p_fork(void) {
+    fflush(NULL);
+    pid_t p = fork();
+    if (p < 0) _Exit(97);
+    return (int64_t)p;
+}
+static inline void p_wait(int64_t p) {
+    int st = 0;
+    if (waitpid((pid_t)p, &st, 0) < 0 || !WIFEXITED(st) || WEXITSTATUS(st) != 0) _Exit(96);
+}
+static inline void p_exit(void) {
+    fflush(NULL);
+    _Exit(0);
+}
+static int64_t *p_shm;
+static inline void p_shm_open(int64_t n) {
+    p_shm = (int64_t *)mmap(NULL, (size_t)n * 8u, PROT_READ | PROT_WRITE, MAP_SHARED | MAP_ANONYMOUS, -1, 0);
+    if ((void *)p_shm == MAP_FAILED) _Exit(95);
+}
+static inline void p_shm_put(int64_t i, int64_t v) { p_shm[i] = v; }
+static inline int64_t p_shm_get(int64_t i) { return p_shm[i]; }
+static inline _Bool p_second(void) { return getenv("ZC_TEST_SECOND") != NULL; }
+static inline void p_exec_again(void) {
+    fflush(NULL);
+    setenv("ZC_TEST_SECOND", "1", 1);
+    char *argv[] = { (char *)"again", NULL };
+    execv("/proc/self/exe", argv);
+    _Exit(94);
+}
+"""
+
+PROCESS = """
+import "std/io"
+cimport "proc.h"
+
+table Units [cap 4096] { state Alive { kind: u32, speed: u32, out: u32, acc: u64 } }
+
+phase Think reads(Units.Alive.kind, Units.Alive.speed) writes(Units.Alive.out) {
+    for e in Units.Alive {
+        h: u32 := 0u32
+        for i in 0..40 {
+            h = (h *% 31u32 +% e.kind +% e.speed *% 7u32 +% i as u32) % 100003u32
+        }
+        e.out = h
+    }
+}
+
+phase Add reads(Units.Alive.out, Units.Alive.acc) writes(Units.Alive.acc) {
+    for e in Units.Alive { e.acc = e.acc +% e.out as u64 }
+}
+
+fn ticks(n: i64) {
+    for _t in 0..n {
+        run_phases(Think)
+        run_phases(Add)
+    }
+}
+
+fn total() -> u64 {
+    s: u64 := 0
+    for e in Units.Alive {
+        s = s *% 1000003u64 +% e.acc *% 31u64 +% e.out as u64 *% 7u64 +% e.kind as u64
+    }
+    s
+}
+
+fn poke(at: i64, kind: u32) {
+    n: i64 := 0
+    for e in Units.Alive {
+        if n == at { e.kind = kind }
+        n += 1
+    }
+}
+
+fn publish() {
+    n: i64 := 0
+    for e in Units.Alive {
+        p_shm_put(n, e.acc as i64)
+        n += 1
+    }
+}
+
+fn main() -> i64 {
+    for i in 0..3000 { _ := Units.spawn_Alive(u32(i % 5), u32(i % 3), 0u32, 0u64) }
+    if p_second() {
+        ticks(3)
+        print_i64("after exec", total() as i64)
+        return 0
+    }
+    p_shm_open(4096)
+    ticks(10)
+
+    // The child starts from what the parent holds, then they go their own way.
+    child := p_fork()
+    if child == 0 {
+        print_i64("child starts", total() as i64)
+        ticks(2)
+        poke(7, 9u32)
+        ticks(5)
+        print_i64("child", total() as i64)
+        p_exit()
+    }
+    p_wait(child)
+    ticks(2)
+    poke(8, 11u32)
+    ticks(5)
+
+    // Another process reads what this one has just put in shared memory.
+    publish()
+    reader := p_fork()
+    if reader == 0 {
+        s: u64 := 0
+        for i in 0..3000 { s = s *% 31u64 +% p_shm_get(i) as u64 }
+        print_i64("shared", s as i64)
+        p_exit()
+    }
+    p_wait(reader)
+    print_i64("parent", total() as i64)
+
+    ticks(4)
+    p_exec_again()
+    0
+}
+"""
+
+
+def reloaded(rule: int, next_path: str) -> str:
+    """The same program twice, with another rule: ticks already run keep the old one."""
+    return f"""
+import "std/io"
+cimport "zc_reload.h"
+
+table Units [cap 4096] {{ state Alive {{ kind: u32, out: u32, acc: u64 }} }}
+
+phase Think reads(Units.Alive.kind) writes(Units.Alive.out) {{
+    for e in Units.Alive {{
+        h: u32 := 0u32
+        for i in 0..40 {{
+            h = (h *% {rule}u32 +% e.kind +% i as u32) % 100003u32
+        }}
+        e.out = h
+    }}
+}}
+
+phase Add reads(Units.Alive.out, Units.Alive.acc) writes(Units.Alive.acc) {{
+    for e in Units.Alive {{ e.acc = e.acc +% e.out as u64 }}
+}}
+
+fn total() -> u64 {{
+    s: u64 := 0
+    for e in Units.Alive {{ s = s *% 1000003u64 +% e.acc *% 31u64 +% e.out as u64 }}
+    s
+}}
+
+fn main() -> i32 {{
+    taken_over := zc_reloaded()  // asked once: it loads the state
+    if !taken_over {{
+        for i in 0..3000 {{ _ := Units.spawn_Alive(u32(i % 5), 0u32, 0u64) }}
+    }}
+    for _t in 0..10 {{
+        run_phases(Think)
+        run_phases(Add)
+    }}
+    print_i64("total", total() as i64)
+    if !taken_over {{
+        why := zc_reload("{next_path}")
+        print_i64("refused", i64(why))
+    }}
+    0
+}}
+"""
+
+
+def test_fork_exec_and_shared_memory_see_the_rows() -> None:
+    if sys.platform != "linux":
+        print("skipped: /proc/self/exe")
+        return
+    with tempfile.TemporaryDirectory(prefix="zc_sit_") as d:
+        td = Path(d)
+        (td / "proc.h").write_text(PROC_H)
+        outs = {}
+        for tag, kw in (("plain", {"no_situations": True}), ("lazy", {})):
+            out = td / tag
+            rc, c_code, _, _ = compile_source(
+                PROCESS, filename=str(td / "p.zc"), out_bin=str(out), opt="O3", **kw)
+            assert rc == 0, f"{tag}: compile failed"
+            # Think and Add leave their rows untouched, so the forks really happen
+            # while values are held aside.
+            assert c_code.count("zc_table_lazy_enter(&") == (2 if tag == "lazy" else 0)
+            p = subprocess.run([str(out)], capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, f"{tag}: rc={p.returncode}\n{p.stdout}\n{p.stderr}"
+            outs[tag] = p.stdout
+        assert outs["plain"].count("\n") == 5, outs["plain"]
+        assert outs["plain"] == outs["lazy"], f"plain={outs['plain']!r} lazy={outs['lazy']!r}"
+
+
+def test_reload_hands_over_the_rows() -> None:
+    if sys.platform != "linux":
+        print("skipped: memfd")
+        return
+    with tempfile.TemporaryDirectory(prefix="zc_sit_") as d:
+        td = Path(d)
+        outs = []
+        # Old code with situations, new code with and without them.
+        for first, second in ((True, True), (True, False), (False, True), (False, False)):
+            for name, rule, on in (("v1", 31, first), ("v2", 37, second)):
+                rc, c_code, _, _ = compile_source(
+                    reloaded(rule, "./v2"), filename=str(td / f"{name}.zc"), out_bin=str(td / name),
+                    opt="O3", no_situations=not on)
+                assert rc == 0, f"{name}: compile failed"
+                assert c_code.count("zc_table_lazy_enter(&") == (2 if on else 0)
+            p = subprocess.run(["./v1"], cwd=td, capture_output=True, text=True, timeout=60)
+            assert p.returncode == 0, f"rc={p.returncode}\n{p.stdout}\n{p.stderr}"
+            outs.append(p.stdout)
+        assert outs[-1].count("\n") == 2 and "refused" not in outs[-1], outs[-1]
+        assert len(set(outs)) == 1, outs
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
