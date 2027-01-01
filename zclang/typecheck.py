@@ -10398,7 +10398,7 @@ class TypeChecker:
         `#[deterministic]` allows `stdout` only.
         """
         for item in self.prog.items:
-            if not isinstance(item, FnDef):
+            if not isinstance(item, (FnDef, PhaseDef)):
                 continue
             for attr in item.attrs:
                 if attr.name not in ("caps", "deterministic"):
