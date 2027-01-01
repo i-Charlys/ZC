@@ -11665,6 +11665,17 @@ class TypeChecker:
             )
             return self._record_expr(expr, I64_TY)
 
+        # Written only by the `#[task]` lowering: the number the kernel is given for a
+        # waiting row, and the way back from that number to the row.
+        if m in ("zc_key", "zc_wake") and expr.span.file.startswith("<task"):
+            if m == "zc_key":
+                self._check_expr(expr.args[0], RowHandleTy(tinfo.name))
+            else:
+                for arg in expr.args:
+                    self._check_expr(arg, I64_TY)
+            self.call_targets[id(expr)] = CallTargetInfo(kind="table_method", name=m, enum_name=tinfo.name)
+            return self._record_expr(expr, I64_TY if m == "zc_key" else UNIT_TY)
+
         # 3. `get` / `get_<State>`
         get_state: Optional[str] = None
         if m == "get":

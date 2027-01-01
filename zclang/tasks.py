@@ -202,6 +202,9 @@ class _Splitter:
         if isinstance(st, LetStmt):
             if _leaves(st):
                 raise _fail("a wait has no value to bind: write it on its own line", st.span)
+            if isinstance(st.bind, IdentBind) and st.bind.name == "_":
+                self.parts[self.cur].append(st)  # discarded: nothing lives across a wait
+                return
             if not isinstance(st.bind, IdentBind) or st.type_expr is None or st.init is None:
                 raise _fail(
                     "a variable that lives across waits needs a name, a type and a value", st.span,
@@ -304,8 +307,9 @@ class _Splitter:
 class _Writer:
     """The generated program, as ZC text with holes for the user's own nodes."""
 
-    def __init__(self, fn: FnDef, sp: _Splitter, cap: int) -> None:
+    def __init__(self, fn: FnDef, sp: _Splitter, cap: int, waiters: int) -> None:
         self.fn, self.sp, self.cap = fn, sp, cap
+        self.set = waiters  # this task's own group of descriptor waiters
         self.holes: List[Any] = []
         name = fn.name
         self.table, self.view = f"{name}__tasks", f"{name}__next"
@@ -341,7 +345,8 @@ class _Writer:
             elif kind == "task_readable":
                 fd = self.hole(_on_row(how[1], cols))
                 out.append(
-                    f"{_ROW}.zc_fd = {fd}\n{_ROW}.zc_due = 9223372036854775807\n{_ROW}.zc_pc = {how[2]}\nstop"
+                    f"{_ROW}.zc_fd = {fd}\n{_ROW}.zc_due = 9223372036854775807\n{_ROW}.zc_pc = {how[2]}\n"
+                    f"{self.await_(_ROW)}\nstop"
                 )
             else:
                 out.append(f"{self.table}.delete({_ROW}.handle())\nstop")
@@ -349,23 +354,29 @@ class _Writer:
         out.append("}")
         return "\n".join(out)
 
+    def await_(self, row: str) -> str:
+        return f"zc_task_await({self.set}, {row}.zc_fd, {self.table}.zc_key({row}.handle()))"
+
     def driver(self, name: str, *, virtual: bool) -> str:
         t, v = self.table, self.view
         fd = self.sp.waits_on_fd
-        lines = [f"fn {name}() {{", "zc_now: i64 := 0", f"for _ in 0..{_FOREVER} {{",
-                 f"if {t}.Run.count() == 0 {{\nstop\n}}", f"{v}.sync()"]
+        lines = [f"fn {name}() {{", "zc_now: i64 := 0"]
+        if fd and not virtual:
+            # Rows already waiting (a run that follows another, or new code after a reload).
+            lines.append(
+                f"zc_task_clear({self.set})\nfor zc_w in {t}.Run {{\nif zc_w.zc_fd >= 0 {{\n"
+                f"{self.await_('zc_w')}\n}}\n}}"
+            )
+        lines += [f"for _ in 0..{_FOREVER} {{", f"if {t}.Run.count() == 0 {{\nstop\n}}", f"{v}.sync()"]
         if virtual:
             lines.append(f"zc_now = max(zc_now, {v}.min())")
         else:
+            lines.append(f"zc_task_idle({self.set}, {v}.min())\nzc_now = zc_task_now_ms()")
             if fd:
+                # From each event straight to its row: rows still waiting are not looked at.
                 lines.append(
-                    f"zc_task_clear()\nfor zc_w in {t}.Run {{\nif zc_w.zc_fd >= 0 {{\nzc_task_watch(zc_w.zc_fd)\n}}\n}}"
-                )
-            lines.append(f"zc_task_idle({v}.min())\nzc_now = zc_task_now_ms()")
-            if fd:
-                lines.append(
-                    f"for zc_w in {t}.Run {{\nif zc_w.zc_fd >= 0 && zc_task_ready(zc_w.zc_fd) != 0 {{\n"
-                    f"zc_w.zc_fd = -1\nzc_w.zc_due = zc_now\n}}\n}}\n{v}.sync()"
+                    f"for _ in 0..{_FOREVER} {{\nzc_key := zc_task_next({self.set})\nif zc_key < 0 {{\nstop\n}}\n"
+                    f"{t}.zc_wake(zc_key, zc_now)\n}}\n{v}.sync()"
                 )
         park_clock = "zc_now" if virtual else "zc_task_now_ms()"
         lines += [f"for {_ROW} in {v}.upto(zc_now) {{", self.steps(park_clock), "}", "}",
@@ -448,12 +459,12 @@ def _capacity(fn: FnDef) -> Optional[int]:
     return None
 
 
-def _lower(fn: FnDef, cap: int) -> List[Any]:
+def _lower(fn: FnDef, cap: int, waiters: int) -> List[Any]:
     if fn.return_type is not None or fn.generic_params or fn.extern_abi or fn.requires or fn.ensures:
         raise _fail("a `#[task]` is a plain function: no return value, generics or contracts", fn.span)
     sp = _Splitter(fn)
     sp.split()
-    writer = _Writer(fn, sp, cap)
+    writer = _Writer(fn, sp, cap, waiters if sp.waits_on_fd else 0)
     items = []
     for item in parse_source(writer.source(), filename=f"<task {fn.name}>").items:
         item = _fill(item, writer.holes)
@@ -475,6 +486,10 @@ def _lower(fn: FnDef, cap: int) -> List[Any]:
 
 
 _CASTS = ("i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "usize", "isize")
+
+
+def _awaits(node: Any) -> bool:
+    return _wait_of(node) == "task_readable" or any(_awaits(c) for c in _children(node))
 
 
 def _receives(node: Any) -> bool:
@@ -923,17 +938,22 @@ def lower_tasks(prog: Program) -> Program:
     caps = {id(it): cap for it, cap in tasks if cap is not None}
     clock = parse_source(
         'extern "C" {\n'
-        "fn zc_task_now_ms() -> i64\nfn zc_task_clear()\nfn zc_task_watch(fd: i64)\n"
-        "fn zc_task_idle(until_ms: i64)\nfn zc_task_ready(fd: i64) -> i64\n}\n",
+        "fn zc_task_now_ms() -> i64\nfn zc_task_clear(set: i64)\nfn zc_task_await(set: i64, fd: i64, key: i64)\n"
+        "fn zc_task_idle(set: i64, until_ms: i64)\nfn zc_task_next(set: i64) -> i64\n}\n",
         filename="<task clock>",
     ).items[0]
     assert isinstance(clock, ExternBlock)
     items: List[Any] = [replace(clock, cimport_header="zc_task.h")]
     shapes = _shapes(prog)
+    waiters = 0
     for it in prog.items:
         cap = caps.get(id(it))
         if cap is None:
             items.append(it)
         else:
-            items.extend(_lower_received(it, shapes) if it.name in shapes else _lower(it, cap))
+            if it.name in shapes:
+                items.extend(_lower_received(it, shapes))
+            else:
+                items.extend(_lower(it, cap, waiters))
+                waiters += _awaits(it.body)
     return replace(prog, items=tuple(items), cimport_headers=(*prog.cimport_headers, "zc_task.h"))

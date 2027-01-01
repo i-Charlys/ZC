@@ -632,6 +632,8 @@ fn blink(id: i64, times: i64) {
 
 `blink_spawn(id, times)` adds a row, `blink_run()` runs until none is left (one blocking call for all of them), `blink_run_virtual()` does the same on a clock that jumps to the next deadline, and `blink_pending()` counts the rows left. Variables that live across a wait must be numbers or bools, with an explicit type. Waits go in the task itself, not in a function it calls.
 
+`task_readable(fd)` returns when `poll(fd, POLLIN)` would report something: data, end of file, a broken stream or a bad number. A regular file is ready at once. Several rows may wait on the same descriptor. Each row is woken from its own event, so rows that keep waiting cost nothing (`epoll` on Linux, `poll` elsewhere). A descriptor closed, or closed and reused, while a row waits on it is noticed within 100 ms. At most 65536 rows wait on descriptors at once, numbered below 65536, in at most 16 task functions.
+
 A task may receive values with `task_recv()`. It is accepted when the compiler can drop the task altogether, because the values can be counted in any order:
 
 ```zc

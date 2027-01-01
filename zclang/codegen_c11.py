@@ -21443,6 +21443,35 @@ class _C11Codegen:
         tbl_tmp = self._fresh_tmp("tbl")
         self._emit_line(f"ZcStateTable *{tbl_tmp} = {tbl_c};")
 
+        if ct.name == "zc_key":
+            h = self._fresh_tmp("kh")
+            self._emit_line(f"(void){tbl_tmp};")
+            self._emit_line(f"ZcRowHandle {h} = {self._emit_expr(expr.args[0])};")
+            return f"((int64_t)(((uint64_t)({h}.gen & 0x7fffffffu) << 32) | {h}.slot))"
+        if ct.name == "zc_wake":
+            # Wake the row of `#[task]` state `Run` behind a key, if it is still there.
+            key = self._fresh_tmp("wk")
+            slot = self._fresh_tmp("ws")
+            row = self._fresh_tmp("wd")
+            self._emit_line(f"uint64_t {key} = (uint64_t)({self._emit_expr(expr.args[0])});")
+            now = self._emit_expr(expr.args[1])
+            run = tinfo.state_map["Run"]
+            due = self._table_col_ids[(tname, "Run", "zc_due")]
+            fd = self._table_col_ids[(tname, "Run", "zc_fd")]
+            self._emit_line(f"uint32_t {slot} = (uint32_t){key};")
+            self._emit_line(
+                f"if ({slot} < {tbl_tmp}->max_rows && {tbl_tmp}->slots[{slot}].alive != 0u "
+                f"&& ({tbl_tmp}->slots[{slot}].gen & 0x7fffffffu) == (uint32_t)({key} >> 32) "
+                f"&& {tbl_tmp}->slots[{slot}].state == {run.state_id}u) {{"
+            )
+            self._emit_line(f"    uint32_t {row} = {tbl_tmp}->slots[{slot}].dense_idx;")
+            self._emit_line(f"    zc_tbl_{tm}_notify_Run({tbl_tmp}, {row}, {slot}, -1);")
+            self._emit_line(f"    zc_tbl_{tm}_set_col_{due}({tbl_tmp}, {run.state_id}u, {row}, {now});")
+            self._emit_line(f"    zc_tbl_{tm}_set_col_{fd}({tbl_tmp}, {run.state_id}u, {row}, INT64_C(-1));")
+            self._emit_line(f"    zc_tbl_{tm}_notify_Run({tbl_tmp}, {row}, {slot}, 1);")
+            self._emit_line("}")
+            return "0u"
+
         if ct.name.startswith("spawn:"):
             sname = ct.name[len("spawn:") :]
             sinfo = tinfo.state_map[sname]

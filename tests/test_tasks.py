@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -72,6 +73,137 @@ fn main() -> i32 {
     echo_run()
     for r in Log.One { check(r.sum == 205 * 12 + 65 && r.steps == 7) }
     check(worker_pending() == 0 && echo_pending() == 0)
+    0
+}
+"""
+
+# What wakes a waiting row, as poll(POLLIN) would: data, end of file, a regular
+# file or a bad number at once, and a descriptor closed under the waiter.
+DESCRIPTORS_H = r"""
+#include <stdint.h>
+#include <stdio.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#include "zc_task.h"
+static int d_write_end[1024];
+static inline int64_t d_pipe(void) {
+    int p[2];
+    if (pipe(p) != 0) return -1;
+    d_write_end[p[0]] = p[1];
+    return p[0];
+}
+static inline void d_send(int64_t fd, int64_t byte) {
+    unsigned char b = (unsigned char)byte;
+    if (write(d_write_end[fd], &b, 1) != 1) _exit(9);
+}
+static inline void d_end(int64_t fd) { close(d_write_end[fd]); }
+static inline void d_close(int64_t fd) { close((int)fd); }
+static inline int64_t d_file(void) { return fileno(tmpfile()); }
+static int d_old_end = -1;
+/* Same number, new pipe; the old one stays open through a copy. */
+static inline void d_reuse(int64_t fd) {
+    int p[2];
+    d_old_end = d_write_end[fd];
+    if (dup((int)fd) < 0 || close((int)fd) != 0 || pipe(p) != 0) _exit(9);
+    if (p[0] != (int)fd && (dup2(p[0], (int)fd) < 0 || close(p[0]) != 0)) _exit(9);
+    d_write_end[fd] = p[1];
+}
+static inline void d_old(void) {
+    if (write(d_old_end, "c", 1) != 1) _exit(9);
+}
+/* A child that waits on its own must not take its parent's report. */
+static inline int64_t d_fork(void) {
+    int p[2], status = 0;
+    if (pipe(p) != 0) return 0;
+    zc_task_clear(15);
+    zc_task_await(15, p[0], 7);
+    if (write(p[1], "x", 1) != 1) return 0;
+    pid_t child = fork();
+    if (child == 0) {
+        zc_task_idle(15, zc_task_now_ms() + 1000);
+        _exit(zc_task_next(15) == 7 ? 0 : 1);
+    }
+    if (waitpid(child, &status, 0) != child || status != 0) return 0;
+    int64_t from = zc_task_now_ms();
+    zc_task_idle(15, from + 1000);
+    return zc_task_next(15) == 7 && zc_task_now_ms() - from < 50;
+}
+static inline int64_t d_read(int64_t fd) { /* the byte, -1 at the end, -2 on error */
+    unsigned char b;
+    long n = read((int)fd, &b, 1);
+    return n == 1 ? b : n == 0 ? -1 : -2;
+}
+"""
+
+DESCRIPTORS = """
+cimport "descriptors.h"
+extern "C" {
+    fn abort()
+}
+fn check(ok: bool) { if !ok { abort() } }
+table Got [cap 64] { state One { who: i64, value: i64 } }
+
+// `who` 0 feeds and closes; the others read. All are rows of one run.
+#[task(cap = 16)]
+fn reader(who: i64, fd: i64, times: i64, stream: i64, closed: i64, reused: i64) {
+    if who == 0 {
+        task_sleep(5)
+        d_send(fd, 1)
+        d_send(fd, 2)
+        d_send(stream, 10)
+        d_reuse(reused)
+        task_sleep(150)
+        d_old()
+        task_sleep(150)
+        d_send(reused, 33)
+        task_sleep(5)
+        d_send(stream, 20)
+        d_close(closed)
+        task_sleep(5)
+        d_end(stream)
+        return
+    }
+    for _ in 0..times {
+        task_readable(fd)
+        _ := Got.spawn_One(who, d_read(fd))
+    }
+}
+
+#[task(cap = 4)]
+fn other(fd: i64) {
+    task_readable(fd)
+    _ := Got.spawn_One(6, d_read(fd))
+}
+
+fn main() -> i32 {
+    both := d_pipe()
+    stream := d_pipe()
+    closed := d_pipe()
+    late := d_pipe()
+    reused := d_pipe()
+    reader_spawn(1, both, 1, 0, 0, 0)
+    reader_spawn(2, both, 1, 0, 0, 0)
+    reader_spawn(3, stream, 3, 0, 0, 0)
+    reader_spawn(4, d_file(), 1, 0, 0, 0)
+    reader_spawn(5, 999, 1, 0, 0, 0)
+    reader_spawn(7, closed, 1, 0, 0, 0)
+    reader_spawn(8, reused, 1, 0, 0, 0)
+    reader_spawn(0, both, 0, stream, closed, reused)
+    reader_run()
+    d_send(late, 42)
+    other_spawn(late)
+    other_run()
+    totals: [i64; 16] := [0; 16]
+    rows: [i64; 16] := [0; 16]
+    for g in Got.One {
+        totals[usize(g.who)] += g.value
+        rows[usize(g.who)] += 1
+    }
+    check(totals[1] + totals[2] == 3 && rows[1] == 1 && rows[2] == 1)
+    check(totals[3] == 10 + 20 - 1 && rows[3] == 3)
+    check(totals[4] == -1 && totals[5] == -2 && totals[7] == -2 && totals[6] == 42)
+    check(totals[8] == 33 && rows[8] == 1)
+    check(d_fork() == 1)
     0
 }
 """
@@ -290,6 +422,13 @@ def main() -> int:
         build(CONTROL_FLOW, exe)
         run = subprocess.run([str(exe)], input="A", capture_output=True, text=True, timeout=30)
         assert run.returncode == 0, f"task program failed: rc={run.returncode} {run.stderr}"
+        if os.name != "nt":
+            (Path(td) / "descriptors.h").write_text(DESCRIPTORS_H)
+            (Path(td) / "d.zc").write_text(DESCRIPTORS)
+            rc, _, _, _ = compile_source(DESCRIPTORS, filename=str(Path(td) / "d.zc"), out_bin=str(exe), opt="O2")
+            assert rc == 0, "compile failed"
+            run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
+            assert run.returncode == 0, f"descriptor waits: rc={run.returncode} {run.stderr}"
         build(RECEIVE, exe)
         run = subprocess.run([str(exe)], capture_output=True, text=True, timeout=30)
         assert run.returncode == 0, f"receiving program failed: rc={run.returncode} {run.stderr}"
