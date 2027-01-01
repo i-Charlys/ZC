@@ -71,7 +71,7 @@ Mêmes boucles écrites simplement dans `calcul/k.c`, `k.rs`, `go/k.go` et
 | produit de matrices (flottants) | 6 | 10 | 12 | 12 | 38 | 41 | 6 |
 | lectures à des places imprévisibles | 49 | 45 | 49 | 49 | 50 | 51 | 49 |
 | histogramme | 114 | 112 | 114 | 114 | 113 | 114 | 112 |
-| suite de Syracuse | 214 | 130 | 135 | 198 | 228 | 224 | 136 |
+| suite de Syracuse | 214 | 130 | 135 | 198 | 228 | **46** | **38** |
 
 Options : `gcc` et `clang` `-O3 -march=native`, Rust `opt-level=3
 target-cpu=native codegen-units=1` (avec contrôle : `-C overflow-checks=on`),
@@ -79,17 +79,21 @@ Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
 
 - ZC arrête le programme sur un dépassement d'entier. C, Go et Rust en release
   ne le font pas. À contrôle égal (Rust avec contrôle), ZC est devant sur la
-  somme (28 contre 69), sur Syracuse (136 contre 198) et sur les matrices avec
-  clang (6 contre 12).
+  somme (28 contre 69) et sur les matrices avec clang (6 contre 12).
 - La somme de produits était à 58 ms ; elle est vérifiée par blocs de 1024
   depuis.
-- Syracuse était à 232 ms. Le compilateur calcule maintenant jusqu'où les
-  variables peuvent aller pour que 16 tours ne débordent pas, fait un seul test
-  pour ces 16 tours, et garde le contrôle à chaque opération au-delà. Le
-  programme s'arrête au même endroit qu'avant. Reste 136 contre 130 en C clang.
-  Cela ne vaut que pour les boucles de calcul sur des entiers simples (pas de
-  tableau ni d'appel dans la boucle). Avec gcc, le C non contrôlé est lui aussi
-  à 214.
+- Syracuse était à 232 ms. Le compilateur reconnaît une boucle dont chaque
+  élément tourne un nombre de fois qui dépend des données, et en mène plusieurs
+  de front dans des vecteurs : un élément fini cède sa place au suivant. Un
+  programme qui déborde s'arrête au même endroit qu'avant : la version en
+  parallèle abandonne sans rien écrire et la boucle ordinaire refait le travail.
+  Aucun des trois autres compilateurs ne le fait sur ce code. Cela demande x86
+  avec AVX2 (81 ms sans `--march`, l'AVX2 étant détecté à l'exécution) ; sur
+  ARM la boucle reste ordinaire. La forme reconnue est étroite : des variables
+  `i64`, une boucle intérieure à nombre de tours maximal fixe, et des sommes.
+- La somme de produits reste derrière C (28 à 30 ms contre 22 à 24) : c'est le
+  prix du contrôle. Trois formes moins chères essayées à la main ne gagnent rien
+  avec gcc. Sans `--march native`, la même somme monte à 89 ms.
 - Le produit de matrices garde des contrôles avec gcc. Corrigé dans la
   [PR 9](https://github.com/i-Charlys/ZC/pull/9), pas encore dans cette branche
   (6 ms avec elle). Avec clang, 6 ms dès maintenant.

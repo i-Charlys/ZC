@@ -9,6 +9,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.block_checks import BlockPlan, plan_block_checks
+from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
     ArrayInitEntry,
@@ -803,6 +804,8 @@ class _C11Codegen:
         self._closure_defs: List[str] = []
         self._parallel_defs: List[str] = []
         self._par_loop_defs: List[str] = []
+        self._refill_id = 0
+        self._refill_preamble_done = False
         self._fn_protos: List[str] = []
         self._fn_defs: List[str] = []
 
@@ -12651,6 +12654,10 @@ class _C11Codegen:
             self._indent -= 1
             self._emit_line("}")
         else:
+            grouped = self._emit_refill_call(stmt, eff_var_ty, start_tmp, end_tmp)
+            if grouped is not None:
+                self._emit_line(f"if (!{grouped}) {{")
+                self._indent += 1
             plan = self._plan_block_checks(stmt, eff_var_ty, c_var)
             if plan is not None:
                 self._emit_for_with_block_checks(stmt, plan, frame, idx_c_ty, c_var, start_tmp, end_tmp)
@@ -12672,9 +12679,43 @@ class _C11Codegen:
                 self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
+        if not stmt.inclusive and grouped is not None:
+            self._indent -= 1
+            self._emit_line("}")
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _emit_refill_call(self, stmt: ForStmt, var_ty: Type, start_tmp: str, end_tmp: str) -> Optional[str]:
+        """Try the version of the loop that runs several items side by side; return the
+        C flag that says it did all the work, or None when the loop has no such version."""
+        if var_ty != I64_TY:
+            return None
+
+        def _local(name: str) -> Optional[str]:
+            vb = self._lookup_var(name)
+            if vb is None or vb.ty != I64_TY or vb.is_pointer_param or name == stmt.var:
+                return None
+            return vb.c_name
+
+        self._refill_id += 1
+        fn_name = f"zc_refill_{self._refill_id}"
+        loop = plan_refill_loop(stmt, fn_name, _local, lambda e: self.tc.expr_types.get(id(e)))
+        if loop is None:
+            return None
+        if not self._refill_preamble_done:
+            self._refill_preamble_done = True
+            self._par_loop_defs.append(REFILL_PREAMBLE)
+        self._par_loop_defs.append(loop.function)
+        args = [start_tmp, end_tmp]
+        args += [_local(n) for n in loop.invariants]
+        args += [f"&{_local(n)}" for n in loop.accumulators]
+        done = self._fresh_tmp("grouped")
+        self._emit_line(f"int {done} = 0;")
+        self._emit_line("#ifdef ZC_REFILL_OK")
+        self._emit_line(f"if (ZC_REFILL_OK) {done} = {fn_name}({', '.join(args)});")
+        self._emit_line("#endif")
+        return done
 
     def _plan_block_checks(self, stmt: ForStmt, var_ty: Type, c_var: str) -> Optional[BlockPlan]:
         if var_ty != I64_TY:
