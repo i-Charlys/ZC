@@ -677,6 +677,8 @@ class WhileStmt(Stmt):
     attrs: Tuple[Attr, ...] = ()
     invariants: Tuple[Expr, ...] = ()
     decreases: Optional[Expr] = None
+    # `decreases(_)`: no measure, the program traps if the loop repeats a state.
+    repeat_guard: bool = False
 
 
 @dataclass(frozen=True)

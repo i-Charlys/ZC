@@ -1,0 +1,42 @@
+import "std/io"
+import "std/time"
+
+fn kernel(out: u32[], a: const u32[], b: const u32[], k: u32) {
+    par for p in 0..out.len / 128 {
+        v: u32[128] := [..0]
+        for l in 0..128 {
+            v[l] = a[p * 128 + l] ^ b[p * 128 + l]
+        }
+        for _r in 0..256 {
+            for l in 0..128 {
+                v[l] = (v[l] *% 2654435761u32) ^ (v[l] >> 15u32)
+            }
+        }
+        for l in 0..128 {
+            out[p * 128 + l] = v[l] +% k
+        }
+    }
+}
+
+fn main() -> i32 {
+    a: u32[8388608] := [..0]
+    b: u32[8388608] := [..0]
+    out: u32[8388608] := [..0]
+    for i in 0..8388608u32 {
+        a[i] = i *% 7919u32
+        b[i] = (i *% 104729u32) ^ 1515870810u32
+    }
+    kernel(out[0..8388608], a[0..8388608], b[0..8388608], 12345u32)
+    for r in 0..9u32 {
+        t0 := now_ns()
+        kernel(out[0..8388608], a[0..8388608], b[0..8388608], 12345u32 +% r)
+        t1 := now_ns()
+        print_i64("ns", i64(t1 - t0))
+    }
+    h := 2166136261u32
+    for i in 0..8388608u32 {
+        h = (h ^ out[i]) *% 16777619u32
+    }
+    print_i64("hash", i64(h))
+    0
+}

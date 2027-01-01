@@ -1,0 +1,225 @@
+// ZC alone: same modes and output as ../c/bench.c.
+import "std/arena"
+import "std/bytes"
+import "std/env"
+import "std/fmt"
+import "std/io"
+import "std/sort"
+import "std/string"
+import "std/time"
+import "kernels"
+
+fn flush(out: &FmtBuf) {
+    switch stdout_writeln(out.data[0..out.len]) {
+        Ok(_) => {}
+        Err(_) => {}
+    }
+    fmt_reset(out)
+}
+
+fn txt(out: &FmtBuf, s: const u8[]) { _ := fmt_push_bytes(out, s) }
+fn num(out: &FmtBuf, v: u64) { _ := fmt_push_u64(out, v) }
+
+fn head(out: &FmtBuf, tag: const u8[], what: const u8[]) {
+    txt(out, "res ")
+    txt(out, tag)
+    txt(out, what)
+}
+
+fn show(out: &FmtBuf, tag: const u8[], errors: u64, codes: &Codes, t: &Top) {
+    head(out, tag, " errors ")
+    num(out, errors)
+    flush(out)
+    head(out, tag, " codes")
+    for i in 0..600 {
+        if codes.c[i] != 0u64 {
+            txt(out, " ")
+            num(out, u64(i))
+            txt(out, ":")
+            num(out, codes.c[i])
+        }
+    }
+    flush(out)
+    head(out, tag, " top")
+    for i in 0..10 {
+        txt(out, " ")
+        num(out, u64(t.lat[i]))
+        txt(out, "@")
+        num(out, t.off[i])
+    }
+    flush(out)
+}
+
+fn show_node(out: &FmtBuf, tag: const u8[], m: &Node) {
+    codes := Codes { c: [..0u64] }
+    for i in 0..600 { codes.c[i] = u64(m.codes[i]) }
+    show(out, tag, m.errors, &codes, &m.top)
+    head(out, tag, " root ")
+    _ := fmt_push_hex(out, m.b, 16)
+    flush(out)
+}
+
+// median of `v` nanoseconds, printed in ms with `digits` decimals
+fn report(out: &FmtBuf, name: const u8[], v: u64[], digits: i64) {
+    sort_u64(v)
+    ns := v[v.len / 2]
+    txt(out, "time ")
+    txt(out, name)
+    txt(out, " ")
+    num(out, ns / 1000000u64)
+    txt(out, ".")
+    rest := ns % 1000000u64
+    scale := 100000u64
+    for _d in 0..digits {
+        num(out, rest / scale % 10u64)
+        scale /= 10u64
+    }
+    flush(out)
+}
+
+fn path_arg(i: i32, dst: u8[]) -> i64 {
+    switch arg_copy(i, dst) {
+        Ok(n) => i64(n)
+        Err(_) => 0
+    }
+}
+
+fn number_arg(i: i32) -> i64 {
+    buf := [0u8; 32]
+    n := path_arg(i, buf[0..32])
+    switch str_parse_i64(buf[0..n]) {
+        Ok(v) => v
+        Err(_) => 0
+    }
+}
+
+// fresh zeroed memory, never given back
+fn pages(arena: BootArena, bytes: u64) -> *u8 ! i32 { arena_carve_ptr(arena, bytes, 64u64) }
+
+fn run() -> i32 ! i32 {
+    mode_buf := [0u8; 32]
+    mode := mode_buf[0..path_arg(1, mode_buf[0..32])]
+    a_buf := [0u8; 512]
+    b_buf := [0u8; 512]
+    a := bytes_map(a_buf[0..path_arg(2, a_buf[0..512])])?
+    chunks := (a.len + 65535) / 65536
+    leaves_n := 1
+    for _bit in 0..32 {
+        if leaves_n >= chunks => stop
+        leaves_n *= 2
+    }
+
+    arena := arena_reserve(1u64 << 30u64)?
+    per_n := u64(chunks)
+    counts_p := pages(arena, per_n * 8u64)?
+    codes_p := pages(arena, 128u64 * u64(sizeof(Codes)))?
+    top_p := pages(arena, per_n * u64(sizeof(Top)))?
+    diff_p := pages(arena, 512u64 * 8u64)?
+    half := u64(leaves_n) * u64(sizeof(Node))
+    x_p := pages(arena, 2u64 * half)?
+    y_p := pages(arena, 2u64 * half)?
+    counts: u64[] := raw { raw_slice(counts_p, chunks) }
+    per_codes: Codes[] := raw { raw_slice(codes_p, 128) }
+    per_top: Top[] := raw { raw_slice(top_p, chunks) }
+    per_diff: i64[] := raw { raw_slice(diff_p, 512) }
+    x: Node[] := raw { raw_slice(x_p, 2 * leaves_n) }
+    y: Node[] := raw { raw_slice(y_p, 2 * leaves_n) }
+    x_leaves: Node[] := raw { raw_slice(ptr_add(x_p, i64(half)), leaves_n) }
+
+    if str_eq(mode, "cold-count") {
+        print_i64(c"count", i64(q_count(a, counts)))
+        return Ok(0i32)
+    }
+    if str_eq(mode, "cold-tree") {
+        build(x, x_leaves, a, chunks)
+        print_i64(c"errors", i64(x[1].errors))
+        return Ok(0i32)
+    }
+    b := bytes_map(b_buf[0..path_arg(3, b_buf[0..512])])?
+    warm := 0u64
+    for i in 0..a.len / 4096 { warm += u64(a[i * 4096]) + u64(b[i * 4096]) }
+    out := fmt_new()
+    if warm == 1u64 { flush(&out) }
+
+    if str_eq(mode, "scan") {
+        v0 := [0u64; 7]
+        v1 := [0u64; 7]
+        v2 := [0u64; 7]
+        v3 := [0u64; 7]
+        errors := 0u64
+        at := 0
+        codes := Codes { c: [..0u64] }
+        top := Top { lat: [..0u32], off: [..0u64] }
+        for k in 0..7 {
+            t0 := now_ns()
+            errors = q_count(a, counts)
+            t1 := now_ns()
+            codes = Codes { c: [..0u64] }
+            q_codes(a, per_codes, chunks, &codes)
+            t2 := now_ns()
+            top = q_top(a, per_top)
+            t3 := now_ns()
+            at = q_diff(a, b, per_diff)
+            t4 := now_ns()
+            v0[k] = t1 - t0
+            v1[k] = t2 - t1
+            v2[k] = t3 - t2
+            v3[k] = t4 - t3
+        }
+        show(&out, "old", errors, &codes, &top)
+        txt(&out, "res diff ")
+        num(&out, u64(at))
+        flush(&out)
+        codes = Codes { c: [..0u64] }
+        q_codes(b, per_codes, chunks, &codes)
+        top = q_top(b, per_top)
+        show(&out, "new", q_count(b, counts), &codes, &top)
+        report(&out, "count", v0[0..7], 3)
+        report(&out, "codes", v1[0..7], 3)
+        report(&out, "top", v2[0..7], 3)
+        report(&out, "diff", v3[0..7], 3)
+    } else if str_eq(mode, "tree") {
+        pos := number_arg(4)
+        threads := number_arg(5)
+        bv := [0u64; 5]
+        uv := [0u64; 101]
+        dv := [0u64; 101]
+        for k in 0..5 {
+            t0 := now_ns()
+            if threads == 1 { build_one_core(x, a, chunks) } else { build(x, x_leaves, a, chunks) }
+            bv[k] = now_ns() - t0
+        }
+        for i in 0..y.len { y[i] = x[i] }
+        for k in 0..101 {
+            update(y, a, chunks, pos)
+            t0 := now_ns()
+            update(y, b, chunks, pos)
+            uv[k] = now_ns() - t0
+        }
+        at := 0
+        for k in 0..101 {
+            t0 := now_ns()
+            at = diff(x, y, a, b)
+            dv[k] = now_ns() - t0
+        }
+        show_node(&out, "old", &x[1])
+        show_node(&out, "new", &y[1])
+        txt(&out, "res diff ")
+        num(&out, u64(at))
+        flush(&out)
+        report(&out, "build", bv[0..5], 3)
+        report(&out, "update", uv[0..101], 4)
+        report(&out, "diff", dv[0..101], 4)
+        txt(&out, "mem tree_MB ")
+        num(&out, 2u64 * half / 1000000u64)
+        flush(&out)
+    }
+    Ok(0i32)
+}
+
+fn main() -> i32 {
+    switch run() {
+        Ok(rc) => rc
+        Err(e) => e
+    }
+}

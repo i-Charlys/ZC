@@ -581,6 +581,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         good="phase Cull writes(Entities.Alive.hp) transitions(Entities: Alive -> Dead) {\n  Entities.move_state(h, Alive -> Dead, 0.0)\n}",
         fix="Declare `transitions(Table: Src -> Dst)` on the phase, verify all table/state/column names in `incremental view`, and check `run_phases(...)` arguments.",
     ),
+    ErrorExplanation(
+        code="E5405",
+        title="Cycle of table states with no wall",
+        category="Relational & Phases",
+        cause="`run_until_idle(...)` found states that phases move rows around without any of them reaching the outside (a C call, I/O, a wait) on every run, so the program could spin forever with nothing to show.",
+        bad="phase Go transitions(T: A -> B) { ... }\nphase Back transitions(T: B -> A) { ... }\nrun_until_idle(Go, Back)",
+        good="phase Back transitions(T: B -> A) {\n  for t in T.B { present(); T.move_state(t.handle(), B -> A) }\n}\nrun_until_idle(Go, Back)",
+        fix="Show, write, read or wait in one phase of the cycle, unconditionally. To compute without the outside world, use a bounded `for`.",
+    ),
     # ------------------------------------------------------------------
     # E55xx: Polyglot Verified ABI Bridge (`zc bridge`)
     # ------------------------------------------------------------------

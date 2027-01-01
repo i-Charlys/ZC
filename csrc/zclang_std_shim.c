@@ -145,6 +145,7 @@ int64_t zc_std_mmap_read(void *h, uint64_t offset, uint8_t *dst, int64_t dst_len
 int64_t zc_std_mmap_write(void *h, uint64_t offset, const uint8_t *src, int64_t src_len);
 int32_t zc_std_mmap_sync(void *h);
 void zc_std_mmap_close(void *h);
+const uint8_t *zc_std_mmap_static(const uint8_t *path, int64_t path_len, int64_t *out_len, int32_t *out_err);
 void *zc_std_vvec_open(uint64_t reserve_bytes, uint64_t commit_gran, int32_t *out_err);
 bool zc_std_vvec_is_valid(void *h);
 int32_t zc_std_vvec_push_u64(void *h, uint64_t v);
@@ -2166,6 +2167,28 @@ static void zc_mmap_release_slot(int idx) {
     }
 }
 
+/* Maps `path` read-only until the process ends, so a view of it never dangles. */
+const uint8_t *zc_std_mmap_static(const uint8_t *path, int64_t path_len, int64_t *out_len, int32_t *out_err) {
+    char path_buf[1024];
+    ZcMappedFile mf;
+    int32_t rc = zc_std_copy_cpath(path, path_len, path_buf);
+    *out_len = 0;
+    if (rc == 0) {
+        rc = (int32_t)zc_mmap_open_ro(&mf, path_buf);
+    }
+    *out_err = rc;
+    if (rc != 0) {
+        return NULL;
+    }
+    if ((uint64_t)mf.len > (uint64_t)UINT32_MAX) { /* slice lengths are 32-bit */
+        (void)zc_mmap_close(&mf);
+        *out_err = -27; /* -EFBIG */
+        return NULL;
+    }
+    *out_len = (int64_t)mf.len;
+    return (const uint8_t *)mf.base;
+}
+
 void *zc_std_mmap_open_ro(const uint8_t *path, int64_t path_len, int32_t *out_err) {
     if (out_err != NULL) {
         *out_err = 0;
@@ -2413,6 +2436,12 @@ void *zc_std_mmap_open_ro(const uint8_t *path, int64_t path_len, int32_t *out_er
 void *zc_std_mmap_open_rw(const uint8_t *path, int64_t path_len, uint64_t size_bytes, int32_t *out_err) {
     (void)path; (void)path_len; (void)size_bytes;
     if (out_err != NULL) { *out_err = -38; }
+    return NULL;
+}
+const uint8_t *zc_std_mmap_static(const uint8_t *path, int64_t path_len, int64_t *out_len, int32_t *out_err) {
+    (void)path; (void)path_len;
+    *out_len = 0;
+    *out_err = -38;
     return NULL;
 }
 bool zc_std_mmap_is_valid(void *h) { (void)h; return false; }

@@ -86,6 +86,7 @@ from zclang.errors import (
     SourceSpan,
     ZcError,
 )
+from zclang.phase_cycle import with_phase_fns
 from zclang.typesys import (
     FixedArrayTy,
     PtrTy,
@@ -2963,7 +2964,9 @@ class _ContractVerifier:
         if limits is None:
             return []
         if expr.op == ">>":
-            return [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(limits[1] >> min(k, 128)))]
+            if k >= limits[1].bit_length():
+                return []  # a shift by the width or more is not a division
+            k = 1 << k
         out = [_Ineq.ge(value, _Aff.zero()), _Ineq.le(value, _Aff.lit(limits[1] // k))]
         if left is not None:
             out.append(_Ineq.le(value.scale(k), left))
@@ -4984,6 +4987,7 @@ def verify_contracts(
     strict: bool = False,
 ) -> ContractVerificationReport:
     """Run Wall 4 static Farkas + Chvátal-Gomory contract verification pass."""
+    prog = with_phase_fns(prog, tc)
     return _ContractVerifier(prog, tc, strict=strict).verify_all()
 
 
