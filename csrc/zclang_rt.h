@@ -1783,6 +1783,36 @@ static inline int32_t zc_rt_i32_mul_chk(int32_t a, int32_t b) {
     return (int32_t)s;
 }
 
+/* Unsigned `/` and `%` wrap nothing, but a zero divisor is C undefined behaviour: trap like signed.
+ * A constant divisor folds the test away, so magic-number division is unchanged. */
+static inline uint32_t zc_rt_u32_div_chk(uint32_t a, uint32_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned division by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a / b;
+}
+
+static inline uint32_t zc_rt_u32_rem_chk(uint32_t a, uint32_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned remainder by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a % b;
+}
+
+static inline uint64_t zc_rt_u64_div_chk(uint64_t a, uint64_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned division by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a / b;
+}
+
+static inline uint64_t zc_rt_u64_rem_chk(uint64_t a, uint64_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned remainder by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a % b;
+}
+
 static inline int32_t zc_rt_i32_div_chk(int32_t a, int32_t b) {
     if (ZC_RT_UNLIKELY(b == 0)) {
         zc_rt_trap("signed i32 division by zero", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);

@@ -12916,6 +12916,11 @@ class _C11Codegen:
                     return self._normalize_int_c(f"({pl} >> {pr})", res_ty)
                 if op in ("+", "-", "*", "/", "%", "&", "|", "^"):
                     if not signed:
+                        if op in ("/", "%"):
+                            fn = "div" if op == "/" else "rem"
+                            bw = 32 if width <= 32 else 64
+                            base = f"(({c_ty})zc_rt_u{bw}_{fn}_chk((uint{bw}_t){pl}, (uint{bw}_t){pr}))"
+                            return self._normalize_int_c(base, res_ty)
                         if width <= 32:
                             base = f"(({c_ty})((uint32_t){pl} {op} (uint32_t){pr}))"
                         else:
