@@ -34,6 +34,12 @@ struct Sim {
     uint64_t disturb; /* CPU rows are this much slower while the device works */
     uint64_t small;   /* percent: device rows cost this much in runs under 1/8 of the loop */
     uint64_t loop_rows;
+    uint64_t cold_ps;   /* extra per row the first time a run is this large */
+    uint64_t warm_rows;
+    bool trying;        /* the run in flight is a trial */
+    bool drag;          /* a trial slows the CPU by 1.3 and the device by 1.4 */
+    bool wrong;         /* the device computes other bits */
+    uint64_t real_rows; /* rows the device ran for real */
     uint64_t submits;
     /* the one submission in flight */
     uint64_t ticket, ready_ps, first, count;
@@ -55,12 +61,18 @@ static void cpu_rows(void *ctx, uint64_t first, uint64_t count) {
     for (uint64_t i = first; i < first + count; ++i) {
         k->out[i] += value(k->id, i); /* a row done twice shows */
     }
-    uint64_t slow = k->sim->ticket != 0u && k->sim->disturb != 0u ? k->sim->disturb : 1u;
-    k->sim->now_ps += count * k->cpu_ps * slow;
+    Sim *s = k->sim;
+    uint64_t ps = count * k->cpu_ps;
+    if (s->ticket != 0u && !s->trying && s->disturb != 0u) {
+        ps *= s->disturb;
+    }
+    if (s->ticket != 0u && s->trying && s->drag) {
+        ps = ps * 13u / 10u;
+    }
+    s->now_ps += ps;
 }
 
-static uint64_t dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
-    Sim *s = ctx;
+static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count, bool trying) {
     if (s->refuse || s->ticket != 0u) {
         return 0u;
     }
@@ -69,39 +81,80 @@ static uint64_t dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t c
     s->group = group;
     s->first = first;
     s->count = count;
+    s->trying = trying;
     uint64_t percent = s->small != 0u && count < s->loop_rows / 8u ? s->small : 100u;
-    s->ready_ps = s->now_ps + s->launch_ps + count * (k->move_ps + k->dev_ps) * percent / 100u;
+    uint64_t run = count * (k->move_ps + k->dev_ps) * percent / 100u;
+    if (trying && s->drag) {
+        run = run * 14u / 10u;
+    }
+    s->ready_ps = s->now_ps + s->launch_ps + run;
+    if (count > s->warm_rows + s->warm_rows / 8u) {
+        s->ready_ps += count * s->cold_ps;
+        s->warm_rows = count;
+    }
     s->ticket = ++s->submits;
     return s->ticket;
 }
 
-/* Polling is what makes time pass while the host has nothing else to do. */
+static uint64_t dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
+    return dev_send(ctx, group, first, count, false);
+}
+
+static uint64_t dev_try_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
+    return dev_send(ctx, group, first, count, true);
+}
+
+/* Each poll lets a little time pass, as a busy wait would. */
 static bool dev_done(void *ctx, uint64_t ticket) {
     Sim *s = ctx;
     assert(s->ticket == ticket);
     if (s->now_ps >= s->ready_ps) {
         return true;
     }
-    s->now_ps = s->ready_ps;
+    uint64_t left = s->ready_ps - s->now_ps;
+    s->now_ps += left < 2000000u ? left : 2000000u;
     return false;
 }
 
-static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint64_t *compute_ns) {
-    Sim *s = ctx;
+static void dev_finish(Sim *s, uint64_t ticket) {
     assert(s->ticket == ticket);
     s->ticket = 0u;
     if (s->now_ps < s->ready_ps) {
         s->now_ps = s->ready_ps;
     }
+    s->now_ps += s->count * s->kernel[s->group].back_ps;
+}
+
+static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint64_t *compute_ns) {
+    Sim *s = ctx;
+    assert(!s->trying);
+    dev_finish(s, ticket);
     if (s->fail) {
         return false;
     }
     for (uint64_t i = s->first; i < s->first + s->count; ++i) {
-        s->kernel[s->group].out[i] += value(s->group, i);
+        s->kernel[s->group].out[i] += value(s->group, i) + (s->wrong ? 1u : 0u);
     }
-    s->now_ps += s->count * s->kernel[s->group].back_ps;
+    s->real_rows += s->count;
     *transfer_ns = 0u;
     *compute_ns = 0u;
+    return true;
+}
+
+/* A trial writes nothing: it says whether the CPU's rows match. */
+static bool dev_try_collect(void *ctx, uint64_t ticket, bool *same) {
+    Sim *s = ctx;
+    assert(s->trying);
+    dev_finish(s, ticket);
+    if (s->fail) {
+        return false;
+    }
+    *same = true;
+    for (uint64_t i = s->first; i < s->first + s->count; ++i) {
+        if (s->kernel[s->group].out[i] != value(s->group, i) + (s->wrong ? 1u : 0u)) {
+            *same = false;
+        }
+    }
     return true;
 }
 
@@ -171,7 +224,7 @@ static void run_init(Run *r, const Scenario *sc) {
     memset(r, 0, sizeof(*r));
     r->sc = sc;
     r->sim = sim_new(sc);
-    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect};
+    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect, dev_try_submit, dev_try_collect};
     r->split.device = &r->device;
     r->split.now_ns = sim_now;
     r->split.clock_ctx = r->sim;
@@ -225,7 +278,7 @@ int main(void) {
         const Scenario *sc = &SCENARIOS[i];
         Run r;
         run_init(&r, sc);
-        settle(&r, 40);
+        settle(&r, 70); /* past the first retry of the losing ways */
         uint64_t got = 0u; /* the cut moves a little around the balance point */
         for (int t = 0; t < 32; ++t) {
             got += run_wave(&r);
@@ -286,7 +339,7 @@ int main(void) {
         Run r;
         run_init(&r, &sc);
         r.sim->disturb = 4u;
-        settle(&r, 40);
+        settle(&r, 70);
         uint64_t sum = 0u;
         for (int t = 0; t < 32; ++t) {
             sum += run_wave(&r);
@@ -298,51 +351,22 @@ int main(void) {
         free(r.sim);
     }
 
-    /* Loop times measured on two real machines (ms for the whole loop: CPU,
-     * then device with its copies). The very first call must already end on the
-     * faster side, and stay there although splitting goes badly on the first. */
+    /* Loop times measured on real machines, in ms for the whole loop: CPU, then
+     * device with its copies, then both at once (slower than the model says).
+     * Measuring is free, the faster side is reached within a few calls, and the
+     * device is not used again where it loses. */
     {
         static const Scenario REAL[] = {
-            /* Apple M1: 31 on the CPU, 24 on the card */
-            {"M1, first call and after", 1, {100000}, {310000}, {40000}, {100000}, {97000}, 500000000},
-            /* i7-12700K and Arc A380: 11 on the CPU, 22 to 25 on the card */
+            /* Apple M1: CPU 31, card 24 */
+            {"M1, first measures", 1, {100000}, {310000}, {40000}, {100000}, {97000}, 500000000},
+            /* i7-12700K and Arc A380: CPU 11, card 22 to 25 */
             {"i7 and Arc A380", 1, {100000}, {110000}, {40000}, {160000}, {30000}, 200000000},
-        };
-        for (size_t i = 0u; i < 2u; ++i) {
-            const Scenario *sc = &REAL[i];
-            uint64_t cpu = model_ps(sc, 0, 0u);
-            uint64_t dev = model_ps(sc, 0, sc->rows[0]);
-            Run r;
-            run_init(&r, sc);
-            r.sim->disturb = 3u; /* both at once does badly, as on the M1 */
-            uint64_t first = run_wave(&r);
-            uint64_t rest = r.work[0].hi - r.work[0].lo;
-            assert(r.work[0].device_rows == (dev < cpu ? rest : 0u));
-            uint64_t later = 0u;
-            for (int t = 0; t < 256; ++t) {
-                later += run_wave(&r);
-            }
-            later /= 256u;
-            printf("%-26s CPU %llu, card %llu, first call %llu, then %llu on average\n", sc->name,
-                   (unsigned long long)(cpu / 1000000u), (unsigned long long)(dev / 1000000u),
-                   (unsigned long long)(first / 1000000u), (unsigned long long)(later / 1000000u));
-            uint64_t faster = dev < cpu ? dev : cpu;
-            assert(later <= faster + faster / 20u);
-            free(r.sim);
-        }
-    }
-
-    /* Later measures on the same machines: splitting is worse than the faster
-     * side alone, and on the M1 the probes make the card look slower than it is,
-     * so that only a whole call on the card shows its worth. */
-    {
-        static const Scenario REAL[] = {
-            /* CPU 28.8, card 23.8, both 28 */
+            /* M1 again: CPU 28.8, card 23.8, the small runs look slow */
             {"M1, card looks slow", 1, {100000}, {288000}, {40000}, {100000}, {98000}, 500000000},
-            /* CPU 11, card 23, both 13.4 */
-            {"i7 and Arc, both tempting", 1, {100000}, {110000}, {40000}, {160000}, {30000}, 200000000},
+            /* M1: the first send of a size takes 40, the next ones 24, CPU 29 */
+            {"M1, first send cold", 1, {100000}, {290000}, {40000}, {100000}, {95000}, 500000000},
         };
-        for (size_t i = 0u; i < 2u; ++i) {
+        for (size_t i = 0u; i < sizeof(REAL) / sizeof(REAL[0]); ++i) {
             const Scenario *sc = &REAL[i];
             uint64_t cpu = model_ps(sc, 0, 0u);
             uint64_t dev = model_ps(sc, 0, sc->rows[0]);
@@ -350,26 +374,63 @@ int main(void) {
             Run r;
             run_init(&r, sc);
             r.sim->disturb = 3u;
-            r.sim->small = i == 0u ? 160u : 100u;
+            r.sim->drag = true;
+            r.sim->small = i == 2u ? 160u : 100u;
             r.sim->loop_rows = sc->rows[0];
-            settle(&r, 4); /* one call for each way worth timing */
+            r.sim->cold_ps = i == 3u ? 160000u : 0u;
+            uint64_t first = run_wave(&r);
+            assert(r.sim->real_rows == 0u && first <= cpu + cpu / 3u); /* free: a trial only drags */
+            settle(&r, 19); /* two real calls for each way worth timing */
             uint64_t sum = 0u;
-            unsigned used = 0u;
-            for (int t = 0; t < 48; ++t) { /* calls 5 to 52: no retry, no new measure */
+            int strays = 0;
+            for (int t = 0; t < 40; ++t) { /* no retry in this window */
                 sum += run_wave(&r);
-                used += r.work[0].device_rows == r.work[0].hi - r.work[0].lo;
-                assert(r.work[0].device_rows == (dev < cpu ? r.work[0].hi - r.work[0].lo : 0u));
+                strays += r.work[0].device_rows != (dev < cpu ? sc->rows[0] : 0u);
             }
-            printf("%-26s CPU %llu, card %llu, calls 5 to 52 %llu, whole on the card %u/48\n", sc->name,
-                   (unsigned long long)(cpu / 1000000u), (unsigned long long)(dev / 1000000u),
-                   (unsigned long long)(sum / 48u / 1000000u), used);
+            assert(strays <= 2); /* at most one late two-call trial of both */
             uint64_t long_run = 0u;
             for (int t = 0; t < 1024; ++t) { /* retries and new measures included */
                 long_run += run_wave(&r);
             }
+            printf("%-26s CPU %llu, card %llu, first call %llu, then %llu, over 1024 calls %llu\n", sc->name,
+                   (unsigned long long)(cpu / 1000000u), (unsigned long long)(dev / 1000000u),
+                   (unsigned long long)(first / 1000000u), (unsigned long long)(sum / 40u / 1000000u),
+                   (unsigned long long)(long_run / 1024u / 1000000u));
+            assert(sum / 40u <= faster + faster / 12u);
             assert(long_run / 1024u <= faster + faster / 25u);
             free(r.sim);
         }
+    }
+
+    /* A device that computes other bits is found by the trial and never used. */
+    {
+        Run r;
+        run_init(&r, &SCENARIOS[0]);
+        r.sim->wrong = true;
+        settle(&r, 300);
+        assert(r.sim->real_rows == 0u && r.group[0].banned == 1u && r.sim->submits == 1u);
+        free(r.sim);
+    }
+
+    /* Without trials the probes are real rows, measured with the CPU idle. */
+    for (size_t i = 0u; i < 4u; ++i) {
+        const Scenario *sc = &SCENARIOS[i];
+        Run r;
+        run_init(&r, sc);
+        r.device.try_submit = NULL;
+        r.device.try_collect = NULL;
+        settle(&r, 70);
+        uint64_t got = 0u;
+        for (int t = 0; t < 32; ++t) {
+            got += run_wave(&r);
+        }
+        int g;
+        uint64_t k, best;
+        best_fixed(sc, &g, &k, &best);
+        printf("real probes, %-28s %llu against %llu at best\n", sc->name,
+               (unsigned long long)(got / 32u / 1000000u), (unsigned long long)(best / 1000000u));
+        assert(got / 32u <= best + best / 12u);
+        free(r.sim);
     }
 
     /* A refusing or failing device changes the time, never the rows. */
