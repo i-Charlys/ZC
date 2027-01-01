@@ -485,6 +485,39 @@ static inline void zc_table_mark_dirty(
     }
 }
 
+/* The same as marking dense rows `0 .. n-1` one by one, a word at a time. */
+static inline void zc_table_mark_dirty_range(
+    ZcStateTable *tbl,
+    uint32_t state,
+    uint32_t col,
+    uint32_t n
+) {
+    uint64_t *words;
+    uint32_t added = 0u;
+
+    if (tbl == NULL || state >= tbl->num_states || col >= tbl->num_cols || n == 0u) {
+        return;
+    }
+    if (n > tbl->max_rows) {
+        n = tbl->max_rows;
+    }
+    words = zc_table_dirty_bits_ptr(tbl, state, col);
+    for (uint32_t w = 0u; w * 64u < n; ++w) {
+        uint32_t left = n - w * 64u;
+        uint64_t want = left >= 64u ? ~UINT64_C(0) : (UINT64_C(1) << left) - UINT64_C(1);
+        uint64_t x = want & ~words[w];
+        if (x == 0u) {
+            continue;
+        }
+        words[w] |= x;
+        x -= (x >> 1u) & UINT64_C(0x5555555555555555);
+        x = (x & UINT64_C(0x3333333333333333)) + ((x >> 2u) & UINT64_C(0x3333333333333333));
+        x = (x + (x >> 4u)) & UINT64_C(0x0f0f0f0f0f0f0f0f);
+        added += (uint32_t)((x * UINT64_C(0x0101010101010101)) >> 56u);
+    }
+    tbl->states[state].dirty_count[col] += added;
+}
+
 static inline void zc_table_unmark_dirty(
     ZcStateTable *tbl,
     uint32_t state,

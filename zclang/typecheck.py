@@ -12714,7 +12714,9 @@ class TypeChecker:
                 table, src, _dst = pinfo.transitions[0]
                 waits.append((table, src))
                 tables.update(t for t, _s, _d in pinfo.transitions)
-                wall = is_wall(pinfo.ast_node, self.call_targets, fn_defs, _extern_capability) or any(
+                wall = is_wall(
+                    pinfo.ast_node, self.call_targets, fn_defs, _extern_capability, self.table_move_state_calls
+                ) or any(
                     a.name == "may_not_end" for a in pinfo.ast_node.attrs
                 )
                 walls.append(wall)

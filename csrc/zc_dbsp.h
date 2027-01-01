@@ -856,6 +856,18 @@ static inline int zc_dbsp_group_sum_apply_one(
     return ZC_DBSP_ERR_FULL;
 }
 
+/* A view without `group_by` holds one group: replace it by totals computed
+ * from scratch. */
+static inline void zc_dbsp_group_sum_set_only(ZcDbspGroupSum *gs, uint64_t group_key, int64_t sum, int64_t count) {
+    ZcDbspGroupAggEntry *e = &gs->entries[(uint32_t)(zc_dbsp_hash64(group_key) & (uint64_t)gs->mask)];
+    bool live = count != 0 || sum != 0;
+    e->group_key = live ? group_key : 0u;
+    e->sum = sum;
+    e->count = count;
+    e->state = live ? ZC_ZSET_OCCUPIED : ZC_ZSET_EMPTY;
+    gs->active_groups = live ? 1u : 0u;
+}
+
 static inline int zc_dbsp_group_sum_step(
     ZcDbspGroupSum *gs,
     const ZcDbspGroupDelta *deltas,
