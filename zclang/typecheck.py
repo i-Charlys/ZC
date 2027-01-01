@@ -2762,6 +2762,8 @@ class TypeChecker:
             self._branch_guards = saved_guards
             self._scopes = []
 
+    _binop_synth_memo: Optional[Dict[int, Type]] = None
+
     def _record_expr(self, expr: Expr, ty: Type) -> Type:
         self.expr_types[id(expr)] = ty
         return ty
@@ -4788,6 +4790,25 @@ class TypeChecker:
         return actual
 
     def _synth_expr(self, expr: Expr) -> Type:
+        # A binary operator synthesizes an operand once to see whether it is a SIMD vector,
+        # then again to unify the pair. Without a memo that doubles the work at every level of
+        # `a + b + c + ...` (25 terms took minutes). The memo lives for one outermost
+        # expression only, so the scope it was filled in cannot have changed.
+        if type(expr) is not BinExpr:
+            return self._synth_expr_uncached(expr)
+        memo = self._binop_synth_memo
+        if memo is None:
+            self._binop_synth_memo = {}
+            try:
+                return self._synth_expr_uncached(expr)
+            finally:
+                self._binop_synth_memo = None
+        ty = memo.get(id(expr))
+        if ty is None:
+            ty = memo[id(expr)] = self._synth_expr_uncached(expr)
+        return ty
+
+    def _synth_expr_uncached(self, expr: Expr) -> Type:
         if isinstance(expr, HoleExpr):
             return self._handle_hole_expr(expr, None)
 
