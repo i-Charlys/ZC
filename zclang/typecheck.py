@@ -7308,6 +7308,12 @@ class TypeChecker:
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="abs")
                 return self._record_expr(expr, rty)
 
+            if name == "raw_slice" and name not in self.fns:
+                return self._synth_raw_slice(expr)
+
+            if name == "span_computed" and name not in self.fns:
+                return self._synth_span_computed(expr)
+
             if name in ("raw_read", "raw_write", "ptr_add"):
                 if self._raw_depth <= 0:
                     raise ZcError.single(
@@ -10303,6 +10309,63 @@ class TypeChecker:
             reduce_op=reduce_op,
             reduce_ty=reduce_ty,
         )
+
+    def _synth_raw_slice(self, expr: CallExpr) -> Type:
+        """`raw_slice(ptr, len)`: the slice over memory the program vouches for, in `raw {}` only."""
+        if self._raw_depth <= 0:
+            raise ZcError.single(
+                code="E2008",
+                message="`raw_slice(...)` is only allowed inside a `raw { ... }` block",
+                span=expr.span,
+                hint="wrap `raw_slice(...)` in `raw { ... }`",
+            )
+        if len(expr.args) != 2:
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` expects 2 arguments (ptr, len), found {len(expr.args)}",
+                span=expr.span,
+            )
+        pty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+        if not isinstance(pty, PtrTy) or is_unit_or_void(pty.elem):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` requires a typed raw pointer `*T` (`T != void`), found `{pty.pretty()}`",
+                span=expr.args[0].span,
+            )
+        nty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[1]))
+        if not is_int_type(nty):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` length must be integer, found `{nty.pretty()}`",
+                span=expr.args[1].span,
+            )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="raw_slice")
+        return self._record_expr(expr, SliceTy(pty.elem, is_mut=not pty.is_const))
+
+    def _synth_span_computed(self, expr: CallExpr) -> Type:
+        """`span_computed(len, rule, src)` from std/span: `rule` fills a block when first read."""
+        rule = expr.args[1] if len(expr.args) == 3 else None
+        info = self.fns.get(rule.name) if isinstance(rule, IdentExpr) else None
+        want = (SliceTy(PrimTy("u8"), is_mut=True), PrimTy("u64"), SliceTy(PrimTy("u8"), is_mut=False))
+        if (
+            info is None
+            or tuple(p.ty for p in info.params) != want
+            or not is_unit_or_void(info.return_type)
+            or not any(a.name == "caps" and not a.args for a in info.ast_node.attrs)
+        ):
+            raise ZcError.single(
+                code="E2001",
+                message="`span_computed(len, rule, src)` needs a named `#[caps()] fn rule(out: u8[], at: u64, src: const u8[])`",
+                span=expr.span,
+            )
+        if "zc_span_data" not in self.extern_fns:
+            raise ZcError.single(code="E2001", message='`span_computed` needs `import "std/span"`', span=expr.span)
+        self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], PrimTy("u64")))
+        # Typed like any function value, so the capability walk follows into the rule.
+        self._with_extern_arg(False, lambda: self._synth_expr(rule))
+        self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], want[2]))
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="span_computed")
+        return self._record_expr(expr, OpaqueTy("Span"))
 
     def _check_deterministic_fns(self) -> None:
         """Enforce `#[caps(...)]` (`E5302`) and `#[deterministic]` (`E5301`) across all callees.

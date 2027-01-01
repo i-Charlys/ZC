@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
@@ -795,6 +795,7 @@ class _C11Codegen:
         self._closure_defs: List[str] = []
         self._parallel_defs: List[str] = []
         self._par_loop_defs: List[str] = []
+        self._span_rules: Dict[str, List[str]] = {}
         self._fn_protos: List[str] = []
         self._fn_defs: List[str] = []
 
@@ -964,11 +965,19 @@ class _C11Codegen:
         # non-parallel-reachable function are distinct single-invocation C functions (race-free).
         return self._parallel_depth == 1
 
+    def _value_args(self, e: CallExpr) -> Sequence[Expr]:
+        """Arguments evaluated as values: the rule of `span_computed` is a plain C pointer."""
+        ct = self.tc.call_targets.get(id(e))
+        if ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
+            return (e.args[0], e.args[2])
+        return e.args
+
     def _compute_program_call_flags(self) -> None:
         """Compute transitive parallel-reachable, recursive, and first-class function sets."""
         call_graph: Dict[str, Set[str]] = {fn: set() for fn in self.tc.fns}
         direct_par_callees: Set[str] = set()
         first_class: Set[str] = set()
+        self._span_rule_fns: Set[str] = set()
 
         def _walk_e(fn_name: str, e: Expr, in_par: bool) -> None:
             if isinstance(e, IdentExpr):
@@ -988,9 +997,13 @@ class _C11Codegen:
                     call_graph[fn_name].add(ct.name)
                     if in_par:
                         direct_par_callees.add(ct.name)
+                elif ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
+                    direct_par_callees.add(e.args[1].name)
+                    self._span_rule_fns.add(e.args[1].name)
+                    call_graph[fn_name].add(e.args[1].name)
                 elif not isinstance(e.callee, IdentExpr):
                     _walk_e(fn_name, e.callee, in_par)
-                for a in e.args:
+                for a in self._value_args(e):
                     _walk_e(fn_name, a, in_par)
             elif isinstance(e, Block):
                 for st in e.stmts:
@@ -1162,7 +1175,7 @@ class _C11Codegen:
                 elif not isinstance(e.callee, IdentExpr):
                     if _expr_uses_env(e.callee):
                         return True
-                return any(_expr_uses_env(a) for a in e.args)
+                return any(_expr_uses_env(a) for a in self._value_args(e))
             if isinstance(e, MatchExpr):
                 scrut_ty = self.tc.type_of(e.scrutinee)
                 if isinstance(scrut_ty, EnumTy) and scrut_ty.name in self.fbip_enums:
@@ -2874,6 +2887,8 @@ class _C11Codegen:
         """Return True iff pointer/array param `pidx` of `fn_name` is statically disjoint from every other pointer/array param."""
         if fn_name in self._first_class_fns or fn_name == "main" or fn_name in self._exported_fns:
             return False
+        if fn_name in self._span_rule_fns:
+            return False
         finfo = self.tc.fns.get(fn_name)
         if finfo is None:
             return False
@@ -3492,6 +3507,12 @@ class _C11Codegen:
 
         if self._apa_helpers_needed:
             lines.extend(emit_apa_c11_helpers(frozenset(self._apa_helpers_needed)))
+
+        if self._span_rules:
+            lines.append("extern void *zc_span_lazy(uint64_t, void (*)(uint8_t *, uint32_t, uint64_t, const uint8_t *, uint32_t), const uint8_t *, uint32_t);")
+            for tramp_lines in self._span_rules.values():
+                lines.extend(tramp_lines)
+            lines.append("")
 
         lines.extend(self._fn_defs)
         lines.append("")
@@ -16977,6 +16998,30 @@ class _C11Codegen:
         )
         return "0u"
 
+    def _emit_span_computed(self, expr: CallExpr) -> str:
+        rule = expr.args[1].name
+        tramp = f"zc_span_rule_{_mangle_ident(rule)}"
+        out_ty, _, src_ty = (p.ty for p in self.tc.fns[rule].params)
+        n_val = self._emit_expr(expr.args[0])
+        src_val = self._emit_expr(expr.args[2])
+        src_tmp = self._fresh_tmp("ssrc")
+        self._emit_line(f"{self._c_type(self.tc.type_of(expr.args[2]))} {src_tmp} = {src_val};")
+        if tramp not in self._span_rules:
+            env = rule in self._fns_needing_env
+            if env:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`span_computed` rule `{rule}` needs a region; keep its data in the slices it is given",
+                    span=expr.args[1].span,
+                )
+            self._span_rules[tramp] = [
+                f"static void {tramp}(uint8_t *out, uint32_t n, uint64_t at, const uint8_t *src, uint32_t src_len) {{",
+                f"    zc_fn_{_mangle_ident(rule)}(({self._c_type(out_ty)}){{ .data = out, .len = n }}, at,",
+                f"        ({self._c_type(src_ty)}){{ .data = src, .len = src_len }});",
+                "}",
+            ]
+        return f"zc_span_lazy((uint64_t)({n_val}), {tramp}, {src_tmp}.data, {src_tmp}.len)"
+
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
         if bname == "swizzle":
             return self._emit_swizzle(expr.args[0], expr.args[1:], self.tc.type_of(expr.args[0]))
@@ -17108,6 +17153,24 @@ class _C11Codegen:
             self._emit_line(f"{val_c} {vtmp} = {v_val};")
             self._emit_line(f"memcpy({p_val}, &{vtmp}, sizeof({val_c}));")
             return "0u"
+
+        if bname == "raw_slice":
+            ty = self.tc.type_of(expr)
+            p_val = self._emit_expr(expr.args[0])
+            n_val = self._emit_expr(expr.args[1])
+            out = self._fresh_tmp("rslice")
+            n_tmp = self._fresh_tmp("rslen")
+            self._emit_line(f"uint64_t {n_tmp} = (uint64_t)({n_val});")
+            self._emit_line(f"if ({n_tmp} > UINT32_MAX) abort();")
+            if self._slice_has_typed_field(ty.elem):
+                data = f".data = (void *){p_val}, .typed = {p_val}"
+            else:
+                data = f".data = {p_val}"
+            self._emit_line(f"{self._c_type(ty)} {out} = {{ {data}, .len = (uint32_t){n_tmp} }};")
+            return out
+
+        if bname == "span_computed":
+            return self._emit_span_computed(expr)
 
         if bname == "ptr_add":
             p_ty = self.tc.type_of(expr.args[0])

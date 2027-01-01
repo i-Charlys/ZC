@@ -1,0 +1,75 @@
+// std/span.zc — lists on reserved virtual memory (Linux). Appending never moves a list,
+// so any number of them grow side by side and a slice taken earlier stays good.
+//
+//   span_new(room)          empty, pages appear as they are written
+//   span_file(path, extra)  the file is the start of the list, the disk is not changed
+//   span_computed(n, rule, src)   n bytes, a block computed when it is first read.
+//       `rule(out: u8[], at: u64, src: const u8[])` is a named `#[caps()]` function and
+//       `src` must stay open as long as the list.
+//
+// A list holds up to 4 GiB (a slice length is 32 bits).
+
+csource "zc_span.c"
+
+pub opaque Span
+
+extern "C" {
+    fn zc_span_new(room: u64, out_err: *i32) -> Span
+    fn zc_span_file(path: cstr, extra: u64, out_err: *i32) -> Span
+    fn zc_span_ok(s: Span) -> bool
+    fn zc_span_len(s: Span) -> u64
+    fn zc_span_data(s: Span) -> *u8
+    fn zc_span_ready(s: Span)
+    fn zc_span_push(s: Span, data: const *u8, n: u64) -> bool
+    fn zc_span_close(s: Span)
+}
+
+pub fn span_new(room: u64) -> Span ! i32 {
+    err := [0i32; 1]
+    s := zc_span_new(room, as_ptr(err))
+    if zc_span_ok(s) {
+        Ok(s)
+    } else {
+        Err(err[0])
+    }
+}
+
+pub fn span_file(path: cstr, extra: u64) -> Span ! i32 {
+    err := [0i32; 1]
+    s := zc_span_file(path, extra, as_ptr(err))
+    if zc_span_ok(s) {
+        Ok(s)
+    } else {
+        Err(err[0])
+    }
+}
+
+pub fn span_ok(s: Span) -> bool {
+    zc_span_ok(s)
+}
+
+pub fn span_len(s: Span) -> u64 {
+    zc_span_len(s)
+}
+
+// Append at the end; false when the room is used up (or the list is computed).
+pub fn span_push(s: Span, data: const u8[]) -> bool {
+    zc_span_push(s, as_ptr(data), len(data) as u64)
+}
+
+// Everything in the list now. Writing to a computed list is a crash.
+pub fn span_bytes(s: Span) -> u8[] {
+    p := zc_span_data(s)
+    n := zc_span_len(s)
+    raw { raw_slice(p, n) }
+}
+
+// Compute what is left of a computed list, before handing its bytes to a system call.
+pub fn span_ready(s: Span) {
+    zc_span_ready(s)
+}
+
+// Returns the memory, never the address: a slice used afterwards faults.
+pub fn span_close(s: Span) {
+    zc_span_close(s)
+}
