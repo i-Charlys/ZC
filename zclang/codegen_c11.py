@@ -9619,7 +9619,7 @@ class _C11Codegen:
             # Names bound by the condition are only in scope from here.
             self._emit_invariant_checks(invs)
         if dec is not None and dec_state is not None:
-            self._emit_decreases_check(dec, dec_state)
+            self._emit_decreases_check(dec, dec_state, getattr(stmt, "wrap_guard", None))
         self._loop_frames.append(frame)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
@@ -9887,13 +9887,17 @@ class _C11Codegen:
         return True
 
     def _loop_checks(self, stmt: Union[WhileStmt, ForStmt]) -> Tuple[Tuple[Expr, ...], Optional[Expr]]:
-        """The `invariant` clauses and `decreases` of `stmt` that nothing proved."""
+        """The `invariant` clauses and `decreases` of `stmt` that nothing proved,
+        or the loop counter when termination depends on it not wrapping."""
+        guard = getattr(stmt, "wrap_guard", None)
         if self._contracts_mode == "assume":
-            return ((), None)
+            return ((), guard[0] if guard else None)
         invs = tuple(e for e in stmt.invariants if id(e) not in self._contract_proved_ids)
         dec = stmt.decreases
         if dec is not None and id(dec) in self._contract_proved_ids:
             dec = None
+        if guard:
+            dec = guard[0]
         return (invs, dec)
 
     def _has_loop_checks(self, node: Any) -> bool:
@@ -9943,25 +9947,38 @@ class _C11Codegen:
         self._emit_line(f"(void){prev}; (void){seen};")
         return c_ty, prev, seen, is_unsigned_int_type(ty)
 
-    def _emit_decreases_check(self, dec: Expr, state: Tuple[str, str, str, bool]) -> None:
+    def _emit_decreases_check(
+        self,
+        dec: Expr,
+        state: Tuple[str, str, str, bool],
+        guard: Optional[Tuple[Expr, bool]] = None,
+    ) -> None:
         """At the start of an iteration: the variant is not negative and has
-        strictly decreased since the previous one, so the loop ends."""
+        strictly decreased since the previous one, so the loop ends.
+
+        `guard` is set for a counter the compiler relies on by itself: it must
+        move strictly (up or down) or the loop would not end."""
         c_ty, prev, seen, unsigned = state
+        rising = guard is not None and guard[1]
 
         def _emit() -> None:
             self._emit_line("{")
             self._indent += 1
             cur = self._fresh_tmp("vcur")
             self._emit_line(f"{c_ty} {cur} = {self._emit_expr(dec)};")
-            if not unsigned:
+            if not unsigned and guard is None:
                 self._emit_loop_assert(f"{cur} >= 0", "decreases")
-            self._emit_loop_assert(f"!{seen} || {cur} < {prev}", "decreases")
+            what = "decreases" if guard is None else "counter progress"
+            self._emit_loop_assert(f"!{seen} || {cur} {'>' if rising else '<'} {prev}", what)
             self._emit_line(f"{prev} = {cur};")
             self._emit_line(f"{seen} = true;")
             self._indent -= 1
             self._emit_line("}")
 
-        self._emit_checks_guarded(_emit)
+        if guard is None:
+            self._emit_checks_guarded(_emit)
+        else:
+            _emit()  # termination rests on it: kept in every contracts mode
 
     def _emit_checked_for_loop(
         self,
@@ -10007,7 +10024,7 @@ class _C11Codegen:
         cmp_op = "<=" if stmt.inclusive else "<"
         self._emit_line(f"if (!({c_var} {cmp_op} {end_tmp})) {{ break; }}")
         if dec is not None and dec_state is not None:
-            self._emit_decreases_check(dec, dec_state)
+            self._emit_decreases_check(dec, dec_state, getattr(stmt, "wrap_guard", None))
         self._loop_frames.append(frame)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)

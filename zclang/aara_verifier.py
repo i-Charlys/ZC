@@ -2978,6 +2978,119 @@ class _AaraVerifier:
 # ============================================================================
 
 
+_CMP_UP = ("<", "<=")
+_CMP_DOWN = (">", ">=")
+
+
+def _cmp_conjuncts(cond: Expr) -> List[Tuple[str, Expr, Expr]]:
+    if isinstance(cond, ChainedCmpExpr):
+        return [(op, cond.operands[i], cond.operands[i + 1]) for i, op in enumerate(cond.ops)]
+    if isinstance(cond, BinExpr):
+        if cond.op == "&&":
+            return _cmp_conjuncts(cond.left) + _cmp_conjuncts(cond.right)
+        return [(cond.op, cond.left, cond.right)]
+    return []
+
+
+def _counter_expr(cond: Expr, vname: str) -> Expr:
+    return next(
+        lhs for _, lhs, _ in _cmp_conjuncts(cond) if isinstance(lhs, IdentExpr) and lhs.name == vname
+    )
+
+
+def _max_step(node: Any, vname: str) -> Optional[int]:
+    """Largest total `+=` / `-=` applied to `vname` on one path, or None if unbounded."""
+    if isinstance(node, (tuple, list)):
+        total = 0
+        for child in node:
+            step = _max_step(child, vname)
+            if step is None:
+                return None
+            total += step
+        return total
+    if not is_dataclass(node) or isinstance(node, SourceSpan):
+        return 0
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == vname:
+        op, amount = node.op, node.value
+        if op is None and isinstance(amount, BinExpr):
+            op, left, right = amount.op, amount.left, amount.right
+            if isinstance(right, IdentExpr) and right.name == vname and op == "+":
+                left, right = right, left
+            if not (isinstance(left, IdentExpr) and left.name == vname):
+                return None
+            amount = right
+        if op in ("/", ">>"):
+            return 0
+        if op in ("+", "-") and isinstance(amount, LitExpr) and isinstance(amount.value, int):
+            return amount.value
+        return None
+    if isinstance(node, (IfExpr, MatchExpr)):
+        arms = (
+            [node.then_block, node.else_branch]
+            if isinstance(node, IfExpr)
+            else [arm.body for arm in node.arms]
+        )
+        steps = [_max_step(arm, vname) for arm in arms]
+        rest = [node.cond, node.cond_inits] if isinstance(node, IfExpr) else [node.scrutinee]
+        head = _max_step(rest, vname)
+        if head is None or any(x is None for x in steps):
+            return None
+        return head + max(steps, default=0)
+    total = _max_step([getattr(node, f.name) for f in fields(node)], vname)
+    if isinstance(node, (WhileStmt, ForStmt, ParForStmt)) and total != 0:
+        return None
+    return total
+
+
+def _halves(node: Any, vname: str) -> bool:
+    if isinstance(node, (tuple, list)):
+        return any(_halves(c, vname) for c in node)
+    if not is_dataclass(node) or isinstance(node, SourceSpan):
+        return False
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == vname:
+        op = node.op or (node.value.op if isinstance(node.value, BinExpr) else None)
+        return op in ("/", ">>")
+    return any(_halves(getattr(node, f.name), vname) for f in fields(node))
+
+
+def _counter_can_stall(tc: Any, cond: Expr, body: Block, vname: str, direction: str) -> bool:
+    """True if the syntactic variant may fail: the counter wraps past an end of its
+    unsigned type, or a halving reaches zero and the condition still holds."""
+    wanted = _CMP_UP if direction == "up" else _CMP_DOWN
+    bounds = [
+        (op, lhs, rhs)
+        for op, lhs, rhs in _cmp_conjuncts(cond)
+        if op in wanted and isinstance(lhs, IdentExpr) and lhs.name == vname
+    ]
+    if not bounds:
+        return False  # `v + k < n` and `v * v < n` are only accepted on signed types
+    ty = tc.type_of(bounds[0][1])
+    unsigned = ty is not None and is_unsigned_int_type(ty)
+    halving = direction == "down" and _halves(body, vname)
+    if not unsigned and not halving:
+        return False  # signed overflow already traps
+    step = _max_step(body, vname)
+    for op, _, rhs in bounds:
+        bound = rhs.value if isinstance(rhs, LitExpr) and isinstance(rhs.value, int) else None
+        strict = op in ("<", ">")
+        if halving and not strict and not (bound is not None and bound >= 1):
+            continue
+        if not unsigned:
+            return False
+        if step is None:
+            continue
+        if direction == "up":
+            if strict and step <= 1:
+                return False
+            if bound is not None and bound - strict + step <= int_type_bounds(ty)[1]:
+                return False
+        else:
+            floor = (bound or 0) + strict  # smallest value that enters the body
+            if step <= floor:
+                return False
+    return True
+
+
 class _FnBodyWalker:
     """Walks a function body to extract symbolic stack traces, loop bounds, and recursive calls."""
 
@@ -4476,6 +4589,7 @@ class _FnBodyWalker:
             all(nv.is_zero() for nv in t_body.net_vecs)
             and not self._block_has_rec_call(stmt.body)
         )
+        self._wrap_guard: Optional[Tuple[Expr, bool]] = None
         variant = self._check_while_variant(
             stmt.cond,
             stmt.body,
@@ -4489,6 +4603,12 @@ class _FnBodyWalker:
             self._invalidate_vars(mut_outer)
             self.pos_vars |= (preserved_pos & mut_outer)
             self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
+        if variant is not None and stmt.decreases is None and self._wrap_guard is not None:
+            if self._runs_on_gpu():
+                variant = None  # a shader cannot trap, so the counter must be safe
+            else:
+                # The code generator traps when the counter fails to progress.
+                object.__setattr__(stmt, "wrap_guard", self._wrap_guard)
         if variant is None:
             # A written `decreases` ends the loop: either the contract verifier proved
             # it, or the generated code checks it every iteration and traps. It gives
@@ -4744,6 +4864,8 @@ class _FnBodyWalker:
                 pos_step_vars=valid_pos_steps,
             )
             if res is not None and res != "BAD":
+                if _counter_can_stall(self.tc, cond, body, vname, direction):
+                    self._wrap_guard = (_counter_expr(cond, vname), direction == "up")
                 return (vname, res, bpoly)
 
         # Fallback: Asymmetric Multi-Branch Weighted Potential Ranking (`_synthesize_decoupled_ranking`)
