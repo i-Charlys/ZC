@@ -57,6 +57,7 @@ class Ty:
     name: str = ""
     params: Tuple["Ty", ...] = ()
     ret: Optional["Ty"] = None
+    volatile: bool = False  # what the pointer points at; ZC has no such type, only accesses
 
     @property
     def is_int(self) -> bool:
@@ -101,8 +102,10 @@ def _from_ctype(ct: CType, enums: Optional[Dict[str, str]] = None) -> Ty:
     if ct.array_dims:
         raise ZC64Error("array types are not supported yet")
     # Both change what an access means; a plain load or store would be wrong.
-    if ct.is_volatile or any(ct.ptr_volatile):
-        raise ZC64Error("`volatile` is not supported yet")
+    # Supported: a pointer to a volatile scalar, accessed with `volatile_read`.
+    volatile = ct.is_volatile
+    if volatile and (any(ct.ptr_volatile) or ct.ptr_depth != 1 or ct.kind in ("struct", "fn_ptr")):
+        raise ZC64Error("`volatile` is only supported behind one pointer to a scalar")
     if ct.address_space or any(ct.ptr_address_space):
         raise ZC64Error("named address spaces are not supported yet")
     if ct.kind == "fn_ptr" or ct.params or ct.ret is not None:
@@ -120,7 +123,7 @@ def _from_ctype(ct: CType, enums: Optional[Dict[str, str]] = None) -> Ty:
         return Ty("struct", ct.ptr_depth, ct.is_const, ct.name)
     if kind not in _INT_BITS and kind not in ("bool", "void"):
         raise ZC64Error(f"C type kind `{ct.kind}` is not supported yet")
-    return Ty(kind, ct.ptr_depth, ct.is_const)
+    return Ty(kind, ct.ptr_depth, ct.is_const, volatile=volatile)
 
 
 def _walk(node):
@@ -294,7 +297,7 @@ class _Fn:
             return self.statement_expr(e)
         if isinstance(e, CIndex):
             s, t = self.element(e.base, e.index)
-            return f"raw_read({s})", t.deref(), None
+            return self.load(s, t), t.deref(), None
         if isinstance(e, CMember):
             ptr, field_ty = self.member_base(e)
             read = f"raw_read({ptr}).{_ident(e.field)}"
@@ -372,9 +375,10 @@ class _Fn:
             base = self.scope[named.name]
         else:
             _, base, _ = self.peek(named)
-        if inner.is_volatile:
-            raise ZC64Error("`volatile` is not supported yet")
-        return Ty(base.base, base.ptr + depth, base.const or inner.is_const, base.name, base.params, base.ret)
+        volatile = inner.is_volatile or base.volatile
+        if volatile and (base.ptr + depth != 1 or base.base in ("struct", "fn")):
+            raise ZC64Error("`volatile` is only supported behind one pointer to a scalar")
+        return Ty(base.base, base.ptr + depth, base.const or inner.is_const, base.name, base.params, base.ret, volatile)
 
     def global_value(self, name: str) -> Tuple[str, Ty, Optional[int]]:
         var = self.tr.use_global(name)
@@ -426,7 +430,9 @@ class _Fn:
             return f"({self.cast(ls, lt, c, ll)} {op} {shift})", c, None
         c = _common(lt, rt)
         a, b = self.cast(ls, lt, c, ll), self.cast(rs, rt, c, rl)
-        if op in ("+", "-", "*") and not _INT_BITS[c.base][1]:
+        if op in ("+", "-", "*"):
+            # Signed too: kernel C is built with -fno-strict-overflow and wraps,
+            # where ZC's plain operators would trap.
             op += "%"
         elif op not in ("+", "-", "*", "/", "%", "&", "|", "^"):
             raise ZC64Error(f"operator `{op}` is not supported in `{self.fn.name}`")
@@ -451,12 +457,12 @@ class _Fn:
             raise ZC64Error(f"address-of is only supported on local structs (in `{self.fn.name}`)")
         s, t, lit = self.expr(e.operand)
         if e.op == "*":
-            return f"raw_read({s})", t.deref(), None
+            return self.load(s, t), t.deref(), None
         t2 = _promote(t)
         v = self.cast(s, t, t2, lit)
         if e.op == "-":
-            if _INT_BITS[t2.base][1]:
-                return f"(-{v})", t2, None if lit is None else -lit
+            if lit is not None and _INT_BITS[t2.base][1]:
+                return _lit(-lit, t2), t2, -lit
             return f"({_lit(0, t2)} -% {v})", t2, None if lit is None else -lit
         if e.op == "~":
             return f"(~{v})", t2, None
@@ -494,8 +500,18 @@ class _Fn:
             tmp = self.tr.fresh("_p")
             self.pre.append(f"{tmp} := {ptr}")
             ptr = tmp
+        if pty.volatile:
+            # The value of the assignment is what was stored: never read it back.
+            stored = self.tr.fresh("_s")
+            self.pre.append(f"{stored}: {pty.deref().zc()} := {v}")
+            self.pre.append(f"volatile_write({ptr}, {stored})")
+            return stored
         self.pre.append(f"raw_write({ptr}, {v})")
         return f"raw_read({ptr})"
+
+    @staticmethod
+    def load(ptr: str, pty: Ty) -> str:
+        return f"{'volatile' if pty.volatile else 'raw'}_read({ptr})"
 
     def member_base(self, e: CMember) -> Tuple[str, Ty]:
         if e.is_arrow:

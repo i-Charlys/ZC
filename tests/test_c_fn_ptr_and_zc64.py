@@ -256,9 +256,25 @@ class TestNative64Zc(unittest.TestCase):
                                           timeout=60, check=True).stdout)
         self.assertEqual(out[0], out[1])
 
-    def test_volatile_access_is_not_turned_into_a_plain_one(self) -> None:
-        with self.assertRaises(ZC64Error):
-            translate_unit(parse_c_source("int f(volatile int *p) { return *p; }"))
+    def test_volatile_access_stays_volatile(self) -> None:
+        zc = translate_unit(parse_c_source("void f(volatile int *p) { while (*p) *p = 0; }"))
+        self.assertIn("volatile_read(p)", zc)
+        self.assertIn("volatile_write(p,", zc)
+        self.assertNotIn("raw_read", zc)
+        with tempfile.TemporaryDirectory() as d:
+            res = _compile_zc(zc, Path(d))
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            self.assertIn("*(const volatile int32_t *)", (Path(d) / "m.c").read_text(encoding="utf-8"))
+
+    def test_unsupported_volatile_forms_are_refused(self) -> None:
+        for src in ("int f(int * volatile *p) { return **p; }", "int f(void) { volatile int x = 1; return x; }"):
+            with self.assertRaises(ZC64Error, msg=src):
+                translate_unit(parse_c_source(src))
+
+    def test_signed_overflow_wraps_like_kernel_c(self) -> None:
+        zc = translate_unit(parse_c_source("int f(int a, int b) { return -a + b * 3 - 1; }"))
+        for op in ("+%", "*%", "-%"):
+            self.assertIn(op, zc)
 
     def test_mutable_global_needs_raw(self) -> None:
         with tempfile.TemporaryDirectory() as d:

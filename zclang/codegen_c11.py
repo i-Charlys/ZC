@@ -23503,6 +23503,21 @@ class _C11Codegen:
             self._emit_line(f"memcpy({p_val}, &{vtmp}, sizeof({val_c}));")
             return "0u"
 
+        if bname == "volatile_read":
+            p_val = self._emit_expr(expr.args[0])
+            res_ty = self.tc.type_of(expr)
+            res_c = self._c_val_type(res_ty)
+            out = self._fresh_tmp("vread")
+            self._emit_line(f"{res_c} {out} = *(const volatile {res_c} *)({p_val});")
+            return out
+
+        if bname == "volatile_write":
+            p_val = self._emit_expr(expr.args[0])
+            v_val = self._emit_expr(expr.args[1])
+            val_c = self._c_val_type(self.tc.type_of(expr.args[1]))
+            self._emit_line(f"*(volatile {val_c} *)({p_val}) = {v_val};")
+            return "0u"
+
         if bname == "ptr_add":
             p_ty = self.tc.type_of(expr.args[0])
             assert isinstance(p_ty, PtrTy)

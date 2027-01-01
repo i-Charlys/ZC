@@ -565,6 +565,8 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "abs",
         "raw_read",
         "raw_write",
+        "volatile_read",
+        "volatile_write",
         "ptr_add",
         "sizeof",
         "magic_div_u32_buf",
@@ -2707,6 +2709,34 @@ class TypeChecker:
 
         # Pass 1f: ZC 2.0 `table`, `incremental view`, and `phase` declarations
         self._collect_zc20_items()
+
+    def _check_volatile_access(self, expr: Any, name: str) -> Type:
+        """`volatile_read(p)` / `volatile_write(p, v)`: one access of exactly the pointee's width."""
+        arity = 1 if name == "volatile_read" else 2
+        if len(expr.args) != arity:
+            raise ZcError.single(
+                code="E2001",
+                message=f"`{name}` expects {arity} argument(s), found {len(expr.args)}",
+                span=expr.span,
+            )
+        pty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+        if not isinstance(pty, PtrTy) or not (isinstance(pty.elem, PtrTy) or is_int_type(pty.elem) or pty.elem == BOOL_TY):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`{name}` requires a pointer to an integer, `bool` or pointer, found `{pty.pretty()}`",
+                span=expr.args[0].span,
+            )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+        if name == "volatile_read":
+            return self._record_expr(expr, pty.elem)
+        if pty.is_const:
+            raise ZcError.single(
+                code="E2001",
+                message=f"cannot `volatile_write` through read-only pointer `{pty.pretty()}`",
+                span=expr.args[0].span,
+            )
+        self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], pty.elem))
+        return self._record_expr(expr, UNIT_TY)
 
     def _collect_static(self, item: StaticDef, fn_names: Any) -> None:
         if item.name in self.statics or item.name in self.consts or item.name in fn_names:
@@ -8569,7 +8599,7 @@ class TypeChecker:
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="abs")
                 return self._record_expr(expr, rty)
 
-            if name in ("raw_read", "raw_write", "ptr_add"):
+            if name in ("raw_read", "raw_write", "volatile_read", "volatile_write", "ptr_add"):
                 if self._raw_depth <= 0:
                     raise ZcError.single(
                         code="E2008",
@@ -8577,6 +8607,8 @@ class TypeChecker:
                         span=expr.span,
                         hint=f"wrap `{name}(...)` in `raw {{ ... }}`",
                     )
+                if name in ("volatile_read", "volatile_write"):
+                    return self._check_volatile_access(expr, name)
                 if name == "raw_read":
                     if len(expr.args) != 1:
                         raise ZcError.single(

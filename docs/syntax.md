@@ -417,6 +417,13 @@ extern "C" {
 fn peek(p: const *u8) -> u8 {
     return raw { raw_read(p) }               // raw pointer deref confined to `raw { ... }`
 }
+
+fn poll(reg: *u32) {
+    raw {
+        volatile_write(reg, 1u32)            // one store, never removed or merged
+        _ := volatile_read(reg)              // one load, never cached
+    }
+}
 ```
 
 ---
