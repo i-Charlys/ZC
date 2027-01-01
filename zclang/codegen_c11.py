@@ -285,6 +285,9 @@ def _paren_operand(s: str) -> str:
 
 
 _STATIC_BUF_THRESHOLD = 4096
+# From this size a static array asks Linux for 2 MB pages (`zc_rt_huge_pages`):
+# reads at random places otherwise spend half their time finding the page.
+_HUGE_PAGES_MIN_BYTES = 32 * 1024 * 1024
 _NONSTATIC_RSTACK_THRESHOLD = 16384
 
 _INT_TYPE_BOUNDS: Dict[str, Tuple[int, int]] = {
@@ -7408,6 +7411,9 @@ class _C11Codegen:
             if self._can_use_static_storage():
                 self._emit_line(f"static {maybe_unused}_Alignas(128) {c_ty} {c_name};")
                 data_expr = f"{c_name}.data"
+                if total_bytes >= _HUGE_PAGES_MIN_BYTES:
+                    # before the first touch, which the initialisation below does
+                    self._emit_line(f"zc_rt_huge_pages({data_expr}, sizeof({data_expr}));")
             elif total_bytes < _NONSTATIC_RSTACK_THRESHOLD:
                 # Safe bounded stack frame (< 16 KB) inside recursive / parallel-reachable functions:
                 # 100% thread-safe, re-entrant, strict-aliasing safe, and never overflows 4 KB parallel scratch.

@@ -41,6 +41,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(__linux__) && !defined(ZC_NO_HUGE_PAGES)
+#  include <sys/mman.h>
+#endif
 
 #if !defined(ZC_RT_FORCE_SCALAR_SIMD) && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
 #  include <arm_neon.h>
@@ -7126,5 +7129,22 @@ static inline zc_f32x8 zc_rt_f32x8_neg(zc_f32x8 a) {
 #ifdef __cplusplus
 }
 #endif
+
+/* Ask for 2 MB pages under a large zero-initialised array, before it is first
+ * touched. Only the whole 2 MB pages inside it. A hint: a refusal changes nothing.
+ * Build with -DZC_NO_HUGE_PAGES to leave memory as the system gives it. */
+static inline void zc_rt_huge_pages(void *p, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(ZC_NO_HUGE_PAGES)
+    const uintptr_t page = (uintptr_t)1u << 21;
+    uintptr_t lo = ((uintptr_t)p + (page - 1u)) & ~(page - 1u);
+    uintptr_t hi = ((uintptr_t)p + bytes) & ~(page - 1u);
+    if (hi > lo) {
+        (void)madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
+    }
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
 
 #endif /* ZCLANG_RT_H */
