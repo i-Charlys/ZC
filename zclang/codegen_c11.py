@@ -465,6 +465,9 @@ _VALUE_ONLY_BUILTINS: FrozenSet[str] = frozenset(
     | set(_WIRE_WRITE_BUILTINS)
 )
 
+# Built-in methods that write neither their receiver nor an argument.
+_READ_ONLY_METHODS: FrozenSet[str] = frozenset({"len", "swizzle", "swizzle_xor"} | set(_EXPLICIT_CAST_BUILTINS))
+
 
 class _GuardState:
     """Flow-sensitive sound bounds & length facts for guard-dominated elimination."""
@@ -8908,6 +8911,8 @@ class _C11Codegen:
             if not isinstance(child, CallExpr):
                 continue
             ct = self.tc.call_targets.get(id(child))
+            if ct is not None and ct.kind == "method" and ct.name in _READ_ONLY_METHODS and ct.name not in self.tc.fns:
+                continue  # `s.len()` and the like read their receiver only
             info = None
             args = list(child.args)
             if ct is not None and ct.kind in ("fn", "method", "extern"):
