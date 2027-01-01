@@ -208,6 +208,8 @@ fn main() -> i32 {
     ch.send(20)
     ch.send(30)
     pipe_sum := 0
+    // A drain runs as long as the pipe delivers: say so, or the compiler warns.
+    #[may_not_end]
     while (item := ch.try_recv()) {
         pipe_sum += item
     }

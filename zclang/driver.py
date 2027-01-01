@@ -2281,7 +2281,7 @@ def compile_source(
         )
 
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     analysis_dict: Optional[Dict[str, Any]] = None
     if dump_analysis:
@@ -3458,7 +3458,7 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
     elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
 
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     if warnings and ns.diag == "human":
         print(
@@ -4687,7 +4687,7 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
 
     elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     mem_diags = list(mem_rep.diagnostics)
     all_diags = warnings + mem_diags

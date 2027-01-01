@@ -9699,10 +9699,15 @@ class _C11Codegen:
 
         invs, dec = self._loop_checks(stmt)
         dec_state = None
-        if dec is not None:
+        repeat = getattr(stmt, "repeat_state", ())
+        counter = getattr(stmt, "wrap_guard", None)
+        scoped = dec is not None or bool(repeat) or counter is not None
+        if scoped:
             self._emit_line("{")
             self._indent += 1
             dec_state = self._declare_decreases(dec)
+        repeat_state = self._declare_repeat_check(repeat)
+        counter_state = self._declare_counter_check(counter)
 
         emitted_native_while = False
         if (
@@ -9786,6 +9791,10 @@ class _C11Codegen:
             self._emit_invariant_checks(invs)
         if dec is not None and dec_state is not None:
             self._emit_decreases_check(dec, dec_state)
+        if repeat_state is not None:
+            self._emit_repeat_check(repeat_state)
+        if counter_state is not None:
+            self._emit_counter_check(counter_state)
         self._loop_frames.append(frame)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
@@ -9800,7 +9809,7 @@ class _C11Codegen:
         self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
-        if dec is not None:
+        if scoped:
             self._indent -= 1
             self._emit_line("}")
 
@@ -10065,6 +10074,7 @@ class _C11Codegen:
     def _has_loop_checks(self, node: Any) -> bool:
         return any(
             isinstance(n, (WhileStmt, ForStmt)) and self._loop_checks(n) != ((), None)
+            or isinstance(n, WhileStmt) and (n.repeat_guard or getattr(n, "wrap_guard", None) is not None)
             for n in _walk_nodes(node)
         )
 
@@ -10091,6 +10101,35 @@ class _C11Codegen:
 
         if invs:
             self._emit_checks_guarded(_emit)
+
+    def _declare_repeat_check(self, state: Tuple[Expr, ...]) -> Optional[Tuple[str, str, List[Tuple[Expr, str]]]]:
+        """Brent's cycle detection: one saved state, refreshed at powers of two."""
+        if not state:
+            return None
+        power, lam = self._fresh_tmp("rpow"), self._fresh_tmp("rlam")
+        self._emit_line(f"uint64_t {power} = 1u, {lam} = 0u;")
+        saved: List[Tuple[Expr, str]] = []
+        for var in state:
+            tmp = self._fresh_tmp("rsav")
+            self._emit_line(f"{self._c_val_type(self.tc.type_of(var))} {tmp} = 0;")
+            self._emit_line(f"(void){tmp};")
+            saved.append((var, tmp))
+        return power, lam, saved
+
+    def _emit_repeat_check(self, check: Tuple[str, str, List[Tuple[Expr, str]]]) -> None:
+        """At the start of an iteration: a state seen before means no end."""
+        power, lam, saved = check
+        now = [(self._emit_expr(var), tmp) for var, tmp in saved]
+        same = " && ".join(f"{cur} == {tmp}" for cur, tmp in now)
+        # `{power} > 1`: nothing is saved before the first iteration.
+        self._emit_loop_assert(f"!({power} > 1u && {same})", "repeats a state")
+        self._emit_line(f"if (++{lam} == {power}) {{")
+        self._indent += 1
+        for cur, tmp in now:
+            self._emit_line(f"{tmp} = {cur};")
+        self._emit_line(f"{power} <<= 1u; {lam} = 0u;")
+        self._indent -= 1
+        self._emit_line("}")
 
     def _declare_decreases(self, dec: Optional[Expr]) -> Optional[Tuple[str, str, str, bool]]:
         """Variables holding the variant of the previous iteration."""
@@ -10125,6 +10164,34 @@ class _C11Codegen:
             self._emit_line("}")
 
         self._emit_checks_guarded(_emit)
+
+    def _declare_counter_check(self, counter: Optional[Expr]) -> Optional[Tuple[Expr, str, str]]:
+        """The previous value and the direction of a counter the compiler relies on."""
+        if counter is None:
+            return None
+        prev, way = self._fresh_tmp("cprev"), self._fresh_tmp("cway")
+        self._emit_line(f"{self._c_val_type(self.tc.type_of(counter))} {prev} = 0;")
+        self._emit_line(f"int {way} = 0; /* 0 no value yet, 1 one seen, 2 rising, 3 falling */")
+        self._emit_line(f"(void){prev};")
+        return counter, prev, way
+
+    def _emit_counter_check(self, check: Tuple[Expr, str, str]) -> None:
+        """At the start of an iteration: the counter has moved, and in the same
+        direction as the first time. A finite integer cannot do that forever.
+        Kept in every contracts mode, since termination rests on it."""
+        counter, prev, way = check
+        self._emit_line("{")
+        self._indent += 1
+        cur = self._fresh_tmp("ccur")
+        now = self._fresh_tmp("cdir")
+        self._emit_line(f"{self._c_val_type(self.tc.type_of(counter))} {cur} = {self._emit_expr(counter)};")
+        self._emit_line(f"int {now} = {way} == 0 ? 1 : ({cur} > {prev} ? 2 : 3);")
+        self._emit_loop_assert(
+            f"{way} == 0 || ({cur} != {prev} && ({way} == 1 || {way} == {now}))", "counter progress"
+        )
+        self._emit_line(f"{prev} = {cur}; {way} = {now};")
+        self._indent -= 1
+        self._emit_line("}")
 
     def _emit_while_stmt(self, stmt: WhileStmt) -> None:
         mut_names, inc_steps = self._collect_mutated_in_block(stmt.body)
@@ -10211,7 +10278,7 @@ class _C11Codegen:
         for cn in preserve_inductive_nonneg_c:
             loop_entry_gs.nonneg_invariants.add(cn)
 
-        if self._loop_checks(stmt) != ((), None):
+        if self._loop_checks(stmt) != ((), None) or stmt.repeat_guard or getattr(stmt, "wrap_guard", None):
             # No unroller, no hoisting: one iteration at a time, checked.
             self._emit_while_body_raw(stmt, loop_entry_gs)
             return
