@@ -20633,7 +20633,7 @@ class _C11Codegen:
             and all(f.name in scalars for f in bundle.spirv_push_constants if f.offset != 0)
         )
         if not ready:
-            self._emit_line(f"zc_par_for_range({lo_tmp}, {hi_tmp}, 1024, zc_vk_threads(), {fn_name}, &{ctx_var});")
+            self._emit_line(f"zc_vk_all_cpu({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, \"loop not eligible\");")
             return
         words = f"zc_gpu_src_zc_gpu_for_{pid}_spirv_words"
         local = bundle.workgroup_size

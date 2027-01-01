@@ -28,11 +28,11 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ZC = [sys.executable, str(ROOT / "bin" / "zc")]
 SIZES = (1, 255, 256, 257, 4096, 100003)
-SHARES = (0, 37, 50, 100)
+SHARES = (0, 37, 50, 100, "auto")
 CAP = 100016
 
 
-def program(kernel_body: str, elem: str, lo: str, hi: str, *, size: int) -> str:
+def program(kernel_body: str, elem: str, lo: str, hi: str, *, size: int, cap: int = CAP) -> str:
     """One kernel over three slices plus a captured scalar, then a hash of the output."""
     conv = "i" if elem == "u32" else "i32(i)"
     mult = "104729" if elem == "u32" else "104729"
@@ -45,17 +45,17 @@ fn kernel(out: {elem}[], a: const {elem}[], b: const {elem}[], k: {elem}, n: u32
 }}
 
 fn main() -> i32 {{
-    a: {elem}[{CAP}] := [..0]
-    b: {elem}[{CAP}] := [..0]
-    out: {elem}[{CAP}] := [..0]
-    for i in 0..{CAP}u32 {{
+    a: {elem}[{cap}] := [..0]
+    b: {elem}[{cap}] := [..0]
+    out: {elem}[{cap}] := [..0]
+    for i in 0..{cap}u32 {{
         a[i] = {conv} *% 7919{elem} -% 40000{elem}
         b[i] = ({conv} *% {mult}{elem}) ^ 1515870810{elem}
         out[i] = {conv} *% 31{elem}
     }}
     kernel(out[0..{size}], a[0..{size}], b[0..{size}], 12345{elem}, {size}u32)
     h := 2166136261u32
-    for i in 0..{CAP}u32 {{
+    for i in 0..{cap}u32 {{
         h = (h ^ wrap_u32(out[i])) *% 16777619u32
     }}
     print_i64("hash", i64(h))
@@ -148,9 +148,10 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
     # Each share once whole, then the largest sizes again with results coming back in pieces.
     runs = [(share, "0") for share in shares]
     if expect_vulkan and "size100003" in name:
-        runs += [(share, "4096") for share in shares if share >= 50]
+        runs += [(share, "4096") for share in shares if share == "auto" or share >= 50]
     for share, chunk in runs:
-        proc = run([vk], ZC_VK_SHARE=str(share), ZC_VK_CHUNK=chunk, ZC_VK_TRACE="1")
+        # A low floor, so that auto mode sends rows even for these small loops.
+        proc = run([vk], ZC_VK_SHARE=str(share), ZC_VK_CHUNK=chunk, ZC_VK_MIN="1024", ZC_VK_TRACE="1")
         if proc.returncode != 0:
             raise AssertionError(f"{name} share={share}: exit {proc.returncode}\n{proc.stderr}")
         if want is None:
@@ -162,7 +163,7 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
         used = "vulkan [" in proc.stderr
         if chunk != "0" and "came back in" not in proc.stderr:
             raise AssertionError(f"{name} share={share}: expected pieces\n{proc.stderr}")
-        if expect_vulkan and share >= 50 and "size100003" in name and not used:
+        if expect_vulkan and (share == "auto" or share >= 50) and "size100003" in name and not used:
             raise AssertionError(f"{name} share={share}: Vulkan was not used\n{proc.stderr}")
         if not expect_vulkan and used:
             raise AssertionError(f"{name}: should have stayed on the CPU\n{proc.stderr}")
@@ -251,7 +252,7 @@ def main() -> int:
         rng = random.Random(ns.seed)
         for n in range(ns.random):
             source = program(random_kernel(rng), "u32", "0u32", "n", size=100003)
-            compare(work, f"random{n}_size100003", source, expect_vulkan=True, shares=(0, 50, 100))
+            compare(work, f"random{n}_size100003", source, expect_vulkan=True, shares=(0, 50, 100, "auto"))
         print(f"[PASS] {ns.random} random kernels (seed {ns.seed}), 100003 rows each")
 
         # A computation that changes sides between rounds ends on the same bits.
@@ -263,7 +264,25 @@ def main() -> int:
         sides = {("vulkan [" in line) for line in moved.stderr.splitlines() if line.startswith("zc-vk: cpu [")}
         if sides != {True, False}:
             raise AssertionError(f"rounds: expected both sides, got {sides}")
+        rounds_want = cpu.stdout
         print(f"[PASS] rows change sides between rounds, same bits ({cpu.stdout.split()[1]} rounds)")
+
+        # Both sides take rows until they meet: each row exactly once, `+=` included.
+        for name in ("compound_u32", "mix_u32"):
+            elem, lo, hi, body = HAND_KERNELS[name]
+            vk, _ = build(work, f"{name}_big", program(body, elem, lo, hi, size=3_000_003, cap=3_000_016), vulkan=True)
+            cpu = run([vk], ZC_VK_SHARE="0")
+            for least, chunk in (("65536", "262144"), ("256", "4096")):
+                for _ in range(5):
+                    both = run([vk], ZC_VK_SHARE="auto", ZC_VK_MIN=least, ZC_VK_CHUNK=chunk, ZC_VK_TRACE="1")
+                    if cpu.returncode != 0 or both.returncode != 0 or cpu.stdout != both.stdout:
+                        raise AssertionError(f"{name}_big: {cpu.stdout!r} on the CPU, {both.stdout!r} auto\n{both.stderr}")
+                    if "vulkan [" not in both.stderr:
+                        raise AssertionError(f"{name}_big: Vulkan was not used\n{both.stderr}")
+        moved = run([work / "rounds.vk"], ZC_VK_SHARE="auto", ZC_VK_MIN="256", ZC_VK_TRACE="1")
+        if moved.returncode != 0 or moved.stdout != rounds_want:
+            raise AssertionError(f"rounds auto: {moved.stdout!r}, expected {rounds_want!r}\n{moved.stderr[-2000:]}")
+        print("[PASS] CPU and Vulkan meeting in the middle give the CPU's bits")
 
         # Signed `+` traps on overflow, which a shader cannot do: CPU only.
         signed = program("        out[i] = a[i] + 1", "i32", "0u32", "n", size=4096)

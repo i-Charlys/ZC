@@ -1,7 +1,8 @@
 /*
  * zc_vk_runtime.h — run one `par(gpu)` loop on the CPU and a Vulkan device together.
  *
- * The rows [lo, mid) run on the CPU threads, the rows [mid, hi) run on Vulkan.
+ * The rows [lo, mid) run on the CPU threads, the rows [mid, hi) run on Vulkan,
+ * at the same time.
  * The compiler only calls this for loops whose result cannot depend on which
  * side ran a row (`zclang/gpu_vulkan.py`). When anything is missing or unusual
  * (no driver, indices out of bounds, overlapping slices, lost device) every row
@@ -19,8 +20,11 @@
  * submit / done / collect callbacks.
  *
  * Environment:
- *   ZC_VK_SHARE=0..100  percent of the rows given to Vulkan (default 50), or
- *                       `vary`: another part at each loop, so that rows change sides
+ *   ZC_VK_SHARE=auto    (default) the CPU takes rows from the front and Vulkan from
+ *                       the back, each as fast as it goes, until they meet
+ *   ZC_VK_SHARE=0..100  a fixed percent of the rows for Vulkan, or `vary`: another
+ *                       percent at each loop, so that rows change sides
+ *   ZC_VK_MIN=rows      smallest run worth sending in auto mode (default 65536)
  *   ZC_VK_DEVICE=N      physical device number (default: best non-CPU, else first)
  *   ZC_VK_THREADS=N     CPU threads for the rows and the copies (default: all cores)
  *   ZC_VK_CHUNK=rows    results come back in pieces of about this many rows while
@@ -189,10 +193,96 @@ static inline int zc_vk_trace(void) {
     return e != NULL && e[0] == '1';
 }
 
+#ifdef ZC_VK_AVAILABLE
+/* Rows nobody has taken yet: [front, back). The CPU takes from the front, the
+ * device from the back. */
+typedef struct {
+    pthread_mutex_t lock;
+    int64_t front;
+    int64_t back;
+    int64_t bite;      /* rows a CPU thread takes at a time */
+    uint64_t cpu_done; /* rows the CPU threads have finished */
+    ZcParRangeFn fn;
+    void *ctx;
+} ZcVkRows;
+
+typedef struct {
+    ZcVkRows *rows;
+    uint32_t id;
+} ZcVkHand;
+
+static inline void *zc_vk_cpu_hand(void *p) {
+    const ZcVkHand *h = (const ZcVkHand *)p;
+    ZcVkRows *r = h->rows;
+    for (;;) {
+        pthread_mutex_lock(&r->lock);
+        int64_t a = r->front, b = r->back - a > r->bite ? a + r->bite : r->back;
+        if (b > a) {
+            r->front = b;
+        }
+        pthread_mutex_unlock(&r->lock);
+        if (b <= a) {
+            return NULL;
+        }
+        r->fn(a, b, h->id, r->ctx);
+        __atomic_fetch_add(&r->cpu_done, (uint64_t)(b - a), __ATOMIC_RELAXED);
+    }
+}
+
+static inline void zc_vk_rows_open(ZcVkRows *rows, int64_t lo, int64_t hi, ZcParRangeFn fn, void *ctx) {
+    memset(rows, 0, sizeof(*rows));
+    rows->front = lo;
+    rows->back = hi;
+    rows->fn = fn;
+    rows->ctx = ctx;
+    rows->bite = (hi - lo) / 256;
+    rows->bite = rows->bite < 1024 ? 1024 : rows->bite > 65536 ? 65536 : rows->bite;
+    pthread_mutex_init(&rows->lock, NULL);
+}
+
+/* Start up to `n` CPU threads on the queue; returns how many are running. */
+static inline uint32_t zc_vk_hands(ZcVkRows *rows, uint32_t n, pthread_t *threads, ZcVkHand *hands) {
+    uint32_t started = 0;
+    while (started < n && started + 1 < ZC_PAR_MAX_THREADS) {
+        hands[started].rows = rows;
+        hands[started].id = started;
+        if (pthread_create(&threads[started], NULL, zc_vk_cpu_hand, &hands[started]) != 0) {
+            break;
+        }
+        started += 1;
+    }
+    return started;
+}
+
+/* Take whatever is still untaken on this thread, then wait for the others. */
+static inline void zc_vk_rows_close(ZcVkRows *rows, uint32_t started, const pthread_t *threads) {
+    ZcVkHand self = {rows, ZC_PAR_MAX_THREADS - 1u};
+    (void)zc_vk_cpu_hand(&self);
+    for (uint32_t i = 0; i < started; ++i) {
+        pthread_join(threads[i], NULL);
+    }
+    pthread_mutex_destroy(&rows->lock);
+}
+#endif /* ZC_VK_AVAILABLE */
+
+/* Threads take small runs of rows as they finish, so that slow cores do not
+ * hold back the fast ones. */
 static inline void zc_vk_all_cpu(int64_t lo, int64_t hi, ZcParRangeFn fn, void *ctx, const char *why) {
     if (zc_vk_trace()) {
         fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)hi, why);
     }
+#ifdef ZC_VK_AVAILABLE
+    const uint32_t nthreads = zc_vk_threads();
+    if (nthreads > 1 && hi - lo > 1024) {
+        ZcVkRows rows;
+        pthread_t threads[ZC_PAR_MAX_THREADS];
+        ZcVkHand hands[ZC_PAR_MAX_THREADS];
+        zc_vk_rows_open(&rows, lo, hi, fn, ctx);
+        const uint32_t started = zc_vk_hands(&rows, nthreads - 1u, threads, hands);
+        zc_vk_rows_close(&rows, started, threads);
+        return;
+    }
+#endif
     zc_par_for_range(lo, hi, 1024, zc_vk_threads(), fn, ctx);
 }
 
@@ -314,6 +404,11 @@ static inline int zc_vk_open_locked(void) {
     VkFenceCreateInfo fci = {.sType = VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
     if (zc_p_vkCreateFence(zc_vk.dev, &fci, NULL, &zc_vk.fence) != VK_SUCCESS) {
         return -1;
+    }
+    /* Apple (Honeykrisp in Mesa 25.1) passes a check at open and then reports 40 us
+     * for runs of 15 ms, so its timestamps are never used. */
+    if (zc_vk.props.vendorID == 0x106Bu) {
+        zc_vk.clock = -1;
     }
     VkEventCreateInfo eci = {.sType = VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
     while (zc_vk.npieces < ZC_VK_PIECES &&
@@ -578,7 +673,7 @@ static inline void zc_vk_calibrate_locked(void) {
     static ZcVkKernel k = {.words = zc_vk_cal_words, .bytes = sizeof(zc_vk_cal_words), .local = 256u,
                            .nargs = 1u, .push_words = 1u};
     const uint32_t rows = 1u << 20;
-    if (zc_vk.stamps == VK_NULL_HANDLE || zc_vk_build_locked(&k) != 0 || zc_vk_buffer_locked(&k, 0, rows * 4u) != 0) {
+    if (zc_vk.clock != 0 || zc_vk.stamps == VK_NULL_HANDLE || zc_vk_build_locked(&k) != 0 || zc_vk_buffer_locked(&k, 0, rows * 4u) != 0) {
         return;
     }
     VkCommandBufferBeginInfo bi = {.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -750,6 +845,15 @@ static inline int zc_vk_done(const ZcVkJob *job) {
 }
 
 #ifdef ZC_VK_AVAILABLE
+static inline void zc_vk_nap(void) {
+#ifdef CLOCK_MONOTONIC
+    const struct timespec t = {0, 30000};
+    nanosleep(&t, NULL);
+#else
+    sched_yield();
+#endif
+}
+
 static inline void zc_vk_bring_back(ZcVkJob *job, uint64_t to) {
     const ZcVkKernel *k = job->kernel;
     for (uint32_t i = 0; i < k->nargs; ++i) {
@@ -783,7 +887,7 @@ static inline int zc_vk_end(ZcVkJob *job) {
                        zc_vk_now() - job->sent_ns > UINT64_C(10000000000)) {
                 break;
             } else if (!ready) {
-                sched_yield();
+                zc_vk_nap();
             }
         }
         if (!ready && finished == 0) {
@@ -827,12 +931,13 @@ static inline int zc_vk_end(ZcVkJob *job) {
 #endif
 }
 
+/* -1 means auto: both sides take rows until they meet. */
 static inline long zc_vk_share(void) {
-    static const long turns[] = {0, 100, 50, 25, 75, 100, 0};
+    static const long turns[] = {0, 100, 50, -1, 25, 75, -1, 100, 0};
     static uint32_t turn;
     const char *s = getenv("ZC_VK_SHARE");
-    if (s == NULL) {
-        return 50;
+    if (s == NULL || strcmp(s, "auto") == 0) {
+        return -1;
     }
     if (strcmp(s, "vary") == 0) {
         return turns[__atomic_fetch_add(&turn, 1u, __ATOMIC_RELAXED) % (sizeof(turns) / sizeof(turns[0]))];
@@ -841,63 +946,201 @@ static inline long zc_vk_share(void) {
     return share < 0 ? 0 : share > 100 ? 100 : share;
 }
 
-/* One whole loop: Vulkan takes the last ZC_VK_SHARE percent, the CPU threads the rest. */
+static inline long zc_vk_env(const char *name, long otherwise) {
+    const char *s = getenv(name);
+    long v = s != NULL ? strtol(s, NULL, 10) : otherwise;
+    return v < 0 ? 0 : v;
+}
+
+#ifdef ZC_VK_AVAILABLE
+/* What the device did during one loop. */
+typedef struct {
+    uint32_t runs;
+    uint32_t pieces;
+    ZcVkTimes times;
+} ZcVkTally;
+
+static inline void zc_vk_tally(ZcVkTally *t, const ZcVkJob *job) {
+    t->runs += 1;
+    t->pieces += job->pieces;
+    t->times.copy_in_ns += job->times.copy_in_ns;
+    t->times.trip_ns += job->times.trip_ns;
+    t->times.device_ns += job->times.device_ns;
+    t->times.copy_out_ns += job->times.copy_out_ns;
+}
+
+/* Wait for a job and account for it. Rows not brought back after a lost device
+ * are run here; the ones already back must not run again (`+=` would apply twice). */
+static inline int zc_vk_finish(ZcVkJob *job, ZcVkRows *rows, ZcVkTally *tally) {
+    if (zc_vk_end(job) != 0) {
+        rows->fn((int64_t)job->back, (int64_t)job->hi, ZC_PAR_MAX_THREADS - 1u, rows->ctx);
+        return -1;
+    }
+    zc_vk_tally(tally, job);
+    return 0;
+}
+
+/* Take `want` rows (at least `least`) from the back for the device, starting on a
+ * workgroup boundary. 0 when what is left is not worth a trip. Lock held. */
+static inline int zc_vk_claim(ZcVkRows *rows, int64_t want, int64_t local, int64_t least, int64_t *first,
+                              int64_t *last) {
+    const int64_t left = rows->back - rows->front;
+    if (left <= 0 || left < least) {
+        return 0;
+    }
+    want = want < least ? least : want;
+    want = want > left ? left : want < 1 ? 1 : want;
+    int64_t a = (rows->back - want) / local * local;
+    if (a < rows->front) {
+        a = (rows->front + local - 1) / local * local;
+    }
+    if (a >= rows->back) {
+        return 0;
+    }
+    *first = a;
+    *last = rows->back;
+    rows->back = a;
+    return 1;
+}
+
+/* Auto mode: send the device runs of rows taken from the back, the next one sized
+ * by how fast each side has been going. [first, last) is already claimed. */
+static inline void zc_vk_drive(ZcVkKernel *k, const ZcVkArg *args, const uint32_t *push, ZcVkRows *rows,
+                               uint64_t piece, int64_t first, int64_t last, ZcVkTally *tally) {
+    const int64_t least = zc_vk_env("ZC_VK_MIN", 65536);
+    const uint64_t start_ns = zc_vk_now();
+    for (;;) {
+        ZcVkJob job;
+        const uint64_t t0 = zc_vk_now();
+        if (zc_vk_begin_pieces(&job, k, args, push, first, last, piece) != NULL) {
+            pthread_mutex_lock(&rows->lock);
+            rows->back = last; /* only this thread moves `back` */
+            pthread_mutex_unlock(&rows->lock);
+            return;
+        }
+        if (zc_vk_finish(&job, rows, tally) != 0) {
+            return;
+        }
+        /* rows per ns, copies and launch included */
+        const double device_rate = (double)(last - first) / (double)(zc_vk_now() - t0 + 1u);
+        const double cpu_rate = (double)__atomic_load_n(&rows->cpu_done, __ATOMIC_RELAXED) /
+                                (double)(zc_vk_now() - start_ns + 1u);
+        pthread_mutex_lock(&rows->lock);
+        const int64_t left = rows->back - rows->front;
+        /* Not worth a trip when the CPU would be done before it. */
+        const int cpu_wins = cpu_rate > 0.0 && (double)left / cpu_rate < 3.0 * (double)zc_vk.launch_ns;
+        const int64_t want = (int64_t)((double)left * 0.75 * device_rate / (device_rate + cpu_rate));
+        const int more = !cpu_wins && zc_vk_claim(rows, want, (int64_t)k->local, least, &first, &last);
+        pthread_mutex_unlock(&rows->lock);
+        if (!more) {
+            return;
+        }
+    }
+}
+
+/* Open the device and build the shader before the CPU threads start, so that the
+ * first loop does not time the driver's set-up. */
+static inline int zc_vk_prepare(ZcVkKernel *k) {
+    pthread_mutex_lock(&zc_vk.lock);
+    if (zc_vk.state == 0) {
+        zc_vk.state = zc_vk_open_locked() == 0 ? 1 : -1;
+        if (zc_vk.state == 1) {
+            zc_vk_calibrate_locked();
+            if (zc_vk_trace()) {
+                fprintf(stderr, "zc-vk: device clock %s, launch %llu us\n",
+                        zc_vk.clock > 0 ? "checked" : zc_vk.clock < 0 ? "not used" : "not checked",
+                        (unsigned long long)(zc_vk.launch_ns / 1000));
+            }
+        }
+    }
+    if (zc_vk.state == 1 && k->state == 0 && k->nargs <= zc_vk.props.limits.maxPerStageDescriptorStorageBuffers) {
+        k->state = zc_vk_build_locked(k) == 0 ? 1 : -1;
+    }
+    const int ok = zc_vk.state == 1 && k->state == 1;
+    pthread_mutex_unlock(&zc_vk.lock);
+    return ok;
+}
+#endif /* ZC_VK_AVAILABLE */
+
+/* One whole loop, the CPU threads and Vulkan working at the same time. */
 static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t *push,
                              int64_t lo, int64_t hi, ZcParRangeFn cpu_fn, void *ctx) {
     if (hi <= lo) {
         return;
     }
-    long share = zc_vk_share();
+    const long share = zc_vk_share();
     if (share == 0 || lo < 0 || hi > INT32_MAX) {
         zc_vk_all_cpu(lo, hi, cpu_fn, ctx, share == 0 ? "ZC_VK_SHARE=0" : "range outside 32 bits");
         return;
     }
-    /* The device starts on a workgroup boundary, the CPU takes what is before. */
-    int64_t mid = lo + (hi - lo) * (100 - share) / 100;
-    mid = (mid + k->local - 1) / k->local * k->local;
-    if (mid >= hi) {
-        zc_vk_all_cpu(lo, hi, cpu_fn, ctx, "range smaller than one workgroup");
-        return;
-    }
 #ifdef ZC_VK_AVAILABLE
-    /* The CPU part stops the program on a bad index, so the whole range is checked first. */
+    /* The CPU side stops the program on a bad index, so the whole range is checked first. */
     const char *why = zc_vk_refusal(k, args, lo, hi);
-#else
-    const char *why = NULL;
-#endif
+    if (why == NULL && share < 0 && hi - lo < zc_vk_env("ZC_VK_MIN", 65536)) {
+        why = "too few rows to be worth a trip";
+    }
+    /* In a fixed split the device starts on a workgroup boundary, the CPU takes what is before. */
+    int64_t mid = share < 0 ? hi : lo + (hi - lo) * (100 - share) / 100;
+    mid = (mid + k->local - 1) / k->local * k->local;
+    if (why == NULL && share > 0 && mid >= hi) {
+        why = "range smaller than one workgroup";
+    }
+    if (why == NULL && !zc_vk_prepare(k)) {
+        why = "no usable Vulkan device";
+    }
+    const long chunk = zc_vk_env("ZC_VK_CHUNK", 262144);
+    const uint64_t piece = (uint64_t)chunk;
     ZcVkJob job;
-    if (why == NULL) {
-        const char *c = getenv("ZC_VK_CHUNK");
-        long piece = c != NULL ? strtol(c, NULL, 10) : 262144;
-        why = zc_vk_begin_pieces(&job, k, args, push, mid, hi, piece > 0 ? (uint64_t)piece : 0u);
+    if (why == NULL && share > 0) {
+        why = zc_vk_begin_pieces(&job, k, args, push, mid, hi, piece);
     }
     if (why != NULL) {
         zc_vk_all_cpu(lo, hi, cpu_fn, ctx, why);
         return;
     }
-    if (mid > lo) {
-        zc_par_for_range(lo, mid, 1024, zc_vk_threads(), cpu_fn, ctx);
-    }
-    if (zc_vk_end(&job) != 0) {
-        /* Rows already brought back are done: running them again could apply
-         * `+=` twice. */
-        zc_vk_all_cpu((int64_t)job.back, hi, cpu_fn, ctx, "device lost");
-        return;
-    }
-    if (zc_vk_trace()) {
-#ifdef ZC_VK_AVAILABLE
-        fprintf(stderr, "zc-vk: cpu [%lld,%lld) vulkan [%lld,%lld) on %s", (long long)lo, (long long)mid,
-                (long long)mid, (long long)hi, zc_vk.props.deviceName);
-        fprintf(stderr, " (copy in %llu us, trip %llu us, shader %llu us%s, copy out %llu us, %u threads)\n",
-                (unsigned long long)(job.times.copy_in_ns / 1000), (unsigned long long)(job.times.trip_ns / 1000),
-                (unsigned long long)(job.times.device_ns / 1000),
-                zc_vk.clock < 0 ? " [device clock rejected]" : "",
-                (unsigned long long)(job.times.copy_out_ns / 1000), zc_vk_threads());
-        if (job.pieces > 1) {
-            fprintf(stderr, "zc-vk: results came back in %u pieces\n", job.pieces);
+
+    ZcVkRows rows;
+    zc_vk_rows_open(&rows, lo, share < 0 ? hi : mid, cpu_fn, ctx);
+    /* In auto mode the device takes its first run before any CPU thread starts. */
+    int64_t first = hi, last = hi;
+    const int claimed = share < 0 && zc_vk_claim(&rows, (hi - lo) / 8, (int64_t)k->local,
+                                                  zc_vk_env("ZC_VK_MIN", 65536), &first, &last);
+    const uint32_t nthreads = zc_vk_threads();
+    pthread_t threads[ZC_PAR_MAX_THREADS];
+    ZcVkHand hands[ZC_PAR_MAX_THREADS];
+    const uint32_t started = rows.front < rows.back ? zc_vk_hands(&rows, nthreads, threads, hands) : 0;
+
+    /* This thread looks after the device. */
+    ZcVkTally tally = {0};
+    if (share < 0) {
+        if (claimed) {
+            zc_vk_drive(k, args, push, &rows, piece, first, last, &tally);
         }
-#endif
+    } else {
+        (void)zc_vk_finish(&job, &rows, &tally);
     }
+    const long long met = (long long)rows.back;
+    zc_vk_rows_close(&rows, started, threads);
+
+    if (zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: cpu [%lld,%lld) vulkan [%lld,%lld) on %s", (long long)lo, met, met,
+                (long long)hi, zc_vk.props.deviceName);
+        fprintf(stderr, " (%s, %u runs, copy in %llu us, trip %llu us, shader %llu us%s, copy out %llu us, %u threads)\n",
+                share < 0 ? "auto" : "fixed", tally.runs, (unsigned long long)(tally.times.copy_in_ns / 1000),
+                (unsigned long long)(tally.times.trip_ns / 1000),
+                (unsigned long long)(tally.times.device_ns / 1000),
+                zc_vk.clock < 0 ? " [device clock not used]" : "",
+                (unsigned long long)(tally.times.copy_out_ns / 1000), nthreads);
+        if (tally.pieces > tally.runs) {
+            fprintf(stderr, "zc-vk: results came back in %u pieces\n", tally.pieces);
+        }
+    }
+#else
+    (void)k;
+    (void)args;
+    (void)push;
+    zc_vk_all_cpu(lo, hi, cpu_fn, ctx, "built without Vulkan headers");
+#endif
 }
 
 /* ---- Plain callbacks, for a scheduler that does not know about Vulkan ---------
