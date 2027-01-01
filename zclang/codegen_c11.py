@@ -23552,6 +23552,12 @@ class _C11Codegen:
             self._emit_line(f"__asm__{qualifier}({template} : " + " : ".join(sections) + ");")
             return "0u"
 
+        if bname == "field_ptr":
+            field = expr.args[0]
+            base = self._emit_expr(field.target)
+            base_ty = self.tc.type_of(field.target)
+            return f"(&(({base})->{self._c_field_name_for_ty(base_ty.elem, field.field)}))"
+
         if bname == "ptr_add":
             p_ty = self.tc.type_of(expr.args[0])
             assert isinstance(p_ty, PtrTy)
@@ -23903,7 +23909,7 @@ class _C11Codegen:
 
         if bname in ("len", "cap", "as_ptr", "push", "pop", "get", "set"):
             arr_ty = self.tc.type_of(expr.args[0])
-            if bname == "as_ptr" and isinstance(arr_ty, (StructTy, PrimTy)):
+            if bname == "as_ptr" and isinstance(arr_ty, (StructTy, PrimTy, PtrTy)):
                 elem_c = self._c_val_type(arr_ty)
                 res_p_ty = self.tc.type_of(expr)
                 is_const_p = isinstance(res_p_ty, PtrTy) and res_p_ty.is_const

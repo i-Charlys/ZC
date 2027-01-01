@@ -24,7 +24,7 @@ from zclang.c_lift_ast import (
     CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
     CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
-    CStmtExpr, CStrLit, CTernary, CType,
+    CSizeof, CStmtExpr, CStrLit, CTernary, CType,
     CUnaryOp, CVarDecl, CWhile,
 )
 
@@ -236,6 +236,10 @@ def _ends_in_endless_loop(st) -> bool:
 _RAW_ONLY = r"\b(?:raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_ptr|asm|asm_volatile|null)\b|\bas \*|\bas const \*"
 
 
+_PLAIN_NAME_RE = re.compile(r"[A-Za-z_]\w*")
+_LAYOUT_ATTR_RE = re.compile(r"\b(?:__)?(?:aligned|packed|mode|vector_size|transparent_union)(?:__)?\b|\b_Alignas\b")
+
+
 def _ident(name: str) -> str:
     return name + "_" if name in _ZC_RESERVED else name
 
@@ -329,7 +333,65 @@ class _Fn:
         s, t, lit = self.expr(e)
         return self.cast(s, t, dst, lit)
 
+    def size_of(self, e: CSizeof) -> int:
+        """LP64 size of a scalar or pointer; aggregates are refused, not guessed."""
+        if e.target_type is not None:
+            if e.target_type.array_dims:
+                raise ZC64Error(f"`sizeof` of an array is not supported yet (in `{self.fn.name}`)")
+            ty = self.ctype(e.target_type)
+        else:
+            named = e.expr
+            if isinstance(named, CIdent) and named.name not in self.scope:
+                g = self.tr.globals.get(named.name)
+                if g is not None and g.type.array_dims:
+                    raise ZC64Error(f"`sizeof` of an array is not supported yet (in `{self.fn.name}`)")
+            saved = list(self.pre)
+            ty = self.expr(named)[1]  # sizeof does not evaluate its operand
+            self.pre = saved
+        if ty.ptr or ty.is_fnptr:
+            return 8
+        if ty.base == "bool" or ty.base == "void":
+            return 1  # GNU C: sizeof(void) is 1
+        if ty.base in _INT_BITS:
+            return _INT_BITS[ty.base][0] // 8
+        raise ZC64Error(f"`sizeof` of `{ty.zc()}` is not supported yet (in `{self.fn.name}`)")
+
+    def constant_of(self, e: CExpr) -> Optional[int]:
+        """Value of a condition GCC folds, so that only the branch it keeps is translated."""
+        if isinstance(e, (CIntLit, CCharLit)):
+            return e.value
+        if isinstance(e, CSizeof):
+            return self.size_of(e)
+        if isinstance(e, CUnaryOp) and e.op == "!":
+            v = self.constant_of(e.operand)
+            return None if v is None else int(not v)
+        if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+            if e.callee.name == "__builtin_constant_p" and len(e.args) == 1:
+                return int(isinstance(e.args[0], (CIntLit, CCharLit)))
+            if e.callee.name == "__builtin_expect" and len(e.args) == 2:
+                return self.constant_of(e.args[0])
+        if not isinstance(e, CBinOp):
+            return None
+        a = self.constant_of(e.left)
+        if e.op in ("&&", "||"):
+            if a is None:
+                return None
+            if bool(a) == (e.op == "||"):
+                return int(e.op == "||")
+            b = self.constant_of(e.right)
+            return None if b is None else int(bool(b))
+        compare = {"==": int.__eq__, "!=": int.__ne__, "<": int.__lt__, ">": int.__gt__,
+                   "<=": int.__le__, ">=": int.__ge__}.get(e.op)
+        if compare is None or a is None:
+            return None
+        b = self.constant_of(e.right)
+        # Negative constants would need C's signed/unsigned conversion: leave those to run.
+        return None if b is None or a < 0 or b < 0 else int(compare(a, b))
+
     def cond(self, e: CExpr) -> str:
+        known = self.constant_of(e)
+        if known is not None:
+            return "true" if known else "false"
         if isinstance(e, CUnaryOp) and e.op == "!":
             return f"!({self.cond(e.operand)})"
         if isinstance(e, CBinOp) and e.op in ("&&", "||"):
@@ -361,6 +423,9 @@ class _Fn:
             return _lit(e.value, ty), ty, e.value
         if isinstance(e, CCharLit):
             return _lit(e.value, INT), INT, e.value
+        if isinstance(e, CSizeof):
+            size = self.size_of(e)
+            return _lit(size, U64), U64, size
         if isinstance(e, CIdent):
             if e.name in self.scope:
                 ty = self.scope[e.name]
@@ -397,12 +462,23 @@ class _Fn:
             s, t = self.element(e.base, e.index)
             return self.load(s, t), t.deref(), None
         if isinstance(e, CMember):
-            ptr, field_ty = self.member_base(e)
-            read = f"raw_read({ptr}).{_ident(e.field)}"
+            ptr, field_ty = self.field_ptr(e)
+            if field_ty.base == "struct" and not field_ty.ptr:
+                raise ZC64Error(f"copying a struct member is not supported yet (in `{self.fn.name}`)")
+            read = f"raw_read({ptr})"
             if field_ty.is_address:
                 return f"({read} as {field_ty.zc()})", field_ty, None
             return read, field_ty, None
         if isinstance(e, CTernary):
+            known = self.constant_of(e.cond)
+            if known is not None:
+                taken, dropped = (e.then_expr, e.else_expr) if known else (e.else_expr, e.then_expr)
+                s, t, lit = self.expr(taken)
+                # The dead arm still takes part in the result type; a cast states it.
+                if isinstance(dropped, CCast) and t.is_int:
+                    dst = _common(t, self.ctype(dropped.target_type))
+                    return self.cast(s, t, dst, lit), dst, lit
+                return s, t, lit
             c = self.cond(e.cond)
             _, t1, l1 = self.peek(e.then_expr)
             _, t2, l2 = self.peek(e.else_expr)
@@ -550,9 +626,7 @@ class _Fn:
         if e.op == "!":
             return f"!({self.cond(e.operand)})", BOOL, None
         if e.op == "&":
-            if isinstance(e.operand, CIdent) and e.operand.name in self.struct_locals:
-                return _ident(e.operand.name), Ty("struct", 1, False, self.scope[e.operand.name].name), None
-            raise ZC64Error(f"address-of is only supported on local structs (in `{self.fn.name}`)")
+            return self.address_of(e.operand)
         s, t, lit = self.expr(e.operand)
         if e.op == "*":
             return self.load(s, t), t.deref(), None
@@ -567,6 +641,30 @@ class _Fn:
         if e.op == "+":
             return v, t2, lit
         raise ZC64Error(f"unary `{e.op}` is not supported in `{self.fn.name}`")
+
+    def address_of(self, e: CExpr) -> Tuple[str, Ty, Optional[int]]:
+        def pointer_to(t: Ty) -> Ty:
+            if t.is_fnptr:
+                raise ZC64Error(f"address of a function pointer is not supported yet (in `{self.fn.name}`)")
+            return Ty(t.base, t.ptr + 1, t.const, t.name)
+
+        if isinstance(e, CIdent) and e.name in self.scope:
+            ty = self.scope[e.name]
+            if e.name in self.struct_locals:
+                return _ident(e.name), pointer_to(ty), None
+            return f"as_ptr({_ident(e.name)})", pointer_to(ty), None
+        if isinstance(e, CMember):
+            ptr, field_ty = self.field_ptr(e)
+            if field_ty.is_address:
+                # The field is stored as u64: say what it points at.
+                return f"({ptr} as {pointer_to(field_ty).zc()})", pointer_to(field_ty), None
+            return ptr, pointer_to(field_ty), None
+        if isinstance(e, CIndex):
+            s, t = self.element(e.base, e.index)
+            return s, t, None
+        if isinstance(e, CUnaryOp) and e.op == "*":
+            return self.expr(e.operand)
+        raise ZC64Error(f"unsupported address-of in `{self.fn.name}`")
 
     def assign(self, e: CAssign) -> str:
         """Queue the store in `self.pre`; return the expression that reads the target back."""
@@ -591,6 +689,15 @@ class _Fn:
         elif isinstance(t, CIndex):
             s, pty = self.element(t.base, t.index)
             ptr = s
+        elif isinstance(t, CMember):
+            ptr, field_ty = self.field_ptr(t)
+            if field_ty.base == "struct" and not field_ty.ptr:
+                raise ZC64Error(f"assigning a whole struct member is not supported yet (in `{self.fn.name}`)")
+            if field_ty.is_address:
+                v = self.value(value, field_ty)
+                self.pre.append(f"raw_write({ptr}, ({v}) as u64)")
+                return f"(raw_read({ptr}) as {field_ty.zc()})"
+            pty = Ty(field_ty.base, field_ty.ptr + 1, False, field_ty.name)
         else:
             raise ZC64Error(f"unsupported assignment target in `{self.fn.name}`")
         v = self.value(value, pty.deref())
@@ -611,19 +718,51 @@ class _Fn:
     def load(ptr: str, pty: Ty) -> str:
         return f"{'volatile' if pty.volatile else 'raw'}_read({ptr})"
 
+    def field_ptr(self, e: CMember) -> Tuple[str, Ty]:
+        """ZC pointer to the member, and the member's type."""
+        base, field_ty = self.member_base(e)
+        struct_name = self.member_of
+        if struct_name in self.tr.packed.values():
+            if len(self.tr.struct_fields(struct_name)) != 1:
+                raise ZC64Error(f"address of a member of a packed struct is not supported yet (in `{self.fn.name}`)")
+            # The one member starts where the struct does.
+            qual = "const " if self.member_const else ""
+            return f"({base} as {qual}*{field_ty.zc()})", field_ty
+        if not _PLAIN_NAME_RE.fullmatch(base):
+            base = f"({base})"  # no temporary: the access may sit behind `&&` or `||`
+        return f"as_ptr({base}.{_ident(e.field)})", field_ty
+
     def member_base(self, e: CMember) -> Tuple[str, Ty]:
+        const = False
         if e.is_arrow:
             s, t, _ = self.expr(e.base)
             if t.base != "struct" or t.ptr != 1:
                 raise ZC64Error(f"`->` on a non struct pointer in `{self.fn.name}`")
             name = t.name
+            const = t.const
         elif isinstance(e.base, CIdent) and e.base.name in self.struct_locals:
             s, name = _ident(e.base.name), self.scope[e.base.name].name
+        elif isinstance(e.base, CMember):
+            s, inner = self.field_ptr(e.base)
+            if inner.base != "struct" or inner.ptr:
+                raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
+            name = inner.name
+        elif isinstance(e.base, CUnaryOp) and e.base.op == "*":
+            s, t, _ = self.expr(e.base.operand)
+            if t.base != "struct" or t.ptr != 1:
+                raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
+            name = t.name
+        elif isinstance(e.base, CIndex):
+            s, t = self.element(e.base.base, e.base.index)
+            if t.base != "struct" or t.ptr != 1:
+                raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
+            name = t.name
         else:
             raise ZC64Error(f"unsupported member access in `{self.fn.name}`")
         struct_fields = self.tr.struct_fields(name)
         if e.field not in struct_fields:
             raise ZC64Error(f"unknown field `{name}.{e.field}`")
+        self.member_of, self.member_const = name, const
         return s, struct_fields[e.field]
 
     def call(self, e: CCall) -> Tuple[str, Ty, Optional[int]]:
@@ -636,6 +775,8 @@ class _Fn:
                 known = int(isinstance(e.args[0], (CIntLit, CCharLit)))
                 return _lit(known, INT), INT, known
             target = self.tr.defined.get(callee.name)
+            if target is not None:
+                self.tr.needed.add(callee.name)
             if target is None:
                 target = self.tr.prototypes.get(callee.name)
                 _require_symbol(callee.name)
@@ -717,7 +858,7 @@ class _Fn:
 
     def declare_struct(self, st: CVarDecl, ty: Ty) -> None:
         struct_fields = self.tr.struct_fields(ty.name)
-        words = len(struct_fields)  # upper bound: no field is wider than 8 bytes
+        words = len(struct_fields)  # upper bound: no scalar field is wider than 8 bytes
         name = _ident(st.name)
         items: Dict[str, CExpr] = {}
         if st.init is not None:
@@ -729,6 +870,8 @@ class _Fn:
                 items[d.lstrip(".") if d else names[i]] = item
         values = []
         for fname, fty in struct_fields.items():
+            if fty.base == "struct" and not fty.ptr:
+                raise ZC64Error(f"initializing the nested struct `{ty.name}.{fname}` is not supported yet")
             if fname in items:
                 v = self.value(items[fname], fty)
                 if fty.is_address:
@@ -872,6 +1015,21 @@ class _Fn:
         self.emit(f"{word}({', '.join(args)})")
 
     def if_chain(self, st: CIf, head: str) -> None:
+        known = self.constant_of(st.cond)
+        if known is not None and head == "if":
+            taken, dropped = (st.then_branch, st.else_branch) if known else (st.else_branch, st.then_branch)
+            if not any(isinstance(n, (CLabel, CCase)) for n in _walk(dropped)):
+                if taken is None:
+                    return
+                inner = taken.stmts if isinstance(taken, CBlock) else (taken,)
+                if not any(isinstance(n, CVarDecl) for n in inner):
+                    for sub in inner:  # inline, so that a `return` still ends the function
+                        self.stmt(sub)
+                    return
+                self.emit("if true {")
+                self.block(taken)
+                self.emit("}")
+                return
         c = self.cond(st.cond)
         self.flush()
         self.emit(f"{head} {c} {{")
@@ -912,6 +1070,8 @@ class _Fn:
                 target = node.operand
             if isinstance(target, CIdent):
                 assigned.add(target.name)
+            if isinstance(node, CUnaryOp) and node.op == "&" and isinstance(node.operand, CIdent):
+                assigned.add(node.operand.name)
             if isinstance(node, CAsmStmt):
                 assigned |= {e.name for _, _, e in node.outputs or () if isinstance(e, CIdent)}
         params = []
@@ -1039,15 +1199,21 @@ class Translator:
             decl = self.structs.get(name)
             if decl is None:
                 raise ZC64Error(f"struct `{name}` has no definition in this file")
+            if _LAYOUT_ATTR_RE.search(self.source_of(decl.span)):
+                # The ZC struct carries no attribute: its offsets would differ.
+                raise ZC64Error(f"struct `{name}` changes its layout with an attribute: not supported yet")
             out: Dict[str, Ty] = {}
             for f in decl.fields:
                 if f.bitfield_width is not None or not f.name:
                     raise ZC64Error(f"bitfields and anonymous members are not supported (`{name}`)")
                 out[f.name] = self.ty(f.type)
                 if out[f.name].base == "struct" and not out[f.name].ptr:
-                    raise ZC64Error(f"nested struct `{name}.{f.name}` is not supported yet")
+                    self.struct_fields(out[f.name].name)
             self.used_structs[name] = out
         return self.used_structs[name]
+
+    def source_of(self, span) -> str:
+        return "\n".join(self.source_lines[span.line - 1 : max(span.end_line, span.line)])
 
     def check_linkage(self, fn) -> None:
         """Fail on a linkage attribute that the ZC output would silently lose."""
@@ -1099,23 +1265,13 @@ class Translator:
             return False
         return not (fn.is_extern and fn.is_inline and "gnu_inline" in self.header_of(fn.span))
 
-    def live_functions(self) -> Set[str]:
-        """Functions the object file needs: external ones and what they reach."""
-        todo = [
+    def roots(self) -> List[str]:
+        """Functions the object file needs by itself; the rest follow from their calls."""
+        names = [
             name for name, f in self.defined.items()
             if self.emits_symbol(f) or _USED_ATTR_RE.search(self.header_of(f.span))
         ]
-        todo += [name for name in self.addressable() if name in self.defined]
-        live: Set[str] = set()
-        while todo:
-            name = todo.pop()
-            if name not in live:
-                live.add(name)
-                todo += [
-                    n.name for n in _walk(self.defined[name].body)
-                    if isinstance(n, CIdent) and n.name in self.defined
-                ]
-        return live
+        return names + [name for name in self.addressable() if name in self.defined]
 
     def constant(self, e, name: str) -> int:
         """Value of an integer constant expression in a global initializer."""
@@ -1208,14 +1364,19 @@ class Translator:
             # What other files can see, and what a section collects, must exist.
             if _is_defined(g) and (not g.is_static or g.link_section):
                 self.use_global(name)
-        live = self.live_functions()
+        self.needed = set(self.roots())
+        done: Dict[str, List[str]] = {}
+        while self.needed - done.keys():
+            # Source order, so that the output does not depend on hashing.
+            name = next(f.name for f in self.unit.functions if f.name in self.needed - done.keys() and f.body is not None)
+            fn = self.defined[name]
+            self.check_linkage(fn)
+            if self.emits_symbol(fn):
+                _require_symbol(fn.name)
+            done[name] = _Fn(self, fn).translate()
         for name in dict.fromkeys(f.name for f in self.unit.functions if f.body is not None):
-            if name in live:
-                fn = self.defined[name]
-                self.check_linkage(fn)
-                if self.emits_symbol(fn):
-                    _require_symbol(fn.name)
-                bodies.extend(_Fn(self, fn).translate())
+            if name in done:
+                bodies.extend(done[name])
                 bodies.append("")
         head = [
             "// Generated by zclang.c_lift_zc64 from C (--abi=native64).",

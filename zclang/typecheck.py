@@ -2745,6 +2745,19 @@ class TypeChecker:
         self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], pty.elem))
         return self._record_expr(expr, UNIT_TY)
 
+    def _check_field_ptr(self, expr: Any, field_expr: Any, base_ty: Any) -> Type:
+        """`as_ptr(p.field)` for `p: *S`: C's `&p->field`, without reading `*p`."""
+        info = self.structs.get(base_ty.elem.name)
+        finfo = info.field_map.get(field_expr.field) if info is not None else None
+        if finfo is None or info.layout in ("soa", "packed") or isinstance(finfo.ty, FixedArrayTy):
+            raise ZcError.single(
+                code="E2006",
+                message=f"cannot take the address of field `.{field_expr.field}` of `{base_ty.elem.name}`",
+                span=field_expr.span,
+            )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="field_ptr")
+        return self._record_expr(expr, PtrTy(finfo.ty, is_const=base_ty.is_const))
+
     def _check_inline_asm(self, expr: Any, name: str) -> Type:
         """`asm(template, operands...)`: GCC extended asm, passed through unchanged.
 
@@ -7731,6 +7744,10 @@ class TypeChecker:
                         span=expr.span,
                     )
                 arg_expr = expr.args[0]
+                if isinstance(arg_expr, FieldExpr) and self._raw_depth > 0:
+                    base_ty = self._with_extern_arg(False, lambda: self._synth_expr(arg_expr.target))
+                    if isinstance(base_ty, PtrTy) and isinstance(base_ty.elem, StructTy):
+                        return self._check_field_ptr(expr, arg_expr, base_ty)
                 arg_ty = self._with_extern_arg(False, lambda: self._synth_expr(arg_expr))
                 if is_error_type(arg_ty):
                     return self._record_expr(expr, ERROR_TY)
@@ -7770,7 +7787,7 @@ class TypeChecker:
                                     ptr_is_const = True
                     self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="as_ptr")
                     return self._record_expr(expr, PtrTy(arg_ty.elem, is_const=ptr_is_const))
-                if isinstance(arg_ty, (StructTy, PrimTy)) and is_lvalue(arg_expr):
+                if isinstance(arg_ty, (StructTy, PrimTy, PtrTy)) and is_lvalue(arg_expr):
                     root: Expr = arg_expr
                     while isinstance(root, (FieldExpr, IndexExpr)):
                         root = root.target

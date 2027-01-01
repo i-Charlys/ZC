@@ -348,6 +348,27 @@ class TestNative64Zc(unittest.TestCase):
         self.assertNotIn("raw {", plain.split("fn plain")[1])
         self.assertIn("raw {", follow)
 
+    def test_member_stores_and_addresses(self) -> None:
+        source = (
+            "struct inner { int a; };\n"
+            "struct outer { char tag; struct inner in; unsigned long n; };\n"
+            "void f(struct outer *o) { o->in.a += 5; o->n++; }\n"
+        )
+        zc = translate_unit(parse_c_source(source), source=source)
+        self.assertIn("as_ptr(", zc)
+        compiler = str(Path(__file__).resolve().parents[1] / "bin" / "zc")
+        with tempfile.TemporaryDirectory() as tmp:
+            out, gen = Path(tmp) / "m.zc", Path(tmp) / "m.c"
+            out.write_text(zc)
+            run = subprocess.run([compiler, "--emit-lib", "--emit-c", str(gen), str(out)], capture_output=True, text=True)
+            self.assertEqual(run.returncode, 0, run.stderr)
+            self.assertIn("->n", gen.read_text())
+
+    def test_struct_with_a_layout_attribute_is_refused(self) -> None:
+        source = "struct s { char a; long b; } __attribute__((packed));\nlong f(struct s *p) { return p->b; }\n"
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(source), source=source)
+
     def test_mutable_global_needs_raw(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             res = _compile_zc(

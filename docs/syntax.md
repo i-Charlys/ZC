@@ -612,3 +612,9 @@ raw {
     asm("rep; bsf %1,%0", asm_out("=r", as_ptr(x)), asm_in("rm", x))
 }
 ```
+
+## The address of a field
+
+Inside `raw`, `as_ptr(p.field)` with `p: *S` is C's `&p->field`. Read and write
+a field through it with `raw_read` / `raw_write`.
+
