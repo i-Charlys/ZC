@@ -7144,6 +7144,23 @@ class TypeChecker:
                 self.call_targets[id(expr)] = CallTargetInfo(kind="extern", name=name)
                 return self._record_expr(expr, efn.return_type)
 
+            if name == "assert" and name not in self.fns:
+                if len(expr.args) not in (1, 2):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`assert` expects 1 or 2 arguments (cond, \"message\"), found {len(expr.args)}",
+                        span=expr.span,
+                    )
+                self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], BOOL_TY))
+                if len(expr.args) == 2 and not isinstance(expr.args[1], BytesLitExpr):
+                    raise ZcError.single(
+                        code="E2001",
+                        message="the `assert` message must be a string literal",
+                        span=expr.args[1].span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="assert")
+                return self._record_expr(expr, UNIT_TY)
+
             if name == "select":
                 if len(expr.args) != 3:
                     raise ZcError.single(

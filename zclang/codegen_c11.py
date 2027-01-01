@@ -16438,6 +16438,49 @@ class _C11Codegen:
         self._emit_line(f"if ({cond}) {{ {otmp}.is_some = true; {otmp}.val = ({c_dst}){tmp}; }} else {{ {otmp}.is_some = false; {otmp}.val = ({c_dst})0; }}")
         return otmp
 
+    def _emit_assert(self, expr: CallExpr) -> str:
+        """`assert(cond[, "msg"])`: trap with the source location; a comparison of
+        two same-typed scalars also reports both operands (idea from Blood, MIT)."""
+        cond = expr.args[0]
+        where = f"{_Path(expr.span.file).name}:{expr.span.start_line}:{expr.span.start_col}"
+        c_where = _c_string_literal(where)
+        c_msg = "NULL"
+        if len(expr.args) == 2:
+            msg = expr.args[1]
+            assert isinstance(msg, BytesLitExpr)
+            c_msg = _c_string_literal(msg.value.decode("utf-8", "replace"))
+
+        kind: Optional[str] = None
+        if isinstance(cond, BinExpr) and cond.op in ("==", "!=", "<", "<=", ">", ">="):
+            lty = self.tc.type_of(cond.left)
+            if isinstance(lty, PrimTy) and lty == self.tc.type_of(cond.right):
+                if lty in (F32_TY, F64_TY):
+                    kind = "f64"
+                elif lty == BOOL_TY:
+                    kind = "u64"
+                else:
+                    parsed = parse_int_prim_name(lty.name)
+                    if parsed is not None:
+                        kind = "i64" if parsed[0] else "u64"
+
+        if kind is None:
+            c_val = self._emit_expr(cond)
+            self._emit_line(f"if (ZC_RT_UNLIKELY(!({c_val}))) {{ zc_rt_assert_fail({c_where}, {c_msg}); }}")
+            return "0u"
+
+        # Bind both sides once, left to right, so the values reported are the values compared.
+        c_ty = self._c_val_type(self.tc.type_of(cond.left))
+        lhs = self._fresh_tmp("asl")
+        self._emit_line(f"{c_ty} {lhs} = {self._emit_expr(cond.left)};")
+        rhs = self._fresh_tmp("asr")
+        self._emit_line(f"{c_ty} {rhs} = {self._emit_expr(cond.right)};")
+        c_cast = {"i64": "(int64_t)", "u64": "(uint64_t)", "f64": "(double)"}[kind]
+        self._emit_line(
+            f"if (ZC_RT_UNLIKELY(!({lhs} {cond.op} {rhs}))) "
+            f"{{ zc_rt_assert_fail_{kind}({c_where}, {c_msg}, {c_cast}{lhs}, {c_cast}{rhs}); }}"
+        )
+        return "0u"
+
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
         if bname == "swizzle":
             return self._emit_swizzle(expr.args[0], expr.args[1:], self.tc.type_of(expr.args[0]))
@@ -16477,6 +16520,9 @@ class _C11Codegen:
                     f"{fn_c}(({dst_sl}).data, ({dst_sl}).len, ({src_sl}).data, ({src_sl}).len, (uint32_t)({d_val}));"
                 )
             return "0u"
+
+        if bname == "assert":
+            return self._emit_assert(expr)
 
         if bname == "select":
             res_ty = self.tc.type_of(expr)

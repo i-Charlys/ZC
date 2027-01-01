@@ -127,6 +127,38 @@ _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_trap(const char *msg, 
     abort();
 }
 
+/* `assert(cond[, "msg"])` failures: source location, then both operands when the
+ * condition is a scalar comparison. */
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_head(const char *where, const char *msg) {
+    fprintf(stderr, "zclang assertion failed at %s%s%s\n", where, msg ? ": " : "", msg ? msg : "");
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail(const char *where, const char *msg) {
+    zc_rt_assert_head(where, msg);
+    abort();
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_i64(const char *where, const char *msg,
+                                                                        int64_t a, int64_t b) {
+    zc_rt_assert_head(where, msg);
+    fprintf(stderr, "  left:  %lld\n  right: %lld\n", (long long)a, (long long)b);
+    abort();
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_u64(const char *where, const char *msg,
+                                                                        uint64_t a, uint64_t b) {
+    zc_rt_assert_head(where, msg);
+    fprintf(stderr, "  left:  %llu\n  right: %llu\n", (unsigned long long)a, (unsigned long long)b);
+    abort();
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_f64(const char *where, const char *msg,
+                                                                        double a, double b) {
+    zc_rt_assert_head(where, msg);
+    fprintf(stderr, "  left:  %.17g\n  right: %.17g\n", a, b);
+    abort();
+}
+
 static inline void zc_rt_assert(bool cond, const char *msg) {
     if (ZC_RT_UNLIKELY(!cond)) {
         zc_rt_trap(msg, 0u, 0u);

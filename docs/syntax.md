@@ -404,6 +404,18 @@ fn peek(p: const *u8) -> u8 {
 
 ---
 
+### 7.1 `assert`
+
+```zc
+fn check_ring(head: u32, cap: u32) {
+    assert(head < cap, "head out of range")
+}
+```
+
+`assert(cond)` / `assert(cond, "message")` is always checked. On failure it prints `file:line:col` and aborts; when `cond` compares two scalars of the same type, both values are printed too. Each side is evaluated once. Defining your own `fn assert` replaces the builtin. The operand report is an idea from [Blood](https://github.com/anomalyco/blood) (MIT), written from scratch for ZC.
+
+---
+
 # Part II — Safety, Parallelism & Data-Oriented Model
 
 ## 8. Static Contracts & `ghost` Code
