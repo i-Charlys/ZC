@@ -189,7 +189,7 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
 
 | | C gcc | C clang | Rust | Rust avec contrôle | Go | ZC (gcc) | ZC (clang) |
 |---|---:|---:|---:|---:|---:|---:|---:|
-| tri de 4 M d'entiers, 3 fois | 1543 | 1519 | 229 | 234 | 1006 | 259 | 239 |
+| tri de 4 M d'entiers, 3 fois | 245 | 235 | 228 | 231 | 1003 | 246 | 225 |
 | table de hachage écrite à la main | 423 | 385 | 402 | 425 | 424 | 463 | 415 |
 | découpage d'un texte de 64 Mio | 125 | 104 | 120 | 144 | 128 | 123 | 110 |
 | 200 000 lignes JSON, champ cherché à la main | 3 | 3 | 6 | 7 | 6 | 6 | 6 |
@@ -199,8 +199,11 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
 | 3 M de pgcd | 208 | 161 | 161 | 161 | 207 | 206 | 161 |
 | compilation | 173 | 90 | 520 | 284 | 95 à 1000 | 2032 | 1808 |
 
-- Le tri ZC (gcc) faisait 610 ms : les contrôles de débordement de la boucle
-  de partition, retirés depuis par le test à l'entrée de la boucle.
+- Tri : le C est le même algorithme que celui de `std/sort`, porté à la main
+  sans contrôle. Avec `qsort` et sa fonction de comparaison, le C mettait
+  1,5 s, ce qui ne comparait rien. Le tri ZC (gcc) faisait 610 ms avant que les
+  contrôles de débordement de la partition soient retirés par le test à
+  l'entrée de la boucle.
 - Arbres : ZC les range dans un tableau (pas de tas), les trois autres
   allouent nœud par nœud. La méthode n'est pas la même.
 - `fib` : le compilateur ZC remplace cette récursion par une boucle.
@@ -222,7 +225,8 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
 5. Champ JSON cherché à la main : 6 ms contre 3 (mesure trop courte pour
    conclure davantage).
 6. Produit de matrices avec gcc : 10 ms contre 6 (contrôles restants).
-7. Tri : 239 à 259 contre 229 en Rust. Table de hachage : 415 à 463 contre 385
+7. Tri avec gcc : 246 ms contre 228 en Rust (clang : 225).
+8. Table de hachage : 415 à 463 contre 385
    à 423 (contrôles de débordement et d'indice).
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)
