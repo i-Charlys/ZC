@@ -105,12 +105,6 @@ def _root_name(expr: Any) -> Optional[str]:
     return expr.name if isinstance(expr, IdentExpr) else None
 
 
-def contains_loop(node: Any) -> bool:
-    if isinstance(node, (ForStmt, ForEachStmt, ParForStmt, WhileStmt)):
-        return True
-    return any(contains_loop(c) for c in _children(node))
-
-
 def _bound_names(node: Any, changed: Set[str], declared: Set[str]) -> None:
     """Names the body assigns, hands to a call, or declares."""
     if isinstance(node, AssignStmt):
@@ -379,8 +373,8 @@ class Renderer:
         self.field_of = field_of  # C member name of `array[i].field`
         self.fresh = fresh
 
-    def render(self, plan: List[Access], iv: str) -> Tuple[List[str], List[str], str]:
-        """`(lines before the loop, lines at the top of the body, "some table is large")`."""
+    def render(self, plan: List[Access], iv: str) -> Tuple[List[str], List[str]]:
+        """`(lines before the loop, lines at the top of the body)`."""
         before: List[str] = []
         body: List[str] = []
         flags: Dict[str, str] = {}
@@ -404,7 +398,7 @@ class Renderer:
             body.extend("    " + ln for ln in lines)
             body.extend("    }" for _ in range(opened[0]))
             body.append("}")
-        return before, body, " || ".join(flags.values())
+        return before, body
 
     def value(self, n: Node, row: str, lines: List[str], opened: List[int], seen: Dict[Node, str]) -> str:
         """`n` for row `row`; loads append statements and open bounds `if`s.

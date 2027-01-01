@@ -89,7 +89,7 @@ from zclang.storage_coloring import (
     StorageColorReport,
     VarStorageDecision,
 )
-from zclang.prefetch import MIN_BYTES as PREFETCH_MIN_BYTES, CArray, Renderer, contains_loop, plan_loop
+from zclang.prefetch import MIN_BYTES as PREFETCH_MIN_BYTES, CArray, Renderer, plan_loop
 from zclang.typesys import (
     BOOL_TY,
     F32_TY,
@@ -12644,59 +12644,35 @@ class _C11Codegen:
             if not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
-                pf_before, pf_body, pf_any = self._prefetch_lines(stmt, c_var)
+                pf_before, pf_body = self._prefetch_lines(stmt, c_var)
                 for line in pf_before:
                     self._emit_line(line)
-
-                def _emit_copy(lf: _LoopFrame, top: List[str]) -> None:
-                    self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
-                    self._indent += 1
-                    for line in top:
-                        self._emit_line(line)
-                    self._loop_frames.append(lf)
-                    try:
-                        self._emit_block_expr(stmt.body, expect_unit=True)
-                    finally:
-                        self._loop_frames.pop()
-                    if lf.cont_used:
-                        self._emit_line(f"{lf.cont_label}: ;")
-                    self._indent -= 1
-                    self._emit_line("}")
-
-                if pf_any and not contains_loop(stmt.body):
-                    # Two copies, so that a table in cache pays nothing, not even a branch per row.
-                    plain = _LoopFrame(
-                        label=stmt.label,
-                        cleanup_depth=frame.cleanup_depth,
-                        brk_label=frame.brk_label,
-                        cont_label=self._fresh_tmp("lcont"),
-                    )
-                    self._emit_line(f"if ({pf_any}) {{")
-                    self._indent += 1
-                    _emit_copy(frame, pf_body)
-                    self._indent -= 1
-                    self._emit_line("} else {")
-                    self._indent += 1
-                    _emit_copy(plain, [])
-                    self._indent -= 1
-                    self._emit_line("}")
-                    frame.brk_used = frame.brk_used or plain.brk_used
-                else:
-                    _emit_copy(frame, pf_body)
+                self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+                self._indent += 1
+                for line in pf_body:
+                    self._emit_line(line)
+                self._loop_frames.append(frame)
+                try:
+                    self._emit_block_expr(stmt.body, expect_unit=True)
+                finally:
+                    self._loop_frames.pop()
+                if frame.cont_used:
+                    self._emit_line(f"{frame.cont_label}: ;")
+                self._indent -= 1
+                self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
 
-    def _prefetch_lines(self, stmt: ForStmt, c_var: str) -> Tuple[List[str], List[str], str]:
+    def _prefetch_lines(self, stmt: ForStmt, c_var: str) -> Tuple[List[str], List[str]]:
         """Ask for this loop's indirect reads a few rows ahead (see `prefetch.py`).
 
-        Returns the lines before the loop, the lines at the top of its body, and the
-        C condition under which any of them does something ("" when there are none).
+        Returns the lines before the loop and the lines at the top of its body.
         """
         if not self._prefetch:
-            return [], [], ""
+            return [], []
 
         def _array(name: str) -> Optional[Tuple[_VarBinding, Type]]:
             vb = self._lookup_var(name)
@@ -12758,7 +12734,7 @@ class _C11Codegen:
         )
         plan = [a for a in plan if not _fits_in_cache(a.array)]
         if not plan:
-            return [], [], ""
+            return [], []
         renderer = Renderer(_c_array, _c_scalar, self._c_val_type, lambda _a, f: _mangle_ident(f), self._fresh_tmp)
         return renderer.render(plan, c_var)
 

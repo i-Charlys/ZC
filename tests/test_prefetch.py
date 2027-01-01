@@ -116,6 +116,28 @@ fn plain(const tab: u64[], const next: u32[]) -> u64 {
 }
 """
 
+# A bound proved at the end of the body (`j < 16`) does not hold on the first row.
+FIRST_ROW = """
+fn first_row(const idx: u32[], const tab: u64[], start: usize) -> u64 {
+    small := [1u64; 16]
+    acc: u64 := 0
+    j: usize := start
+    for i in 0..idx.len {
+        acc = acc ^ churn(tab[usize(idx[i])] ^ acc)
+        acc = acc +% small[j]
+        j = usize(i & 15)
+    }
+    acc
+}
+
+fn main() -> i32 {
+    idx := [0u32; 64]
+    tab := [7u64; 64]
+    print_u64(first_row(idx, tab, 100000))
+    0i32
+}
+"""
+
 MAIN = """
 fn main() -> i32 {
     idx := [0u32; 4096]
@@ -188,6 +210,14 @@ def test_same_output_and_same_trap() -> None:
             assert ("ZC_PF(" in _function(on_c, name)) is hints, f"{name}: expected hints={hints}"
 
 
+def test_hints_keep_every_bounds_check() -> None:
+    with tempfile.TemporaryDirectory(prefix="zc_pf_") as td:
+        c_code, p = _run(PRELUDE + FIRST_ROW, Path(td), "first")
+        assert "ZC_PF(" in c_code
+        assert p.returncode != 0 and "array index OOB" in p.stderr, (p.returncode, p.stderr)
+
+
 if __name__ == "__main__":
+    test_hints_keep_every_bounds_check()
     test_same_output_and_same_trap()
     print("test_prefetch: OK")
