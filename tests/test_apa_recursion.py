@@ -411,6 +411,25 @@ def test_signed_closed_forms_trap_like_the_source(tmp: Path) -> None:
         assert res.returncode != 0 and "overflow" in res.stderr, (name, res.returncode, res.stderr)
     certs = _collect_apa_certs(fib + "fn main() -> i64 { fib(9) }\n")
     assert certs["fib"]["max_n"] == 92, certs["fib"]
+    # A huge constant must not shrink the range of the closed form: past that range the tree
+    # recursion runs, in exponential time. `(mode, f(0), f(1), w1, w2, f(10^6))`
+    w = 3074457345618258602
+    for i, (mode, a0, a1, w1, w2, want) in enumerate((
+        ("min", 0, 1, 10, w, 9999991),
+        ("max", 0, -1, -10, -w, -9999991),
+        ("min", -3, 4, -5, w, -4999991),
+        ("max", 931, 2, -w, 2, 1000931),
+        ("min", -3, -w, 2, w, -w + 1999998),
+    )):
+        src = tmp / f"trop_{i}.zc"
+        src.write_text(
+            f"fn f(n: i64) -> i64 {{ if n <= 0 {{ return {a0} }}\n if n == 1 {{ return {a1} }}\n"
+            f" return {mode}(f(n - 1) + {w1}, f(n - 2) + {w2}) }}\n"
+            f"fn main() -> i32 {{ if f(1000000) != {want} {{ return 1i32 }}\n 0i32 }}\n",
+            encoding="utf-8",
+        )
+        res = _run(ZC_BIN + [str(src), "--run"], timeout=60)
+        assert res.returncode == 0, (i, res.returncode, res.stderr)
     print("[PASS] signed closed forms stop where the source overflows (fib(93), poly3, counting loop)")
 
 

@@ -1676,6 +1676,8 @@ def _emit_unipotent_c_body(
             )
     if shift_const != 0:
         lines.append(f"zc_apa_steps += {_format_c_u64(shift_const)};")
+    if not any(coeffs[1:]):
+        lines.append("(void)zc_apa_steps;")  # a constant result: C compilers reject the unused value
 
     lines.append(f"uint64_t zc_apa_acc = {_format_c_u64(coeffs[0])};")
     for j in range(1, len(coeffs)):
@@ -2235,7 +2237,8 @@ def _analyze_scalar_1arg_recursion(
                     "nilpotent_index": 0,
                     "domain": "tropical_min_plus" if mode == "min" else "tropical_max_plus",
                     "fn_name": fdef.name,
-                    "details": {"semiring": mode, "order": order, "base_hi": base_hi},
+                    "details": {"semiring": mode, "order": order, "base_hi": base_hi,
+                                "weights": sorted(weights.items())},
                 }
                 return ApaPlan(
                     kind="tropical_matrix_log",
@@ -3821,6 +3824,30 @@ def _nodes_children(node: object) -> List[object]:
     return [getattr(node, f.name) for f in fields(node) if f.name != "span"]
 
 
+def _best_edge_bound(details: Mapping[str, Any], bases: Sequence[int], step: int) -> int:
+    """Largest safe `n` from the growth of the best edge, however large the other constants are.
+
+    Seen as a `max` recurrence (`min` negated), values grow or shrink like the edge with the
+    highest weight per lag: the source stays in range, and an entry that the matrix powers
+    saturate can never be part of the chosen path, while that growth fits beside the constants.
+    """
+    sign = 1 if details["semiring"] == "max" else -1
+    lag, w = max(details["weights"], key=lambda kw: Fraction(sign * kw[1], kw[0]))
+    w *= sign
+    above = max(0, *(sign * b for b in bases))
+    below = max(0, *(-sign * b for b in bases))
+    top = I64_MAX - 1
+    if above + step > top or below + step > top or above + below > top:
+        return 0
+    if w > 0:
+        room = top - above - max(step, below)
+        return min(top, room * lag // w - details["order"])
+    if w < 0:
+        room = top - below - max(step, above)
+        return min(top, lag * (room // -w) - 1)
+    return top
+
+
 def _largest_safe_n(
     fdef: FnDef, plan: ApaPlan, fns: Dict[str, FnDef], param_types: Sequence[Type], type_of: TypeOf
 ) -> Optional[int]:
@@ -3831,10 +3858,14 @@ def _largest_safe_n(
     try:
         if plan.kind == "tropical_matrix_log":
             # Values grow by at most `step` per level from the base cases: bound them directly.
-            base_hi = plan.cert["details"]["base_hi"]
-            base = max(abs(run.call(fdef.name, (k,))) for k in range(0, base_hi + 1))
+            details = plan.cert["details"]
+            base_hi = details["base_hi"]
+            bases = [run.call(fdef.name, (k,)) for k in range(0, base_hi + 1)]
             step = _tropical_step(fdef.body, fdef.name)
-            return None if step is None else base_hi + (I64_MAX - base) // max(step, 1)
+            if step is None:
+                return None
+            bound = base_hi + (I64_MAX - max(abs(b) for b in bases)) // max(step, 1)
+            return max(bound, _best_edge_bound(details, bases, step))
         loops = [n for n in _nodes(fdef.body) if isinstance(n, (ForStmt, WhileStmt))]
         if not loops:
             for n in range(SAFE_SCAN_LIMIT + 1):
