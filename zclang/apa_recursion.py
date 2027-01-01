@@ -34,7 +34,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.ast import (
     AssignStmt,
@@ -2063,7 +2063,7 @@ def _analyze_scalar_1arg_recursion(
     param_c_names: Sequence[str],
     param_types: Sequence[Type],
     ret_ty: Type,
-    program_fns: Dict[str, FnDef],
+    program_fns: Mapping[str, FnDef],
     tce_ctx: Optional[Dict[str, Any]],
 ) -> Optional[ApaPlan]:
     if len(fdef.params) != 1 or not _is_i64_or_u64(param_types[0]) or not _is_i64_or_u64(ret_ty):
@@ -3062,7 +3062,7 @@ def _analyze_iterative_loop_fn(
     param_c_names: Sequence[str],
     param_types: Sequence[Type],
     ret_ty: Type,
-    program_fns: Dict[str, FnDef],
+    program_fns: Mapping[str, FnDef],
 ) -> Optional[ApaPlan]:
     """Recognize clean single-loop functions:
       <init lets>
@@ -3577,6 +3577,41 @@ def _ring_spelling(node: Any) -> Any:
     return replace(node, **changes) if changes else node
 
 
+class _RingFns(Mapping[str, FnDef]):
+    """`_ring_spelling` of a program's functions, converted on first use only.
+
+    Converting them all for every analysed function is quadratic in the program size.
+    """
+
+    def __init__(self, source: Dict[str, FnDef]) -> None:
+        self.source = source
+        self._done: Dict[str, Tuple[FnDef, FnDef]] = {}
+
+    def __getitem__(self, name: str) -> FnDef:
+        fn = self.source[name]
+        hit = self._done.get(name)
+        if hit is None or hit[0] is not fn:
+            hit = self._done[name] = (fn, _ring_spelling(fn))
+        return hit[1]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.source)
+
+    def __len__(self) -> int:
+        return len(self.source)
+
+
+# Last program only, so a long-lived process does not keep older ones alive.
+_last_ring_fns: Optional[_RingFns] = None
+
+
+def _ring_fns_of(source: Dict[str, FnDef]) -> _RingFns:
+    global _last_ring_fns
+    if _last_ring_fns is None or _last_ring_fns.source is not source:
+        _last_ring_fns = _RingFns(source)
+    return _last_ring_fns
+
+
 def _int_ty(type_of: TypeOf, e: Expr) -> Optional[Tuple[bool, int]]:
     return parse_int_prim_name(getattr(type_of(e), "name", ""))
 
@@ -3880,7 +3915,7 @@ def analyze_fn_apa(
     """
     _ = finfo
     source_fns = program_fns if program_fns is not None else {fdef.name: fdef}
-    ring_fns = {name: _ring_spelling(fn) for name, fn in source_fns.items()}
+    ring_fns = _ring_fns_of(source_fns)
     plan = _analyze_ring(
         _ring_spelling(fdef), param_c_names, param_types, ret_ty, ring_fns, tce_ctx
     )
@@ -3894,7 +3929,7 @@ def _analyze_ring(
     param_c_names: Sequence[str],
     param_types: Sequence[Type],
     ret_ty: Type,
-    pfns: Dict[str, FnDef],
+    pfns: Mapping[str, FnDef],
     tce_ctx: Optional[Dict[str, Any]],
 ) -> Optional[ApaPlan]:
     """Match `fdef` to a closed form, reading `+ - *` as operations mod 2^64."""
