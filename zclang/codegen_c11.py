@@ -90,6 +90,8 @@ from zclang.storage_coloring import (
     StorageColorReport,
     VarStorageDecision,
 )
+from zclang.situations import SCALARS as SITUATION_SCALARS
+from zclang.situations import Analyzer as SituationAnalyzer
 from zclang.typesys import (
     BOOL_TY,
     F32_TY,
@@ -670,6 +672,8 @@ class _C11Codegen:
         dbsp_report: Optional[Any] = None,
         phase_report: Optional[Any] = None,
         ram_budget_rep: Optional[Any] = None,
+        situations: bool = True,
+        situation_sink: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.prog = prog
         self.tc = tc
@@ -712,6 +716,22 @@ class _C11Codegen:
                 self._fusion_elided_let_ids = set()
                 break
         self._trap_assumes = trap_assumes
+        # Per-situation loops (`zclang/situations.py`): the analyzer, and the loop being emitted.
+        self._situations = (
+            SituationAnalyzer(
+                {
+                    f.name: f
+                    for f in prog.items
+                    if isinstance(f, FnDef) and f.extern_abi is None and f.impl_target is None
+                },
+                set(tc.consts),
+            )
+            if situations
+            else None
+        )
+        self._situation_sink = situation_sink
+        self._situation_writes: Optional[Tuple[str, Dict[str, int], str]] = None
+        self._cur_phase_name: Optional[str] = None
         self._emit_gpu = emit_gpu
         self._gpu_bundles_sink = gpu_bundles_sink
         self.uses_gpu_runtime = bool(getattr(tc, "gpu_loops", None))
@@ -20818,6 +20838,15 @@ class _C11Codegen:
             defs.append("    uint32_t dense_idx;")
             defs.append("} ZcRowView;")
             defs.append("")
+            # A per-situation cache is taken by one thread at a time; without atomics it stays off.
+            defs.append("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)")
+            defs.append("#define ZC_SIT_TRY(f) (__atomic_exchange_n(&(f), 1u, __ATOMIC_ACQUIRE) == 0u)")
+            defs.append("#define ZC_SIT_DONE(f) __atomic_store_n(&(f), 0u, __ATOMIC_RELEASE)")
+            defs.append("#else")
+            defs.append("#define ZC_SIT_TRY(f) ((void)(f), false)")
+            defs.append("#define ZC_SIT_DONE(f) ((void)(f))")
+            defs.append("#endif")
+            defs.append("")
 
         subs_map: Dict[Tuple[str, str], Tuple[str, ...]] = (
             self._dbsp_report.subscribers if self._dbsp_report is not None else {}
@@ -21368,8 +21397,10 @@ class _C11Codegen:
         self._mutated_c_names_stack = []
         self._last_line_directive = None
 
+        saved_phase, self._cur_phase_name = self._cur_phase_name, pdef.name
         for st in pdef.body.stmts:
             self._emit_stmt(st)
+        self._cur_phase_name = saved_phase
         if pdef.body.tail_expr is not None:
             tv = self._emit_expr(pdef.body.tail_expr)
             if tv != "0u":
@@ -21398,6 +21429,8 @@ class _C11Codegen:
         row_c = self._fresh_c_var(stmt.var)
         self._emit_line(f"ZcStateTable *{tbl_tmp} = {tbl_expr};")
         self._emit_line(f"uint32_t {cnt_tmp} = {tbl_tmp}->states[{sinfo.state_id}u].count;")
+        plan = self._plan_situations(stmt, fe, tinfo, sinfo)
+        sit = self._emit_situation_cache(plan, tinfo) if plan is not None else None
         self._emit_line(f"for (uint32_t {di_tmp} = 0u; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
         self._indent += 1
         self._emit_line(f"ZcRowView {row_c} = {{ {tbl_tmp}, {sinfo.state_id}u, {di_tmp} }};")
@@ -21413,15 +21446,163 @@ class _C11Codegen:
                 is_mut=True,
             )
         )
+        saved_writes = self._situation_writes
+        if sit is not None:
+            self._emit_situation_lookup(sit, fe, sinfo, row_c)
         for sub_st in stmt.body.stmts:
             self._emit_stmt(sub_st)
         if stmt.body.tail_expr is not None:
             tv = self._emit_expr(stmt.body.tail_expr)
             if tv != "0u":
                 self._emit_line(f"(void)({tv});")
+        if sit is not None:
+            self._emit_situation_store(sit, fe, row_c)
+        self._situation_writes = saved_writes
         self._pop_scope(emit_cleanup=True)
         self._indent -= 1
         self._emit_line("}")
+        if sit is not None:
+            self._emit_line(f"if ({sit['on']}) {{ ZC_SIT_DONE({sit['busy']}); }}")
+
+    # ------------------------------------------------------------------
+    # One computation per distinct situation (see `zclang/situations.py`)
+    # ------------------------------------------------------------------
+
+    def _plan_situations(self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any) -> Optional[Any]:
+        if self._situations is None:
+            return None
+        plan, why = self._situations.plan(stmt, lambda n: self._lookup_var(n) is not None)
+        if plan is not None:
+            odd = [c for c in plan.reads + plan.writes if str(sinfo.col_map[c].ty) not in SITUATION_SCALARS]
+            if odd:
+                plan, why = None, f"column `{odd[0]}` is not a plain number or boolean"
+        if self._situation_sink is not None:
+            where = self._cur_phase_name or (self._cur_fn.name if self._cur_fn is not None else "?")
+            self._situation_sink.append(
+                {
+                    "in": where,
+                    "table": f"{fe.table_name}.{fe.state_name}",
+                    "line": stmt.span.start_line,
+                    "per_situation": plan is not None,
+                    "reads": list(plan.reads) if plan else [],
+                    "writes": list(plan.writes) if plan else [],
+                    "why_not": why,
+                }
+            )
+        return plan
+
+    def _emit_situation_cache(self, plan: Any, tinfo: Any) -> Dict[str, Any]:
+        """Declare the static cache of one loop and try to take it for this call."""
+        sinfo_cols = {c.name: c for st in tinfo.states for c in st.columns}
+
+        def _pack(cols: Tuple[str, ...]) -> Tuple[List[Tuple[str, int]], int]:
+            out: List[Tuple[str, int]] = []
+            off = 0
+            for name in cols:
+                size = max(1, c_size_estimate(sinfo_cols[name].ty, self.tc.enums, self.tc.structs))
+                out.append((name, off))
+                off += size
+            return out, (off + 7) // 8
+
+        keys, nkey = _pack(plan.reads)
+        vals, nval = _pack(plan.writes)
+        # Twice the table, at least 256 and at most 65536 entries, within 2 MiB.
+        entries = min(65536, max(256, _next_pow2(tinfo.capacity * 2)))
+        while entries > 256 and entries * (8 * (nkey + nval) + 16) > 2 * 1024 * 1024:
+            entries //= 2
+        tag = self._fresh_tmp("sit")
+        sit = {
+            "tag": tag, "keys": keys, "vals": vals, "nkey": nkey, "nval": nval,
+            "entries": entries, "bits": entries.bit_length() - 1,
+            "on": f"{tag}_on", "busy": f"{tag}_busy",
+        }
+        self._emit_line(
+            f"static struct {{ uint64_t key[{nkey}u]; uint64_t val[{nval}u]; uint64_t wrote; bool used; }} {tag}_tab[{entries}u];"
+        )
+        self._emit_line(f"static uint32_t {tag}_busy, {tag}_seen, {tag}_hits, {tag}_sleep;")
+        self._emit_line(f"bool {tag}_on = ZC_SIT_TRY({tag}_busy);")
+        return sit
+
+    def _emit_situation_lookup(self, sit: Dict[str, Any], fe: Any, sinfo: Any, row_c: str) -> None:
+        tag, n = sit["tag"], sit["entries"]
+        tm = _mangle_ident(fe.table_name)
+        sm = _mangle_ident(fe.state_name)
+        args = f"{row_c}.tbl, {row_c}.state, {row_c}.dense_idx"
+        bit_of = {name: i for i, (name, _off) in enumerate(sit["vals"])}
+        self._situation_writes = (row_c, bit_of, f"{tag}_wrote")
+        emit = self._emit_line
+        emit(f"uint64_t {tag}_key[{sit['nkey']}u] = {{0u}};")
+        emit(f"uint64_t {tag}_wrote = 0u;")
+        emit(f"uint32_t {tag}_at = 0u;")
+        # A window with few repeats puts the cache to sleep for 32 windows.
+        emit(f"if ({tag}_on && {tag}_seen == {n}u) {{")
+        emit(f"    if ({tag}_hits < {n // 8}u) {{ {tag}_sleep = {32 * n}u; }}")
+        emit(f"    {tag}_seen = 0u; {tag}_hits = 0u;")
+        emit("}")
+        emit(f"bool {tag}_use = {tag}_on && {tag}_sleep == 0u;")
+        emit(f"if ({tag}_on && {tag}_sleep != 0u) {{ --{tag}_sleep; }}")
+        emit(f"if ({tag}_use) {{")
+        self._indent += 1
+        for name, off in sit["keys"]:
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, name)]
+            c_ty = self._c_val_type(sinfo.col_map[name].ty)
+            emit(f"{{ {c_ty} v = zc_tbl_{tm}_get_col_{cid}({args}); memcpy((unsigned char *){tag}_key + {off}u, &v, sizeof(v)); }}")
+        emit(f"uint64_t {tag}_h = 0u;")
+        for w in range(sit["nkey"]):
+            emit(f"{tag}_h = ({tag}_h ^ {tag}_key[{w}u]) * UINT64_C(0x9E3779B97F4A7C15); {tag}_h ^= {tag}_h >> 32;")
+        emit(f"{tag}_at = (uint32_t)(({tag}_h * UINT64_C(0x9E3779B97F4A7C15)) >> {64 - sit['bits']});")
+        match = f"({tag}_tab[{tag}_at].used && memcmp({tag}_tab[{tag}_at].key, {tag}_key, sizeof({tag}_key)) == 0)"
+        emit(f"bool {tag}_found = {match};")
+        emit(f"if (!{tag}_found) {{ {tag}_at ^= 1u; {tag}_found = {match}; }}")
+        emit(f"++{tag}_seen;")
+        emit(f"if ({tag}_found) {{")
+        self._indent += 1
+        emit(f"++{tag}_hits;")
+        # A row that wrote nothing must not tell the views it changed.
+        emit(f"if ({tag}_tab[{tag}_at].wrote != 0u) {{")
+        self._indent += 1
+        emit(f"uint32_t {tag}_slot = zc_table_dense_handle({args}).slot;")
+        emit(f"zc_tbl_{tm}_notify_{sm}({row_c}.tbl, {row_c}.dense_idx, {tag}_slot, -1);")
+        for bit, (name, off) in enumerate(sit["vals"]):
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, name)]
+            c_ty = self._c_val_type(sinfo.col_map[name].ty)
+            emit(
+                f"if ({tag}_tab[{tag}_at].wrote & (UINT64_C(1) << {bit})) {{ {c_ty} v; "
+                f"memcpy(&v, (const unsigned char *){tag}_tab[{tag}_at].val + {off}u, sizeof(v)); "
+                f"zc_tbl_{tm}_set_col_{cid}({args}, v); }}"
+            )
+        emit(f"zc_tbl_{tm}_notify_{sm}({row_c}.tbl, {row_c}.dense_idx, {tag}_slot, 1);")
+        self._indent -= 1
+        emit("}")
+        emit("continue;")
+        self._indent -= 1
+        emit("}")
+        # Miss: both slots taken means the first one is overwritten.
+        emit(f"if (!{tag}_tab[{tag}_at ^ 1u].used) {{ {tag}_at ^= 1u; }}")
+        emit(f"else if ({tag}_tab[{tag}_at].used) {{ {tag}_at ^= 1u; }}")
+        self._indent -= 1
+        emit("}")
+
+    def _emit_situation_store(self, sit: Dict[str, Any], fe: Any, row_c: str) -> None:
+        tag = sit["tag"]
+        tm = _mangle_ident(fe.table_name)
+        args = f"{row_c}.tbl, {row_c}.state, {row_c}.dense_idx"
+        sinfo = self.tc.tables[fe.table_name].state_map[fe.state_name]
+        emit = self._emit_line
+        emit(f"if ({tag}_use) {{")
+        self._indent += 1
+        emit(f"{tag}_tab[{tag}_at].used = true;")
+        emit(f"{tag}_tab[{tag}_at].wrote = {tag}_wrote;")
+        emit(f"memcpy({tag}_tab[{tag}_at].key, {tag}_key, sizeof({tag}_key));")
+        for bit, (name, off) in enumerate(sit["vals"]):
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, name)]
+            c_ty = self._c_val_type(sinfo.col_map[name].ty)
+            emit(
+                f"if ({tag}_wrote & (UINT64_C(1) << {bit})) {{ {c_ty} v = zc_tbl_{tm}_get_col_{cid}({args}); "
+                f"memcpy((unsigned char *){tag}_tab[{tag}_at].val + {off}u, &v, sizeof(v)); }}"
+            )
+        self._indent -= 1
+        emit("}")
 
     def _emit_row_col_assign(
         self, stmt: AssignStmt, target: FieldExpr, rty: RowViewTy
@@ -21449,6 +21630,9 @@ class _C11Codegen:
         self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, -1);")
         self._emit_line(f"zc_tbl_{tm}_set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
         self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, 1);")
+        if self._situation_writes is not None and rv_val == self._situation_writes[0]:
+            _row, bit_of, wrote = self._situation_writes
+            self._emit_line(f"{wrote} |= UINT64_C(1) << {bit_of[target.field]};")
 
     def _emit_table_method_call(self, expr: CallExpr, ct: Any) -> str:
         assert isinstance(expr.callee, FieldExpr)
@@ -21813,6 +21997,8 @@ def emit_c11(
     dbsp_report: Optional[Any] = None,
     phase_report: Optional[Any] = None,
     ram_budget_rep: Optional[Any] = None,
+    situations: bool = True,
+    situation_sink: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
     return _C11Codegen(
@@ -21834,6 +22020,8 @@ def emit_c11(
         dbsp_report=dbsp_report,
         phase_report=phase_report,
         ram_budget_rep=ram_budget_rep,
+        situations=situations,
+        situation_sink=situation_sink,
     ).generate()
 
 

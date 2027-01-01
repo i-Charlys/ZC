@@ -608,6 +608,24 @@ pub phase Physics
 }
 ```
 
+### One computation per distinct situation
+
+A `for e in Table.State` loop whose body depends only on the columns of `e`, its own
+locals and constants (pure functions of scalars allowed) gets the same writes for two
+rows that agree bit for bit on the columns read. When a row is expensive enough (a loop
+or a recursion in it, or about 64 operations), the compiled loop keeps a static cache
+`columns read -> columns written`, so each distinct *situation* is computed once, across
+rows and across calls. Results do not change: this is automatic, with no new syntax.
+
+* A loop that reads anything else (an outer variable, another row, the world), that
+  prints, calls C, or leaves a row with `break`, is compiled per row as before.
+* While running, a window with fewer than 1 repeat in 8 puts the cache to sleep.
+  All rows different then costs about 5 to 10% more than per row.
+* The cache is static memory (at most 2 MiB per loop). `--tiny`, `--ram-budget` and
+  compilers without GCC/Clang atomics (MSVC, CompCert) keep the per-row loop.
+* `--dump-situations` says which loops qualify and why the others do not;
+  `--no-situations` turns the rewrite off.
+
 ---
 
 ## 12. Toolchain CLI
@@ -633,7 +651,7 @@ pub phase Physics
 | `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
 | `zc lsp` / `--diag=human\|ai\|json\|sarif` | Language Server Protocol & structured diagnostics |
 
-Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
+Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--dump-situations`, `--no-situations`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
 
 ---
 

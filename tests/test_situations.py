@@ -1,0 +1,255 @@
+#!/usr/bin/env python3
+"""Per-situation table loops (`zclang/situations.py`): same results as per row, or no rewrite."""
+
+from __future__ import annotations
+
+from pathlib import Path
+import subprocess
+import sys
+import tempfile
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from zclang.driver import compile_source  # noqa: E402
+
+
+def _build_and_run(src: str, td: Path, tag: str, **kw) -> str:
+    out = td / tag
+    rc, c_code, _, _ = compile_source(src, filename="s.zc", out_bin=str(out), emit_c_path=str(out) + ".c", **kw)
+    assert rc == 0, f"{tag}: compile failed"
+    p = subprocess.run([str(out)], capture_output=True, text=True)
+    assert p.returncode == 0, f"{tag}: rc={p.returncode}\n{p.stdout}\n{p.stderr}"
+    return p.stdout
+
+
+def _same_as_per_row(src: str, cached_loops: int) -> str:
+    with tempfile.TemporaryDirectory(prefix="zc_sit_") as d:
+        td = Path(d)
+        plain = _build_and_run(src, td, "plain", no_situations=True, opt="O3")
+        cached = _build_and_run(src, td, "cached", opt="O3", extra_cflags=["-Wpedantic"])
+        checked = _build_and_run(src, td, "ubsan", opt="O1", sanitize="ubsan")
+        c_code = (td / "cached.c").read_text()
+        assert c_code.count("= ZC_SIT_TRY(") == cached_loops, c_code.count("= ZC_SIT_TRY(")
+        assert "= ZC_SIT_TRY(" not in (td / "plain.c").read_text()
+        assert plain and plain == cached == checked, f"plain={plain!r} cached={cached!r} ubsan={checked!r}"
+        return plain
+
+
+# Conditional and compound writes, several column types, a recursive callee, a
+# maintained view, and rows that change between two calls.
+MIXED = """
+import "std/io"
+
+table Units [cap 5000] {
+    state Alive { team: i64, hp: i32, tag: u8, boost: bool, out: i32, hits: i64, seen: u16 }
+}
+
+incremental view TeamOut := from Units.Alive where out > 0 group_by team sum(out)
+
+fn depth(n: i32, salt: i32) -> i32 {
+    if n <= 0 { return salt % 97 }
+    (depth(n - 1, salt) * 7 + n) % 10007
+}
+
+phase Think
+    reads(Units.Alive.hp, Units.Alive.tag, Units.Alive.boost, Units.Alive.hits)
+    writes(Units.Alive.out, Units.Alive.hits, Units.Alive.seen)
+{
+    for e in Units.Alive {
+        acc: i32 := depth(20, e.hp)
+        for i in 0..12 {
+            if i as i32 == e.hp % 5 { continue }
+            if acc > 9000 { break }
+            acc = (acc * 3 + i32(e.tag)) % 10007
+        }
+        if e.boost {
+            e.out = acc
+        }
+        if acc % 3 == 0 {
+            e.hits += 1
+        }
+        e.seen = (acc % 65000) as u16
+    }
+}
+
+fn main() -> i64 {
+    for i in 0..4000 {
+        k := (i * 7919) % 300
+        _h := Units.spawn_Alive(1 + (i % 4), (k % 50) as i32, (k / 50) as u8, (k % 7) < 3, -(i as i32), 0, 0u16)
+    }
+    TeamOut.sync()
+    for t in 0..30 {
+        run_phases(Think)
+        TeamOut.sync()
+        if t % 7 == 0 {
+            for e in Units.Alive {
+                e.hp = (e.hp + 1) % 60
+            }
+        }
+    }
+    s: i64 := 0
+    i: i64 := 0
+    for e in Units.Alive {
+        i += 1
+        s = (s *% 31) +% i64(e.out) +% e.hits *% 1000 +% i64(e.seen) +% i
+    }
+    print_i64("rows", s)
+    for team in 1..5 {
+        print_i64("team", TeamOut.get(team))
+    }
+    0
+}
+"""
+
+# Floats are compared bit for bit: -0.0 and 0.0 are two situations.
+FLOATS = """
+import "std/io"
+
+table P [cap 1024] {
+    state On { x: f64, k: f32, out: f64, neg: i32 }
+}
+
+fn main() -> i64 {
+    for i in 0..1000 {
+        x := if i % 4 == 0 { 0.0 } else if i % 4 == 1 { -0.0 } else if i % 4 == 2 { 1.5 } else { -2.25 }
+        _h := P.spawn_On(x, (i % 3) as f32, 0.0, 0)
+    }
+    for t in 0..4 {
+        for e in P.On {
+            acc: f64 := e.x
+            for i in 0..16 {
+                acc = acc * 0.5 + f64(e.k)
+            }
+            e.out = acc
+            e.neg = if 1.0 / e.x < 0.0 { 1 } else { 0 }
+        }
+    }
+    s: f64 := 0.0
+    n: i64 := 0
+    for e in P.On {
+        s = s + e.out
+        n += i64(e.neg)
+    }
+    print_i64("neg", n)
+    print_i64("sum", (s * 1000.0) as i64)
+    0
+}
+"""
+
+# A different value on every row, and more situations than the cache holds: it
+# gives up and computes per row.
+ALL_DIFFERENT = """
+import "std/io"
+
+table N [cap 200000] {
+    state On { a: u32, b: u32 }
+}
+
+fn main() -> i64 {
+    for i in 0..150000 {
+        _h := N.spawn_On(i as u32, 0u32)
+    }
+    for t in 0..6 {
+        for e in N.On {
+            acc: u32 := e.a
+            for i in 0..20 {
+                acc = (acc ^ (acc << 5)) +% (i as u32)
+            }
+            e.b = acc +% e.b
+        }
+    }
+    s: u64 := 0u64
+    for e in N.On {
+        s = s +% u64(e.b)
+    }
+    print_i64("sum", (s % 1000000007u64) as i64)
+    0
+}
+"""
+
+# Each of these loops depends on something outside its own row.
+REFUSED = """
+import "std/io"
+
+table U [cap 64] {
+    state On { a: i32, b: i32 }
+}
+
+fn heavy(x: i32) -> i32 {
+    acc: i32 := x
+    for i in 0..40 {
+        acc = (acc + i as i32) % 1000
+    }
+    acc
+}
+
+fn noisy(x: i32) -> i32 {
+    print_i64("x", i64(x))
+    heavy(x)
+}
+
+fn main() -> i64 {
+    for i in 0..8 {
+        _h := U.spawn_On(i as i32, 0)
+    }
+    k: i32 := 3
+    total: i32 := 0
+    for e in U.On {
+        e.b = heavy(e.a) + k
+    }
+    for e in U.On {
+        e.b = heavy(e.a)
+        total += e.b
+    }
+    for e in U.On {
+        e.b = noisy(e.a)
+    }
+    for e in U.On {
+        if e.a > 2 { break }
+        e.b = heavy(e.a)
+    }
+    for e in U.On {
+        if e.a > 100 {
+            k: i32 := 1
+            e.b = k
+        }
+        e.b = heavy(e.a) + k
+    }
+    for e in U.On {
+        e.b = e.a + 1
+    }
+    print_i64("total", i64(total))
+    0
+}
+"""
+
+
+def test_mixed_columns_views_and_changing_rows() -> None:
+    _same_as_per_row(MIXED, 1)
+
+
+def test_floats_keep_their_bits() -> None:
+    out = _same_as_per_row(FLOATS, 1)
+    assert "500" in out.splitlines()[0], out
+
+
+def test_all_different_rows() -> None:
+    _same_as_per_row(ALL_DIFFERENT, 1)
+
+
+def test_loops_that_depend_on_more_than_their_row_are_left_alone() -> None:
+    _same_as_per_row(REFUSED, 0)
+
+
+def main() -> int:
+    tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
+    for t in tests:
+        t()
+        print(f"ok {t.__name__}")
+    print(f"{len(tests)} passed")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
