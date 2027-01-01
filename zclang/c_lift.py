@@ -7723,9 +7723,9 @@ class _FnEmitter:
         brk_lbl = self.L._fresh("_fbrk") if (has_continue and self._has_own_loop_break(stmt.body)) else None
 
         if brk_lbl is not None:
-            res.append(f"{brk_lbl}: for {loop_var} in 0..{bound_expr} {{")
+            res.append(f"{brk_lbl}: for {loop_var} in 0u64..{bound_expr} {{")
         else:
-            res.append(f"for {loop_var} in 0..{bound_expr} {{")
+            res.append(f"for {loop_var} in 0u64..{bound_expr} {{")
         if stmt.cond is not None:
             self.pre_stmts = []
             c_zc = self._emit_as_bool(stmt.cond)
@@ -7819,12 +7819,11 @@ class _FnEmitter:
         return res
 
     def _emit_while(self, stmt: CWhile) -> List[str]:
-        # Always emit AARA-provable bounded loop `for _w in 0..BOUND { if !(cond) { stop } ... }`
-        # (Zero runtime overhead under -O3, 100% AARA verified even for `while (1)`, `while (cur != NULL)`,
+        # `for _w in 0u64..u64::MAX { if !(cond) { stop } ... }` for every C loop shape, even `while (1)`, `while (cur != NULL)`,
         # `while (ip <= mflimit)` with `continue`, `while (extra == 255u)`, etc.!)
         bound_expr = self._infer_loop_bound_i64(stmt.cond)
         wvar = self.L._fresh("_w")
-        res: List[str] = [f"for {wvar} in 0..{bound_expr} {{"]
+        res: List[str] = [f"for {wvar} in 0u64..{bound_expr} {{"]
 
         # Check `while (1)` / `while (true)` -> no break guard needed!
         cond_const = self.L._eval_const_int(stmt.cond)
@@ -7849,7 +7848,7 @@ class _FnEmitter:
         has_continue = any(isinstance(s, CContinue) for s in _walk_stmts(stmt.body))
         dw_lbl = self.L._fresh("_dwbrk") if (has_continue and self._has_own_loop_break(stmt.body)) else None
         hdr = f"{dw_lbl}: " if dw_lbl is not None else ""
-        res: List[str] = [f"{hdr}for {wvar} in 0..{bound_expr} {{"]
+        res: List[str] = [f"{hdr}for {wvar} in 0u64..{bound_expr} {{"]
         if has_continue:
             clbl = self.L._fresh("_dwcont")
             res.append(f"    {clbl}: for _dwc in 0..1 {{")
@@ -7914,30 +7913,12 @@ class _FnEmitter:
         return self._emit_stmt(stmt)
 
     def _infer_loop_bound_i64(self, cond: Optional[CExpr]) -> str:
-        # Derive a clean, safe, never-truncating static/symbolic upper bound `i64` for AARA!
-        if cond is not None and isinstance(cond, CBinOp):
-            if cond.op in ("<", "<=") and isinstance(cond.left, CIdent) and cond.left.name in self.vars:
-                lv = self.vars[cond.left.name]
-                if lv.cursor is not None:
-                    if lv.cursor.base_is_fixed_array and lv.cursor.base_fixed_len is not None:
-                        return str(lv.cursor.base_fixed_len + 1)
-                    return f"({lv.cursor.base_expr}.len + 1)"
-            if cond.op in (">", ">=") and isinstance(cond.left, CIdent) and cond.left.name in self.vars:
-                lv = self.vars[cond.left.name]
-                if _zc_is_int(lv.zc_type):
-                    return f"(i64({lv.zc_name}) + 1)"
-            if cond.op == "!=" and isinstance(cond.left, CIdent) and cond.left.name in self.vars:
-                lv = self.vars[cond.left.name]
-                if lv.is_pool_node and lv.pool_struct in self.L.pools:
-                    return str(self.L.pools[lv.pool_struct].capacity + 1)
-        # Check if function uses a pool (e.g. `while (1)` in `bst_insert`)
-        pools = self.L.fn_pools.get(self.fn.name, [])
-        if pools and any(self.L.pools[ps].capacity >= 4096 for ps in pools):
-            return str(max(self.L.pools[ps].capacity for ps in pools) + 1)
-        array_pools = self.L.fn_array_pools.get(self.fn.name, [])
-        if array_pools and any(self.L.array_pools[ps].capacity >= 4096 for ps in array_pools):
-            return str(max(self.L.array_pools[ps].capacity for ps in array_pools) + 1)
-        return "2147483647"
+        """Range of the `for` that stands in for a C loop whose trip count is unknown.
+
+        Any bound guessed from the condition (a length, `n + 1`, 2**31) ends the loop
+        without a word when the guess is low, so the range is one no run can exhaust.
+        """
+        return "18446744073709551615u64"
 
     # ------------------------------------------------------------------
     # Pass 4 & 5: `switch` Statement (Tagged Algebraic Enum & Integer Fallthrough)

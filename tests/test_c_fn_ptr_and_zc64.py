@@ -315,6 +315,21 @@ class TestNative64Zc(unittest.TestCase):
                                           timeout=60, check=True).stdout)
         self.assertEqual(out[0], out[1])
 
+    def test_lifted_c_loop_of_unknown_length_does_not_stop_short(self) -> None:
+        zc = str(Path(__file__).resolve().parents[1] / "bin" / "zc")
+        with tempfile.TemporaryDirectory() as tmp:
+            source, lifted, binary = (Path(tmp) / n for n in ("long.c", "long.zc", "long"))
+            source.write_text(
+                "#include <stdio.h>\n"
+                "int main(void) { unsigned long i = 0, n = 0;\n"
+                "  while (i < 3000000001UL) { i++; n += (i % 2 || i); }\n"
+                '  printf("%lu\\n", n); return 0; }\n'
+            )
+            subprocess.run([zc, "lift", str(source), "-o", str(lifted), "--preprocess"], check=True, capture_output=True)
+            subprocess.run([zc, str(lifted), "-o", str(binary), "--opt", "O2"], check=True, capture_output=True)
+            out = subprocess.run([str(binary)], check=True, capture_output=True, text=True).stdout
+        self.assertEqual(out, "3000000001\n")
+
 
 if __name__ == "__main__":
     unittest.main()
