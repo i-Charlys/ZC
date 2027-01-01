@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 ZC = Path(__file__).resolve().parent.parent / "bin" / "zc"
+EXE = "p.exe" if sys.platform == "win32" else "p"  # binary name
 
 
 def drain(attr: str) -> str:
@@ -37,8 +38,8 @@ REFUSED = {
 
 
 def compile_source(src: str, d: Path) -> subprocess.CompletedProcess:
-    (d / "p.zc").write_text(src)
-    return subprocess.run([str(ZC), str(d / "p.zc"), "-o", str(d / "p")], capture_output=True, text=True)
+    (d / "p.zc").write_text(src, encoding="utf-8")
+    return subprocess.run([sys.executable, "-B", str(ZC), str(d / "p.zc"), "-o", str(d / EXE)], capture_output=True, text=True)
 
 
 def main() -> int:
@@ -49,7 +50,7 @@ def main() -> int:
         print("[PASS] a loop accepted without proof warns")
         cc = compile_source(drain("#[may_not_end]\n    "), d)
         assert cc.returncode == 0 and "W5001" not in cc.stderr, cc.stderr
-        assert subprocess.run([str(d / "p")], timeout=10).returncode == 3
+        assert subprocess.run([str(d / EXE)], timeout=10).returncode == 3
         print("[PASS] #[may_not_end] silences it")
         for name, src in REFUSED.items():
             cc = compile_source(src, d)

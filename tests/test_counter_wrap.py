@@ -9,6 +9,7 @@ import tempfile
 from pathlib import Path
 
 ZC = Path(__file__).resolve().parent.parent / "bin" / "zc"
+EXE = "p.exe" if sys.platform == "win32" else "p"  # binary name
 
 
 def program(ty: str, setup: str, cond: str, body: str, arg: str) -> str:
@@ -42,10 +43,10 @@ def main() -> int:
     for name, (src, want) in CASES.items():
         with tempfile.TemporaryDirectory(prefix="zc_wrap_") as td:
             d = Path(td)
-            (d / "p.zc").write_text(src)
-            cc = subprocess.run([str(ZC), str(d / "p.zc"), "-o", str(d / "p")], capture_output=True, text=True)
+            (d / "p.zc").write_text(src, encoding="utf-8")
+            cc = subprocess.run([sys.executable, "-B", str(ZC), str(d / "p.zc"), "-o", str(d / EXE)], capture_output=True, text=True)
             assert cc.returncode == 0, f"{name}: compile failed\n{cc.stderr}"
-            got = subprocess.run([str(d / "p")], capture_output=True, text=True, timeout=10)
+            got = subprocess.run([str(d / EXE)], capture_output=True, text=True, timeout=10)
             if want is None:
                 assert "loop counter progress failed" in got.stderr, f"{name}: expected a trap, got {got}"
             else:

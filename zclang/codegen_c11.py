@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, U
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
+from zclang.contract_verifier import _walk_nodes, proofs_without_unchecked_clauses
 from zclang.ast import (
     ArrayFillExpr,
     ArrayInitEntry,
@@ -692,6 +693,9 @@ class _C11Codegen:
             set(contract_report.proved_expr_ids) if contract_report is not None else set()
         )
         self._contracts_mode = contracts_mode
+        if contracts_mode == "debug" and contract_report is not None:
+            # `NDEBUG` drops the unproved checks, so no proof may rest on them.
+            self._contract_proved_ids = proofs_without_unchecked_clauses(prog, tc, contract_report)
         # A fused group runs its loops as one and would drop their checks.
         for block_id, groups in list(self._fusion_groups_by_block.items()):
             kept = {
@@ -9906,15 +9910,11 @@ class _C11Codegen:
         return (invs, dec)
 
     def _has_loop_checks(self, node: Any) -> bool:
-        if isinstance(node, (tuple, list)):
-            return any(self._has_loop_checks(c) for c in node)
-        if not is_dataclass(node) or isinstance(node, SourceSpan):
-            return False
-        if isinstance(node, (WhileStmt, ForStmt)) and self._loop_checks(node) != ((), None):
-            return True
-        if isinstance(node, WhileStmt) and (node.repeat_guard or getattr(node, "wrap_guard", None)):
-            return True
-        return any(self._has_loop_checks(getattr(node, f.name)) for f in fields(node))
+        return any(
+            isinstance(n, (WhileStmt, ForStmt)) and self._loop_checks(n) != ((), None)
+            or isinstance(n, WhileStmt) and (n.repeat_guard or getattr(n, "wrap_guard", None) is not None)
+            for n in _walk_nodes(node)
+        )
 
     def _emit_loop_assert(self, cond_c: str, what: str) -> None:
         fn_name = self._cur_fn.name if self._cur_fn is not None else "?"
@@ -10030,76 +10030,6 @@ class _C11Codegen:
         self._emit_line(f"{prev} = {cur}; {way} = {now};")
         self._indent -= 1
         self._emit_line("}")
-
-    def _emit_checked_for_loop(
-        self,
-        stmt: ForStmt,
-        idx_ty: Type,
-        idx_c_ty: str,
-        start_tmp: str,
-        end_tmp: str,
-    ) -> None:
-        """A `for` loop that owes run-time checks: plain C, no hoisting, no unrolling."""
-        invs, dec = self._loop_checks(stmt)
-        muts, _ = self._collect_mutated_in_block(stmt.body)
-        for nm in muts:
-            vb = self._lookup_var(nm)
-            if vb is not None:
-                self._record_var_mutation(vb.c_name)
-        saved_gs = self._guard_state
-        self._guard_state = saved_gs.copy()
-        self._emit_line("{")
-        self._indent += 1
-        self._push_scope()
-        c_var = self._fresh_c_var(stmt.var)
-        self._bind_var(
-            _VarBinding(zc_name=stmt.var, c_name=c_var, ty=idx_ty, mult=Mult.MANY, storage=None)
-        )
-        dec_state = self._declare_decreases(dec)
-        frame = _LoopFrame(
-            label=stmt.label,
-            cleanup_depth=len(self._cleanup_stack),
-            brk_label=self._fresh_tmp("lbrk"),
-            cont_label=self._fresh_tmp("lcont"),
-        )
-        self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
-        if stmt.inclusive:
-            done = self._fresh_tmp("idone")
-            self._emit_line(f"bool {done} = false;")
-            step = f"({c_var} == {end_tmp}) ? (void)({done} = true) : (void)(++{c_var})"
-            self._emit_line(f"for (; !{done}; {step}) {{")
-        else:
-            self._emit_line(f"for (;; ++{c_var}) {{")
-        self._indent += 1
-        self._emit_invariant_checks(invs)
-        cmp_op = "<=" if stmt.inclusive else "<"
-        self._emit_line(f"if (!({c_var} {cmp_op} {end_tmp})) {{ break; }}")
-        if dec is not None and dec_state is not None:
-            self._emit_decreases_check(dec, dec_state)
-        self._loop_frames.append(frame)
-        try:
-            self._emit_block_expr(stmt.body, expect_unit=True)
-        finally:
-            self._loop_frames.pop()
-        if frame.cont_used:
-            self._emit_line(f"{frame.cont_label}: ;")
-        self._indent -= 1
-        self._emit_line("}")
-        if stmt.inclusive and invs and isinstance(idx_ty, PrimTy) and idx_ty.name in _INT_TYPE_BOUNDS:
-            # The invariant also holds after the last step, when that step exists.
-            top = _INT_TYPE_BOUNDS[idx_ty.name][1]
-            self._emit_line(f"if ({done} && (uint64_t){end_tmp} != UINT64_C({top})) {{")
-            self._indent += 1
-            self._emit_line(f"++{c_var};")
-            self._emit_invariant_checks(invs)
-            self._indent -= 1
-            self._emit_line("}")
-        if frame.brk_used:
-            self._emit_line(f"{frame.brk_label}: ;")
-        self._pop_scope(emit_cleanup=True)
-        self._indent -= 1
-        self._emit_line("}")
-        self._guard_state = saved_gs
 
     def _emit_while_stmt(self, stmt: WhileStmt) -> None:
         mut_names, inc_steps = self._collect_mutated_in_block(stmt.body)
@@ -11999,15 +11929,17 @@ class _C11Codegen:
         self._emit_line(f"{idx_c_ty} {start_tmp} = {s_val};")
         self._emit_line(f"{idx_c_ty} {end_tmp} = {e_val};")
 
-        if self._loop_checks(stmt) != ((), None):
-            self._emit_checked_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
-            return
-
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
 
         if stmt.inclusive:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, dict(self._loop_var_ranges))
+            return
+
+        if self._loop_checks(stmt) != ((), None):
+            checked_ranges = dict(self._loop_var_ranges)
+            checked_ranges[stmt.var] = (const_lo, const_hi, start_tmp, end_tmp, eff_idx_ty, ())
+            self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, checked_ranges)
             return
 
         if self._try_emit_soa_simd_for_loop(stmt, const_lo, const_hi, start_tmp, end_tmp):
@@ -12897,16 +12829,23 @@ class _C11Codegen:
             brk_label=self._fresh_tmp("lbrk"),
             cont_label=self._fresh_tmp("lcont"),
         )
-        if stmt.inclusive:
-            done_var = self._fresh_tmp("idone")
-            self._emit_line(f"if ({start_tmp} <= {end_tmp}) {{")
-            self._indent += 1
-            self._emit_line(f"bool {done_var} = false;")
-            self._emit_line(
-                f"for ({idx_c_ty} {c_var} = {start_tmp}; !{done_var}; "
-                f"({c_var} == {end_tmp}) ? (void)({done_var} = true) : (void)(++{c_var})) {{"
-            )
-            self._indent += 1
+        invs, dec = self._loop_checks(stmt)
+        checked = bool(invs) or dec is not None
+        dec_state = self._declare_decreases(dec)
+
+        def _check_outside_range() -> None:
+            # Where the loop variable may be out of its range, so that nothing
+            # known inside the body holds for it.
+            body_gs, body_ranges = self._guard_state, self._loop_var_ranges
+            self._guard_state, self._loop_var_ranges = saved_gs.copy(), saved_ranges
+            self._emit_invariant_checks(invs)
+            self._guard_state, self._loop_var_ranges = body_gs, body_ranges
+
+        def _body() -> None:
+            if stmt.inclusive:
+                self._emit_invariant_checks(invs)
+            if dec is not None and dec_state is not None:
+                self._emit_decreases_check(dec, dec_state)
             self._loop_frames.append(frame)
             try:
                 self._emit_block_expr(stmt.body, expect_unit=True)
@@ -12914,23 +12853,58 @@ class _C11Codegen:
                 self._loop_frames.pop()
             if frame.cont_used:
                 self._emit_line(f"{frame.cont_label}: ;")
+
+        if stmt.inclusive and checked:
+            # Declared outside the C loop: the last check reads it.
+            self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+            init = ""
+        else:
+            init = f"{idx_c_ty} {c_var} = {start_tmp}"
+        if stmt.inclusive:
+            done_var = self._fresh_tmp("idone")
+            self._emit_line(f"if ({start_tmp} <= {end_tmp}) {{")
+            self._indent += 1
+            self._emit_line(f"bool {done_var} = false;")
+            self._emit_line(
+                f"for ({init}; !{done_var}; "
+                f"({c_var} == {end_tmp}) ? (void)({done_var} = true) : (void)(++{c_var})) {{"
+            )
+            self._indent += 1
+            _body()
             self._indent -= 1
             self._emit_line("}")
+            if invs and isinstance(eff_var_ty, PrimTy) and eff_var_ty.name in _INT_TYPE_BOUNDS:
+                top = _INT_TYPE_BOUNDS[eff_var_ty.name][1]
+                self._emit_line(f"if ({done_var} && (uint64_t){end_tmp} != UINT64_C({top})) {{")
+                self._indent += 1
+                self._emit_line(f"++{c_var};")
+                _check_outside_range()
+                self._indent -= 1
+                self._emit_line("}")
             self._indent -= 1
+            if invs:
+                self._emit_line("} else {")
+                self._indent += 1
+                _check_outside_range()
+                self._indent -= 1
             self._emit_line("}")
         else:
-            if not self._try_emit_pairwise_i64_reduction(
+            if invs:
+                # The test comes after the check: the invariant also holds for the
+                # value that ends the loop, and a `break` skips it.
+                self._emit_line(f"for ({init};; ++{c_var}) {{")
+                self._indent += 1
+                _check_outside_range()
+                self._emit_line(f"if (!({c_var} < {end_tmp})) {{ break; }}")
+                _body()
+                self._indent -= 1
+                self._emit_line("}")
+            elif checked or not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
-                self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+                self._emit_line(f"for ({init}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
-                self._loop_frames.append(frame)
-                try:
-                    self._emit_block_expr(stmt.body, expect_unit=True)
-                finally:
-                    self._loop_frames.pop()
-                if frame.cont_used:
-                    self._emit_line(f"{frame.cont_label}: ;")
+                _body()
                 self._indent -= 1
                 self._emit_line("}")
         if frame.brk_used:

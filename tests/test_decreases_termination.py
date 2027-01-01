@@ -5,10 +5,12 @@ are checked on every iteration, so a false one traps instead of looping."""
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
+EXE = "p.exe" if sys.platform == "win32" else "p"  # binary name
 
 
 def loop(cond: str, clause: str, body: str, ret: str = "x", decl: str = "let mut x: u32 = 5") -> str:
@@ -67,9 +69,9 @@ FALSE_VARIANT = {
 
 def compile_and_run(source: str) -> tuple[subprocess.CompletedProcess, subprocess.CompletedProcess | None]:
     with tempfile.TemporaryDirectory(prefix="zc_dec_") as td:
-        src, out = Path(td) / "p.zc", Path(td) / "p"
-        src.write_text(source)
-        cc = subprocess.run([str(ROOT / "bin" / "zc"), str(src), "-o", str(out)], capture_output=True, text=True)
+        src, out = Path(td) / "p.zc", Path(td) / EXE
+        src.write_text(source, encoding="utf-8")
+        cc = subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), str(src), "-o", str(out)], capture_output=True, text=True)
         if cc.returncode != 0:
             return cc, None
         return cc, subprocess.run([str(out)], capture_output=True, text=True, timeout=10)
