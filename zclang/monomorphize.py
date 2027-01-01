@@ -2225,6 +2225,7 @@ class _Monomorphizer:
                         exec_space=item.exec_space,
                         every=item.every,
                         after=item.after,
+                        optional=item.optional,
                     )
                 )
             else:

@@ -736,6 +736,7 @@ class _C11Codegen:
         self._zc20_timed_phases: List[str] = []
         self._zc20_phase_protos: List[str] = []
         self._zc20_wave_defs: List[str] = []
+        self._zc20_cost_defs: List[str] = []  # last duration of each phase, per budgeted call
         self._zc20_wave_id = 0
         self._zc20_needs_par_preamble = False
         self._table_col_ids: Dict[Tuple[str, str, str], int] = {}
@@ -3522,6 +3523,9 @@ class _C11Codegen:
                 lines.extend(self._par_loop_defs)
             lines.append("")
 
+        if self._zc20_cost_defs:
+            lines.extend(self._emit_clock_c())
+            lines.extend(self._zc20_cost_defs)
         if self._zc20_wave_defs:
             lines.extend(self._emit_wave_clock_c())
             lines.extend(self._zc20_wave_defs)
@@ -21777,7 +21781,8 @@ class _C11Codegen:
         assert self._phase_report is not None
         plan = self._phase_report.schedule_by_call[id(expr)]
         due: Dict[str, str] = {}  # C condition of each phase that does not run every time
-        if self.tc.run_phases_calls[id(expr)].timed:
+        info_call = self.tc.run_phases_calls[id(expr)]
+        if info_call.timed:
             instant = self._emit_expr(expr.args[0])
             ty = self.tc.type_of(expr.args[0])
             unsigned = isinstance(ty, PrimTy) and ty.name.startswith("u")
@@ -21795,20 +21800,66 @@ class _C11Codegen:
                     n = f"INT64_C({info.every})"
                     due[name] = f"({tick} % {n} + {n}) % {n} == INT64_C({info.after})"
 
-        def run(pname: str) -> None:
-            call = f"zc_phase_{_mangle_ident(pname)}();"
-            self._emit_line(f"if ({due[pname]}) {{ {call} }}" if pname in due else call)
+        # With a time budget: an optional phase runs only if what it took last time
+        # still fits, after the phases that must run have had theirs.
+        cost: Dict[str, str] = {}  # C lvalue: last duration of each phase
+        optional: Set[str] = set()
+        flat = [name for w in plan.waves for name in w.phases]
+        if info_call.budgeted:
+            optional = {name for name in flat if self.tc.phases[name].optional}
+            arg = expr.args[1 if info_call.timed else 0]
+            ty = self.tc.type_of(arg)
+            unsigned = isinstance(ty, PrimTy) and ty.name.startswith("u")
+            value = self._emit_expr(arg)
+            self._zc20_wave_id += 1
+            cid = self._zc20_wave_id
+            budget, start = f"zc_budget_{cid}", f"zc_start_{cid}"
+            if unsigned:
+                self._emit_line(f"const uint64_t {budget} = (uint64_t)({value});")
+            else:
+                self._emit_line(f"const int64_t zc_ns_{cid} = (int64_t)({value});")
+                self._emit_line(f"const uint64_t {budget} = zc_ns_{cid} < 0 ? 0u : (uint64_t)zc_ns_{cid};")
+            self._emit_line(f"const uint64_t {start} = zc_clock_ns();")
+            self._emit_line(f"(void){budget}; (void){start};")
+            names = list(dict.fromkeys(plan.phase_order))
+            self._zc20_cost_defs.append(f"static ZC_RT_UNUSED uint64_t zc_cost_{cid}[{len(names)}];")
+            cost = {name: f"zc_cost_{cid}[{i}]" for i, name in enumerate(names)}
 
+        def fits(pname: str, rest_from: int) -> str:
+            """Decide now whether an optional phase runs; returns the C flag."""
+            rest = [
+                f"({due[r]} ? {cost[r]} : 0u)" if r in due else cost[r]
+                for r in flat[rest_from:] if r not in optional
+            ]
+            self._zc20_wave_id += 1
+            flag = f"zc_go_{self._zc20_wave_id}"
+            need = " + ".join([f"(zc_clock_ns() - {start})", cost[pname]] + rest)
+            cond = f"({due[pname]}) && " if pname in due else ""
+            self._emit_line(f"const int {flag} = {cond}{need} < {budget};")
+            # A skipped phase forgets part of its last duration, so it gets another try.
+            when = f"({due[pname]}) && " if pname in due else ""
+            self._emit_line(f"if ({when}!{flag}) {{ {cost[pname]} -= {cost[pname]} / 8u; }}")
+            return flag
+
+        def run(pname: str, pos: int) -> None:
+            call = f"zc_phase_{_mangle_ident(pname)}();"
+            cond = fits(pname, pos + 1) if pname in optional else due.get(pname)
+            if cost:
+                call = f"{{ const uint64_t zc_t0 = zc_clock_ns(); {call} {cost[pname]} = zc_clock_ns() - zc_t0; }}"
+            self._emit_line(f"if ({cond}) {{ {call} }}" if cond else call)
+
+        pos = 0  # position in `flat` of the next phase to run
         for w in plan.waves:
+            first, pos = pos, pos + len(w.phases)
             if len(w.phases) == 1:
-                run(w.phases[0])
+                run(w.phases[0], first)
             elif not wave_may_share_cores(
                 w.phases,
                 self.tc.phase_traits,
                 self._dbsp_report.subscribers if self._dbsp_report is not None else {},
             ):
-                for pname in w.phases:
-                    run(pname)
+                for i, pname in enumerate(w.phases):
+                    run(pname, first + i)
             else:
                 self._zc20_needs_par_preamble = True
                 self._zc20_wave_id += 1
@@ -21836,15 +21887,21 @@ class _C11Codegen:
                     f"}}"
                 )
                 # The last timings of the phases due now decide; the first run is in order.
-                flags = ", ".join(due.get(pname, "1") for pname in w.phases)
+                flags = ", ".join(
+                    fits(pname, first) if pname in optional else due.get(pname, "1") for pname in w.phases
+                )
                 known = ", ".join(f"zc_due[{i}] ? zc_wave_ns_{wid}[{i}] : 0u" for i in range(n))
                 self._emit_line(f"{{ int zc_due[{n}] = {{ {flags} }};")
                 self._emit_line(f"  const uint64_t zc_known[{n}] = {{ {known} }};")
                 self._emit_line(
                     f"  if (zc_wave_pays(zc_known, {n}u)) "
                     f"{{ zc_par_dispatch_min(INT64_C(0), INT64_C({n}), 1u, {wfn}, zc_due, NULL); }} "
-                    f"else {{ {wfn}(INT64_C(0), INT64_C({n}), 0u, zc_due); }} }}"
+                    f"else {{ {wfn}(INT64_C(0), INT64_C({n}), 0u, zc_due); }}"
                 )
+                for i, pname in enumerate(w.phases):
+                    if cost:
+                        self._emit_line(f"  if (zc_due[{i}]) {{ {cost[pname]} = zc_wave_ns_{wid}[{i}]; }}")
+                self._emit_line("}")
         return "0u"
 
 

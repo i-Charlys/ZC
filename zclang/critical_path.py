@@ -35,6 +35,7 @@ class Step:
     preds: Tuple[Tuple[int, str], ...] = ()  # (index of an earlier step, "data" | "order")
     every: int = 1  # rhythm: due when instant % every == after
     after: int = 0
+    optional: bool = False  # may be skipped by `run_phases_within`
 
 
 @dataclass(frozen=True)
@@ -236,7 +237,7 @@ def steps_of_schedule(
         label = name if seen[name] == 1 else f"{name}#{seen[name]}"
         dur = 1 if durations is None else durations.get(name, 0)
         info = tc.phases[name]
-        steps.append(Step(label, dur, tuple(preds), info.every, info.after))
+        steps.append(Step(label, dur, tuple(preds), info.every, info.after, info.optional))
     return steps
 
 
@@ -305,6 +306,11 @@ def format_report(rep: CriticalPathReport) -> str:
     bound = rep.work // rep.cores + rep.span - rep.span // rep.cores
     lines.append(f"{rep.cores} cores, Graham upper bound:    {_fmt(bound, m)}")
     lines.append("These times leave out the cost of handing a phase to another core.")
+    if any(st.optional for st in rep.steps):
+        left = max(_spans(rep.steps, [0 if st.optional else st.dur for st in rep.steps]), default=0)
+        lines.append("")
+        lines.append("optional: " + ", ".join(st.name for st in rep.steps if st.optional))
+        lines.append(f"with every optional phase skipped, the chain is {_fmt(left, m)}")
     timed = [st for st in rep.steps if st.every > 1]
     if timed:
         lines.append("")
