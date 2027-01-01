@@ -592,6 +592,140 @@ int through_const(const struct outer *);
 int main(void) { int n = 7; struct outer o = { { { 1, 2, 3 } }, &n }; printf("%d ", through_const(&o)); struct pair s = make(4); printf("%ld %ld %ld %ld\n", bump(s, 1), s.a, run(2), run(-5)); return 0; }
 """
 
+GOTO_C = r"""
+int cleanup(int x)
+{
+	int r = 0;
+	if (x < 0)
+		goto out;
+	r += 1;
+	if (x == 1)
+		goto err_two;
+	r += 2;
+	if (x == 2)
+		goto err_one;
+	r += 4;
+	goto out;
+err_one:
+	r += 100;
+err_two:
+	r += 1000;
+out:
+	return r;
+}
+int retry(int n)
+{
+	int tries = 0, total = 0;
+again:
+	tries++;
+	total += n;
+	if (total < 20 && tries < 10)
+		goto again;
+	return total * 100 + tries;
+}
+int in_loop(int n)
+{
+	int i, r = 0;
+	for (i = 0; i < n; i++) {
+		int a = i * 2;
+		if (i == 2)
+			goto skip;
+		if (i == 7)
+			break;
+		if (i == 5)
+			continue;
+		r += a;
+skip:
+		r += 1;
+	}
+	return r;
+}
+int from_switch(int x)
+{
+	int r = 0;
+	switch (x & 3) {
+	case 0:
+		goto done;
+	case 1:
+		r = 5;
+		break;
+	default:
+		r = 7;
+	}
+	r *= 2;
+done:
+	return r + 1;
+}
+int late_decl(int x)
+{
+	if (x > 3)
+		goto tail;
+	x += 10;
+	int doubled = x * 2;
+	int unset;
+	unset = 1;
+	x += doubled;
+tail:
+	if (x < 100) {
+		doubled = x + 1;
+		unset = 2;
+	} else {
+		doubled = 0;
+		unset = 0;
+	}
+	return doubled + unset;
+}
+int labelled_loop(int n)
+{
+	int r = 0, i = 0;
+	while (i < n) {
+		i++;
+		for (;;) {
+			r++;
+			if (r % 7 == 0)
+				goto next;
+			if (r > 3 * i)
+				break;
+		}
+		r += 10;
+next:
+		;
+	}
+	return r;
+}
+int tail_retry(int n)
+{
+more:
+	if (n < 50) {
+		n += 7;
+		goto more;
+	}
+	return n;
+}
+void unused_label(int *p)
+{
+	*p += 1;
+out: __attribute__((__unused__))
+	*p += 2;
+}
+"""
+
+GOTO_MAIN_C = r"""
+#include <stdio.h>
+int cleanup(int), retry(int), in_loop(int), from_switch(int), late_decl(int), labelled_loop(int), tail_retry(int);
+void unused_label(int *);
+int main(void)
+{
+	for (int x = -3; x < 30; x++) {
+		int v = x;
+		unused_label(&v);
+		printf("%d %d %d %d %d %d %d %d\n", cleanup(x), retry(x), in_loop(x), from_switch(x), late_decl(x), labelled_loop(x),
+		       tail_retry(x), v);
+	}
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -930,7 +1064,7 @@ class TestNative64Zc(unittest.TestCase):
 
     def test_unsupported_construct_fails_loudly(self) -> None:
         with self.assertRaises(ZC64Error):
-            translate_unit(parse_c_source("int f(int x) { goto out; out: return x; }"))
+            translate_unit(parse_c_source("int f(int x) { static int calls; return x + calls++; }"))
 
     def test_flat_lifter_refuses_to_drop_an_external_higher_order_function(self) -> None:
         src = "void each(void *base, void (*fn)(void *)) { fn(base); }\n"
@@ -1039,6 +1173,20 @@ class TestNative64Zc(unittest.TestCase):
         self.assertIn("fn f(p: *i8, q: *i8)", signed)
         unsigned = translate_unit(parse_c_source(source, unsigned_char=True), source=source)
         self.assertIn("fn f(p: *u8, q: *i8)", unsigned)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_goto_behaves_like_the_original(self) -> None:
+        self._same_output(GOTO_C, GOTO_C, GOTO_MAIN_C)
+
+    def test_goto_without_a_loop_shape_is_refused(self) -> None:
+        sources = (
+            "int f(int n) { if (n == 0) goto check; top: n++; check: if (n < 5) goto top; return n; }",
+            "int f(int n) { if (n) goto in; if (n > 2) { in: n++; } return n; }",
+            "int f(int n) { in: ; void *p = &&in; if (n--) goto *p; return n; }",
+        )
+        for source in sources:
+            with self.assertRaises(ZC64Error, msg=source):
+                translate_unit(parse_c_source(source), source=source)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
