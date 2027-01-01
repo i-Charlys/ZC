@@ -171,9 +171,75 @@ fn main() -> i64 {
             )
 
 
+def test_rewritten_arithmetic_keeps_the_checks() -> None:
+    """Unrolled loop sums, fused closures and accumulator loops trap where the source does."""
+    big_sum = """
+fn opq(v: i64) -> i64 { v }
+fn main() -> i32 {
+    a := [opq(3000000000); 8]
+    s := 0
+    for i in 0..8 {
+        s += a[i] * a[i]
+    }
+    if s == 0 { return 2i32 }
+    0i32
+}
+"""
+    closure = """
+fn apply(f: fn(i64) -> i64, v: i64) -> i64 { f(v) }
+fn opq(v: i64) -> i64 { v }
+fn main() -> i32 {
+    g := |x: i64| -> i64 { x + 10 }
+    if apply(g, opq(9223372036854775800)) == 0 { return 2i32 }
+    0i32
+}
+"""
+    # f(2) overflows although f(3) would be back in range.
+    sum_peak = """
+fn f(n: i64) -> i64 {
+    if n <= 0 { return 0 }
+    return (if n == 3 { -9000000000000000000 } else { 5000000000000000000 }) + f(n - 1)
+}
+fn main() -> i32 { if f(3) == 0 { return 2i32 }\n 0i32 }
+"""
+    # +2^63 on the way, -2^63 at the end.
+    product_peak = """
+fn f(n: i64) -> i64 {
+    if n <= 0 { return -4611686018427387904 }
+    return (if n == 1 { -2 } else { -1 }) * f(n - 1)
+}
+fn main() -> i32 { if f(2) == 0 { return 2i32 }\n 0i32 }
+"""
+    for name, code in (("sum", big_sum), ("closure", closure), ("peak", sum_peak), ("product", product_peak)):
+        for cc in ("gcc", "clang"):
+            res = _run_zc(code, cc, "O3")
+            assert res.returncode != 0 and "overflow" in res.stderr, (name, cc, res.returncode, res.stderr)
+    # Partial sums from the top leave i64, those of the source never do.
+    in_range = """
+fn f(n: i64) -> i64 {
+    if n <= 0 { return -9000000000000000000 }
+    return (if n == 1 { 8000000000000000000 } else { 5000000000000000000 }) + f(n - 1)
+}
+fn g(n: i64) -> i64 {
+    if n <= 0 { return 7 }
+    return (n - 2) * g(n - 1)
+}
+fn main() -> i32 {
+    if f(3) != 9000000000000000000 { return 1i32 }
+    if g(1000000) != 0 { return 2i32 }
+    if g(1) != -7 { return 3i32 }
+    0i32
+}
+"""
+    for cc in ("gcc", "clang"):
+        res = _run_zc(in_range, cc, "O3")
+        assert res.returncode == 0, (cc, res.returncode, res.stderr)
+
+
 if __name__ == "__main__":
     for fn in [test_signed_overflow_traps_across_cc_and_opt, test_i64_add_sub_boundaries,
-               test_recursion_turned_into_a_loop_still_traps, test_wrapping_ops_wrap_cleanly]:
+               test_recursion_turned_into_a_loop_still_traps, test_wrapping_ops_wrap_cleanly,
+               test_rewritten_arithmetic_keeps_the_checks]:
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 4/4 PASSED")
+    print("ALL 5/5 PASSED")

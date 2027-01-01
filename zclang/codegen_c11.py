@@ -4930,7 +4930,12 @@ class _C11Codegen:
                 if tce_ctx["mode"] == "trmc":
                     acc_var = tce_ctx["acc_var"]
                     init_val = "0" if tce_ctx["op"] == "+" else "1"
-                    self._emit_line(f"{ret_c} {acc_var} = ({ret_c}){init_val};")
+                    if self._trmc_signed_width(finfo.return_type) is None:
+                        self._emit_line(f"{ret_c} {acc_var} = ({ret_c}){init_val};")
+                    elif tce_ctx["op"] == "+":
+                        self._emit_line(f"zc_rt_accsum {acc_var} = {{{{0, 0}}, {{0, 0}}, {{0, 0}}}};")
+                    else:
+                        self._emit_line(f"zc_rt_accprod {acc_var} = {{1u, 0, 0, 0}};")
                     self._emit_line(f"/* [ZC TRMC] O(1)-stack accumulator loop (op: {tce_ctx['op']}) */")
                 else:
                     self._emit_line("/* [ZC TCE] O(1)-stack tail-call loop */")
@@ -5412,6 +5417,23 @@ class _C11Codegen:
 
         return None
 
+    @staticmethod
+    def _trmc_signed_width(ty: Type) -> Optional[int]:
+        ii = parse_int_prim_name(ty.name) if isinstance(ty, PrimTy) else None
+        return ii[1] if ii is not None and ii[0] else None
+
+    def _trmc_result(self, tce: Dict[str, Any], base_c: str, ret_ty: Type) -> str:
+        """Combine the accumulator of a recursion turned into a loop with its base value."""
+        width = self._trmc_signed_width(ret_ty)
+        if width is None:
+            return self._emit_bin_c_expr(tce["op"], tce["acc_var"], base_c, ret_ty)
+        # The loop meets the terms in the reverse of the source order, so partial results
+        # cannot be checked as they go: the runtime traps exactly when the source would.
+        kind = "sum" if tce["op"] == "+" else "prod"
+        hi = f"INT64_C({(1 << (width - 1)) - 1})"
+        call = f"zc_rt_acc{kind}_finish(&{tce['acc_var']}, (int64_t){base_c}, -{hi} - 1, {hi})"
+        return f"({self._c_type(ret_ty)}){call}"
+
     def _emit_tce_param_update_and_jump(
         self, call_expr: CallExpr, *, trmc_step: Optional[Tuple[str, Expr]] = None
     ) -> None:
@@ -5448,7 +5470,13 @@ class _C11Codegen:
         if trmc_step is not None and step_tmp is not None:
             op, _ = trmc_step
             acc_var = tce["acc_var"]
-            self._emit_line(f"{acc_var} = {self._emit_bin_c_expr(op, acc_var, step_tmp, self._cur_ret_type)};")
+            if self._trmc_signed_width(self._cur_ret_type) is not None:
+                kind = "sum" if op == "+" else "prod"
+                self._emit_line(f"zc_rt_acc{kind}_push(&{acc_var}, (int64_t){step_tmp});")
+            else:
+                self._emit_line(
+                    f"{acc_var} = {self._emit_bin_c_expr(op, acc_var, step_tmp, self._cur_ret_type)};"
+                )
 
         for p_c_name, ntmp in updates:
             self._emit_line(f"{p_c_name} = {ntmp};")
@@ -5521,9 +5549,7 @@ class _C11Codegen:
         ret_tmp = self._fresh_tmp("ret")
         self._emit_line(f"{ret_c} {ret_tmp} = {val};")
         if tce["mode"] == "trmc":
-            self._emit_line(
-                f"{ret_tmp} = {self._emit_bin_c_expr(tce['op'], tce['acc_var'], ret_tmp, ret_ty)};"
-            )
+            self._emit_line(f"{ret_tmp} = {self._trmc_result(tce, ret_tmp, ret_ty)};")
         self._emit_all_cleanups_to_fn_root()
         self._emit_line(f"return {ret_tmp};")
 
@@ -6411,9 +6437,7 @@ class _C11Codegen:
                 ret_tmp = self._fresh_tmp("ret")
                 self._emit_line(f"{ret_c} {ret_tmp} = {val};")
                 if tce is not None and tce["mode"] == "trmc":
-                    self._emit_line(
-                        f"{ret_tmp} = {self._emit_bin_c_expr(tce['op'], tce['acc_var'], ret_tmp, ret_ty)};"
-                    )
+                    self._emit_line(f"{ret_tmp} = {self._trmc_result(tce, ret_tmp, ret_ty)};")
                 if self._cur_fn is not None:
                     self._emit_fn_ensures_contracts(self._cur_fn, ret_tmp, ret_ty)
                 if self._type_contains_vararray(ret_ty) and not isinstance(ret_ty, VarArrayTy):
@@ -12649,6 +12673,9 @@ class _C11Codegen:
         emit a single-accumulator scalar `madd`/`imul+add` chain bottlenecked by loop-carried
         dependency / single-pipe `madd` throughput. Pairwise 4x unrolling (`(t0+t1)` + `(t2+t3)`)
         with `uint64_t` modulo-2^64 accumulators exposes 2-wide multiply ILP with zero UB.
+
+        A signed sum must trap at the same term as the source loop, so there only the
+        multiplications are unrolled and the four results are added in order.
         """
         if stmt.inclusive or eff_var_ty not in (I64_TY, U64_TY):
             return False
@@ -12757,8 +12784,11 @@ class _C11Codegen:
         self._emit_line(
             f"{idx_c_ty} {end4_tmp} = ({idx_c_ty})((uint64_t){start_tmp} + ({rn_tmp} & ~UINT64_C(3)));"
         )
-        self._emit_line(f"uint64_t {ra0_tmp} = UINT64_C(0);")
-        self._emit_line(f"uint64_t {ra1_tmp} = UINT64_C(0);")
+        comb_op = "-" if is_sub else "+"
+        signed_acc = acc_vb.ty == I64_TY
+        if not signed_acc:
+            self._emit_line(f"uint64_t {ra0_tmp} = UINT64_C(0);")
+            self._emit_line(f"uint64_t {ra1_tmp} = UINT64_C(0);")
         self._emit_line(f"for (; {c_var} < {end4_tmp}; {c_var} += {lit_macro}(4)) {{")
         self._indent += 1
         try:
@@ -12768,16 +12798,16 @@ class _C11Codegen:
                 self._emit_line(f"uint64_t {rt_tmps[k]} = (uint64_t)({ek});")
         finally:
             iv_vb.c_name = c_var
-        self._emit_line(f"{ra0_tmp} += ({rt_tmps[0]} + {rt_tmps[1]});")
-        self._emit_line(f"{ra1_tmp} += ({rt_tmps[2]} + {rt_tmps[3]});")
+        if signed_acc:
+            for rt in rt_tmps:
+                term = self._emit_bin_c_expr(comb_op, acc_vb.c_name, f"(int64_t){rt}", acc_vb.ty)
+                self._emit_line(f"{acc_vb.c_name} = {term};")
+        else:
+            self._emit_line(f"{ra0_tmp} += ({rt_tmps[0]} + {rt_tmps[1]});")
+            self._emit_line(f"{ra1_tmp} += ({rt_tmps[2]} + {rt_tmps[3]});")
         self._indent -= 1
         self._emit_line("}")
-        comb_op = "-" if is_sub else "+"
-        if acc_vb.ty == I64_TY:
-            self._emit_line(
-                f"{acc_vb.c_name} = (int64_t)((uint64_t){acc_vb.c_name} {comb_op} ({ra0_tmp} + {ra1_tmp}));"
-            )
-        else:
+        if not signed_acc:
             self._emit_line(f"{acc_vb.c_name} {comb_op}= ({ra0_tmp} + {ra1_tmp});")
         self._indent -= 1
         self._emit_line("}")
@@ -17701,11 +17731,11 @@ class _C11Codegen:
                 if kind == "id":
                     continue
                 elif kind == "add_k":
-                    acc_expr = f"((int64_t)((uint64_t)({acc_expr}) + (uint64_t)({imm})))"
+                    acc_expr = f"zc_rt_i64_add_chk({acc_expr}, {imm})"
                 elif kind == "mul_k":
-                    acc_expr = f"((int64_t)((uint64_t)({acc_expr}) * (uint64_t)({imm})))"
+                    acc_expr = f"zc_rt_i64_mul_chk({acc_expr}, {imm})"
                 elif kind == "sub_from":
-                    acc_expr = f"((int64_t)((uint64_t)({imm}) - (uint64_t)({acc_expr})))"
+                    acc_expr = f"zc_rt_i64_sub_chk({imm}, {acc_expr})"
             self._emit_line(f"return {acc_expr};")
         else:
             self._emit_line("(void)zc_env;")

@@ -1875,6 +1875,80 @@ static inline int64_t zc_rt_iW_check_range(int64_t val, uint32_t width, const ch
     return val;
 }
 
+/* A recursion `return x + f(..)` or `x * f(..)` run as a loop meets its terms in the reverse
+ * of the source order. These accumulators keep what is needed to trap exactly when one of
+ * the partial results of the source would leave [lo, hi]. */
+typedef struct { int64_t hi; uint64_t lo; } zc_rt_wide;
+typedef struct { zc_rt_wide sum, min, max; } zc_rt_accsum;
+
+static inline int zc_rt_wide_less(zc_rt_wide a, zc_rt_wide b) {
+    return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
+}
+
+static inline zc_rt_wide zc_rt_wide_add(zc_rt_wide a, int64_t b) {
+    uint64_t lo = a.lo + (uint64_t)b;
+    a.hi += (b < 0 ? -1 : 0) + (lo < a.lo ? 1 : 0);
+    a.lo = lo;
+    return a;
+}
+
+static inline zc_rt_wide zc_rt_wide_sub(zc_rt_wide a, zc_rt_wide b) {
+    zc_rt_wide r;
+    r.hi = a.hi - b.hi - (a.lo < b.lo ? 1 : 0);
+    r.lo = a.lo - b.lo;
+    return r;
+}
+
+static inline void zc_rt_accsum_push(zc_rt_accsum *a, int64_t term) {
+    a->sum = zc_rt_wide_add(a->sum, term);
+    if (zc_rt_wide_less(a->sum, a->min)) a->min = a->sum;
+    if (zc_rt_wide_less(a->max, a->sum)) a->max = a->sum;
+}
+
+static inline int64_t zc_rt_accsum_finish(const zc_rt_accsum *a, int64_t base, int64_t lo, int64_t hi) {
+    zc_rt_wide total = zc_rt_wide_add(a->sum, base);
+    zc_rt_wide zero = {0, 0};
+    /* The partial results of the source are `total - p` for every prefix sum p of the loop. */
+    if (ZC_RT_UNLIKELY(zc_rt_wide_less(zc_rt_wide_add(zero, hi), zc_rt_wide_sub(total, a->min)) ||
+                       zc_rt_wide_less(zc_rt_wide_sub(total, a->max), zc_rt_wide_add(zero, lo)))) {
+        zc_rt_trap("signed integer overflow in a recursive sum", (uint64_t)base, total.lo);
+    }
+    return (int64_t)total.lo;
+}
+
+/* `mag` and `neg` describe the product of the terms since the last zero. */
+typedef struct { uint64_t mag; int neg, zero, lead_neg; } zc_rt_accprod;
+
+static inline uint64_t zc_rt_sat_mul_mag(uint64_t a, uint64_t b) {
+    return b != 0u && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
+static inline void zc_rt_accprod_push(zc_rt_accprod *a, int64_t term) {
+    if (term == 0) {
+        a->mag = 1u;
+        a->neg = 0;
+        a->lead_neg = 0;
+        a->zero = 1;
+        return;
+    }
+    a->mag = zc_rt_sat_mul_mag(a->mag, term < 0 ? 0u - (uint64_t)term : (uint64_t)term);
+    a->neg ^= term < 0;
+    if (a->mag == 1u && a->neg) a->lead_neg = 1;
+}
+
+static inline int64_t zc_rt_accprod_finish(const zc_rt_accprod *a, int64_t base, int64_t lo, int64_t hi) {
+    (void)lo; /* always -hi - 1 */
+    if (base == 0) return 0;
+    uint64_t mag = zc_rt_sat_mul_mag(a->mag, base < 0 ? 0u - (uint64_t)base : (uint64_t)base);
+    int neg = a->neg ^ (base < 0);
+    uint64_t top = (uint64_t)hi + 1u;
+    if (ZC_RT_UNLIKELY(mag > top || (mag == top && (!neg || a->lead_neg)))) {
+        zc_rt_trap("signed integer overflow in a recursive product", (uint64_t)base, mag);
+    }
+    if (a->zero) return 0;
+    return (int64_t)(neg ? 0u - mag : mag);
+}
+
 static inline int64_t zc_rt_iW_add_chk(int64_t a, int64_t b, uint32_t width) {
     return zc_rt_iW_check_range(zc_rt_i64_add_chk(a, b), width, "signed narrow overflow in +");
 }
