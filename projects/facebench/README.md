@@ -77,7 +77,9 @@ vaut mieux.
   produits était à 58 ms ; elle est vérifiée par blocs de 1024 depuis. Avec
   `+%` et `*%` (sans vérification), ZC fait 21 ms comme C.
 - Le produit de matrices garde des contrôles d'index dans la boucle intérieure
-  (9 ms avec `i *% n +% j`). Pas encore corrigé.
+  (9 ms avec `i *% n +% j`). Corrigé dans la
+  [PR 9](https://github.com/i-Charlys/ZC/pull/9), pas encore dans cette branche :
+  compilé avec elle, le même programme fait 6 ms, comme C.
 - Compiler la version ZC du banc prend 3,0 s, contre 0,4 s en C, 2,9 s en Go et
   6 s en Rust (compilations propres). ZC passe par gcc : il ne peut pas être
   plus rapide que C ici.
