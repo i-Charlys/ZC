@@ -984,10 +984,14 @@ def link_libs_for_compiler(compiler: str, *, target: Optional[str] = None) -> Li
             return []
         if "windows" in t_low or "mingw" in t_low:
             return ["-lm"]
+        if "linux" in t_low:
+            return ["-Wl,--as-needed", "-lpthread", "-lm"]
         return ["-lpthread", "-lm"]
     cc_stem = Path(compiler).stem.lower()
     if cc_stem in ("cl", "clang-cl"):
         return []
+    if sys.platform.startswith("linux") and cc_stem != "ccomp":
+        return ["-Wl,--as-needed", "-lpthread", "-lm"]
     return ["-lpthread", "-lm"]
 
 
@@ -1116,7 +1120,7 @@ def build_linker_tail_args(
             tail.extend(["-L", ld])
 
     for lb in deduped_libs:
-        tail.append(f"-l{lb}")
+        tail.append(lb if lb.startswith("-Wl,") else f"-l{lb}")
     return tail
 
 
@@ -1740,6 +1744,16 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
+    if (
+        eff_plat.startswith("linux")
+        and eff_backend != "compcert"
+        and not compile_only
+        and any(
+            fl in ("-fuse-ld=lld", "-fuse-ld=mold") or fl.endswith(("/ld.lld", "/mold"))
+            for fl in compile_flags
+        )
+    ):
+        cmd.append("-Wl,-z,rodynamic")
     if tiny and eff_backend != "compcert" and eff_plat != "darwin":
         if not debug_lines and sanitize == "none":
             cmd.append("-s")
