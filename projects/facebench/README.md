@@ -2,79 +2,93 @@
 
 `./run.sh /tmp/fb` construit tout, génère deux journaux de 1 Gio (le second a
 20 octets modifiés en place) et mesure. Les quatre programmes impriment les mêmes
-réponses et la même empreinte racine, vérifié par `cmp`.
+réponses et la même empreinte racine, vérifié par `cmp`. La version ZC est
+entièrement en ZC (`zc/bench.zc` et `zc/kernels.zc`), sans hôte en C.
 
 Machine : VM cloud, Xeon (AVX-512) 4 cœurs, 15 Go. gcc 13.3 `-O3 -march=native`,
 rustc 1.100.1 (`target-cpu=native`, LTO), Go 1.27.5 (`GOAMD64=v3`), ZC 4.5.0
-(gcc). Fichiers déjà en mémoire sauf mention, 4 fils, médianes (7 passages pour
-les parcours, 5 pour les constructions, 101 pour les mises à jour).
+(gcc). Fichiers déjà en mémoire sauf mention, 4 fils. Chaque valeur des tables A
+et B est la médiane de 5 passages alternés (C, Rust, Go, ZC, puis on recommence).
+Des écarts de moins de 5 % sur une VM comme celle-ci sont des égalités.
 
 ## A. Usage ordinaire : chaque question relit le fichier (ms)
 
-| | C | Rust | Go | ZC + hôte C |
+| | C | Rust | Go | ZC |
 |---|---:|---:|---:|---:|
-| compter « ERROR » | 18.7 | 18.2 | 87 | 23 |
-| compter par code | 136 | 112 | 139 | 217 |
-| 10 requêtes les plus lentes | 142 | 124 | 140 | 209 |
-| trouver où deux versions diffèrent | 14.8 | 14.5 | 15.4 | 19.6 |
+| compter « ERROR » | 23.0 | 22.3 | 85.5 | 22.3 |
+| compter par code | 137 | 114 | 137 | 128 |
+| 10 requêtes les plus lentes | 145 | 127 | 138 | 126 |
+| trouver où deux versions diffèrent | 16.5 | 16.9 | 17.3 | 18.5 |
 
-Outils : C = AVX2 écrit à la main + `memchr` + OpenMP ; Rust = `memchr::memmem` +
-rayon ; Go = `bytes.Count` + goroutines ; ZC = boucle auto-vectorisée +
-`str_find_byte` de sa bibliothèque + `par for`.
+Outils : C = AVX2 écrit à la main + `memchr` + OpenMP ; Rust = `memchr` + rayon ;
+Go = `bytes` + goroutines ; ZC = `u8x32_eq` / `u8x32_movemask`, `std/bytes` et
+`par for`.
 
-À froid (processus entier, caches vidés) : compter = C 405, Rust 406, Go 498,
-ZC 413 ms. Le disque virtuel seul (`cat`) prend environ 335 ms.
+ZC perd encore deux lignes :
+
+- **Compter par code** : Rust est devant d'environ 12 %. Le chiffre ZC varie de
+  112 à 129 ms selon ce que gcc choisit d'inliner ; avec `--flto` ou clang, cette
+  ligne descend à 115 ms mais le top 10 remonte à 129.
+- **Comparer deux fichiers** : 1 à 2 ms de plus. La version ZC n'arrête pas les
+  autres fils dès qu'une différence est trouvée (pas de drapeau atomique).
+  Le parcours est limité par la mémoire : on peut viser l'égalité, pas mieux.
+
+À froid (processus entier, caches vidés) : compter = C 406, Rust 422, Go 503,
+ZC 406 ms ; construire l'arbre = C 489, Rust 554, Go 557, ZC 495 ms.
 
 ## B. Le même arbre de réponses partielles dans les quatre
 
 Morceaux de 64 Kio coupés sur les fins de ligne ; chaque nœud garde empreinte,
 compte, codes et top 10.
 
-| | C | Rust | Go | ZC + hôte C |
+| | C | Rust | Go | ZC |
 |---|---:|---:|---:|---:|
-| construire, 4 fils (ms) | 227 | 301 | 306 | 338 |
-| construire, 1 fil (ms) | 891 | 1130 | 1282 | 1303 |
-| après 20 octets modifiés (µs) | 42 | 65 | 64 | 72 |
-| trouver la différence (µs) | 2.4 | 3.2 | 4.8 | 6.4 |
+| construire, 4 fils (ms) | 221 | 307 | 308 | 220 |
+| construire, 1 fil (ms, 1 passage) | 877 | 1139 | 1290 | 850 |
+| après 20 octets modifiés (µs) | 43 | 65 | 64 | 43 |
+| trouver la différence (µs) | 2.4 | 3.2 | 4.8 | 0.2 |
 | arbre en mémoire (Mo) | 83 | 85 | 83 | 83 |
-| lignes de la partie arbre | 55 | 103 | 107 | 122 |
 
-Les lignes dépendent beaucoup du style (le C est écrit serré).
+**La dernière ligne de temps n'est pas une victoire.** C, Rust et Go cherchent
+la différence dans le dernier morceau octet par octet ; ZC le fait par 32 octets.
+Une copie du C avec la même recherche AVX2 donne aussi 0.2 µs (essai hors de ce
+dossier, le C d'ici est inchangé). ZC est donc à égalité avec C.
 
 Conditions à ne pas oublier : le programme reste en mémoire avec son arbre, on
 lui dit où le fichier a changé, et la modification ne déplace pas les octets
 (pas d'insertion). Si la seconde version arrive sans qu'on sache ce qui a changé,
-il faut construire son arbre (plus de 200 ms) et comparer directement (15 ms)
+il faut construire son arbre (plus de 200 ms) et comparer directement (17 ms)
 vaut mieux.
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 
 Deux vues déclarées (`count()` filtré et groupé), 16 470 268 lignes : changer une
-ligne puis `sync()` prend 2,3 à 15 µs (4 passages) avec 3 lignes de code. Limites :
-lignes synthétiques (pas lues du journal), comptes seulement (ni top 10 ni
-différence), 9,1 Go de mémoire statique réservée (environ 550 octets par ligne),
-3 Go résidents, et `--cflag=-mcmodel=large` obligatoire pour que ça se lie.
+ligne puis `sync()` prend 2,3 à 15 µs selon les passages. Limites : lignes
+synthétiques (pas lues du journal), comptes seulement (ni top 10 ni différence),
+9,1 Go de mémoire statique réservée (environ 550 octets par ligne), 3 Go
+résidents, et `--cflag=-mcmodel=large` obligatoire pour que ça se lie.
 
-## Ce que ZC ne sait pas encore faire ici
+## Ce qu'il a fallu ajouter à ZC
 
-1. **Lire un fichier sur plusieurs fils.** `par for` refuse `mmap_read` (appel
-   externe) et la bibliothèque ne donne pas de tranche sur un fichier mappé.
-   D'où `zc/host.c` (ouverture, mémoire, chronométrage, affichage). ZC seul
-   (`zc/pure.zc`) : un fil, 139 ms pour compter « ERROR ».
-2. **Pas de recherche d'octet SIMD.** En remplaçant dans le C généré
-   `str_find_byte` par `memchr`, les codes passent de 202 à 138 ms et le top 10
-   de 195 à 137 ms.
-3. **Pas de multiplication 64×64→128.** En la remplaçant dans le C généré, la
-   construction passe de 338 à 302 ms.
+- `std/bytes` : `bytes_map` (fichier mappé en tranche), `bytes_find`,
+  `bytes_mismatch`.
+- `u8x32_eq`, `u8x32_movemask` (et 16 octets), `u64_trailing_zeros`,
+  `u64_mul_hi`.
+- `raw_slice` (dans un bloc `raw`) : voir une zone d'arène comme une tranche de
+  structures.
+- `s[i].champ[k]` sur une tranche de structures ne copie plus la structure
+  entière (4,8 Ko ici, en lecture comme en écriture).
+- `zc --emit-lib` n'échoue plus sur son propre C (`-Werror=unused-variable`).
 
-## Pièges du compilateur rencontrés
+## Limites restantes
 
-- `out.c[s] += per[i].c[s]` copie toute la structure de 4,8 Ko à chaque `s` :
-  740 ms au lieu de 200.
-- `par for` sous 1024 itérations tourne sur un seul fil, quelle que soit la
-  taille de chaque itération : 65 ms au lieu de 21 sur la comparaison.
-- `t[half + i] = ...` refusé dans `par for` (E5101) : passer la seconde moitié en
-  tranche séparée.
-- Des `while` corrects refusés (E5001), réécrits en `for` bornés avec `stop`.
-- `zc --emit-lib` échoue sur le C qu'il génère (`-Werror=unused-variable`).
-- `mmap_read` échoue au lieu de lire moins quand la demande dépasse la fin.
+- `par for` sous 128 itérations tourne sur un seul fil, quelle que soit la taille
+  de chaque itération : il faut découper exprès en au moins 128 morceaux.
+- Les tranches ont une longueur sur 32 bits : pas de fichier de 4 Gio ou plus.
+- La mémoire de l'arbre passe par `raw { raw_slice }`, donc hors des
+  vérifications du compilateur.
+- Le compilateur refuse des programmes corrects : `t[half + i]` dans `par for`
+  (E5101), `&t[j]` et `&t[2 * j]` de la même tranche (E2012), certains `while`
+  (E5001) réécrits en `for` bornés.
+- Code plus long : environ 540 lignes de ZC contre 270 en C, 320 en Rust et 430
+  en Go. Le style compte beaucoup (le C est écrit serré).

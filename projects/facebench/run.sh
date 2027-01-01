@@ -8,11 +8,7 @@ pos=$("$w/gen" "$w/a.log" "$w/b.log")
 gcc -O3 -march=native -fopenmp -o "$w/c" "$here/c/bench.c"
 (cd "$here/rust" && RUSTFLAGS="-C target-cpu=native" cargo build -q --release --target-dir "$w/rt") && cp "$w/rt/release/bench" "$w/rs"
 (cd "$here/go" && GOAMD64=v3 go build -o "$w/go" .)
-# --emit-c then gcc by hand: `--emit-lib` alone stops on a -Werror of the generated C
-(cd "$here/zc" && "$zc" kernels.zc --emit-lib --emit-c "$w/kernels.c" -o "$w/libk.a" >/dev/null 2>&1) || test -s "$w/kernels.c"
-cp "$here/zc/host.c" "$w/"
-gcc -std=c11 -O3 -march=native -fno-trapping-math -fno-math-errno -pthread -I"$here/../../csrc" "$w/host.c" -o "$w/zc_bin"
-"$zc" "$here/zc/pure.zc" -o "$w/zc_pure" --march native
+"$zc" "$here/zc/bench.zc" -o "$w/zc_bin" --march native
 "$zc" "$here/zc/views.zc" -o "$w/zc_views" --march native --cflag=-mcmodel=large
 cd "$w"
 for p in c rs go zc_bin; do
@@ -23,7 +19,6 @@ for p in c rs go zc_bin; do
     for f in scan tree; do grep '^res' $p.$f > $p.$f.res; cmp c.$f.res $p.$f.res; done
 done
 echo "all four give the same results"
-echo "== ZC alone, one thread"; ./zc_pure
 echo "== ZC incremental views"; ./zc_views
 if [ "$(id -u)" = 0 ]; then
     for p in c rs go zc_bin; do for m in cold-count cold-tree; do

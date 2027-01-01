@@ -72,6 +72,10 @@ See [docs/README.md](README.md) for the full documentation index and common gotc
 Operated on directly with `+`, `-`, `*`, `&`, `|`, `^` and automatic scalar broadcast (`2.0f32 * x + 1.0f32`), or via `u8x16_*` / `f32x4_*` / `f32x8_*` intrinsics (compiles cleanly across x86-64 AVX2/SSE and ARM64 NEON, with portable scalar fallback via `--simd scalar`).
 For general `N`-lane permutation and bank-conflict-free / cache / crypto / DSP index mixing (using plain UFCS `(...)` — no extra bracket syntax): `v.swizzle(3, 1, 2, 0)` (compile-time checked lane indices `0..N`) and `idx.swizzle_xor(B, M, S)` (bijective XOR permutation `idx ^ (((idx >> M) & ((1 << B) - 1)) << S)`).
 
+Bytes are searched a vector at a time with `u8x32_eq(a, b)` (a lane is `0xFF` where equal) and `u8x32_movemask(v)` (one bit per lane), likewise for `u8x16`; `u64_trailing_zeros(x)` (64 for 0) gives the first set bit and `u64_mul_hi(a, b)` the high half of the 128-bit product. `std/bytes` packages them: `bytes_find`, `bytes_mismatch`, and `bytes_map(path)`, a whole file as a slice that `par for` can read.
+
+Inside `raw { ... }`, `xs: T[] := raw { raw_slice(p, n) }` views `n` elements at `p` (`*u8` or `*T`) as a slice; the caller vouches for their lifetime and alignment.
+
 ### 1.3 Numeric, Byte & String Literals
 
 ```zc

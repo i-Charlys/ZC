@@ -329,6 +329,12 @@ _SIMD_PURE_C_FN: Dict[str, str] = {
     "u8x32_shr4": "zc_rt_u8x32_shr4",
     "u8x32_tbl": "zc_rt_u8x32_tbl",
     "u8x32_tbl32": "zc_rt_u8x32_tbl32",
+    "u8x32_eq": "zc_rt_u8x32_cmpeq",
+    "u8x32_movemask": "zc_rt_u8x32_movemask",
+    "u8x16_eq": "zc_rt_u8x16_cmpeq",
+    "u8x16_movemask": "zc_rt_u8x16_movemask",
+    "u64_trailing_zeros": "zc_rt_u64_trailing_zeros",
+    "u64_mul_hi": "zc_rt_u64_mul_hi",
     "f32x8_splat": "zc_rt_f32x8_splat",
     "f32x8_add": "zc_rt_f32x8_add",
     "f32x8_sub": "zc_rt_f32x8_sub",
@@ -10140,9 +10146,9 @@ class _C11Codegen:
                             else:
                                 cast_p = pl["raw_ptr_c"]
                             if pl["needs_write"]:
-                                self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
+                                self._emit_line(f"ZC_MAYBE_UNUSED {ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
                             else:
-                                self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
+                                self._emit_line(f"ZC_MAYBE_UNUSED const {ptr_base_c} * {restr}{ptr_tmp} = {cast_p};")
                         self._hoisted_arrays[pl["arr_name"]] = _HoistedArrayInfo(
                             zc_name=pl["arr_name"],
                             var_c_name=pl["vb"].c_name,
@@ -12221,9 +12227,9 @@ class _C11Codegen:
                         ptr_tmp = self._fresh_tmp("hp")
                         ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
                         if plan["needs_write"]:
-                            self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_ptr};")
+                            self._emit_line(f"ZC_MAYBE_UNUSED {ptr_base_c} * {restr}{ptr_tmp} = {src_ptr};")
                         else:
-                            self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_ptr};")
+                            self._emit_line(f"ZC_MAYBE_UNUSED const {ptr_base_c} * {restr}{ptr_tmp} = {src_ptr};")
                 elif plan["is_dual_slice"] and not plan["is_byte_ptr"]:
                     fh_static = self._get_fn_hoisted_slice(vb.c_name)
                     if fh_static is not None:
@@ -12234,18 +12240,18 @@ class _C11Codegen:
                         ptr_tmp = self._fresh_tmp("hp")
                         loc_restr = "ZC_RESTRICT " if (already_restr_param or restr) else ""
                         if plan["needs_write"]:
-                            self._emit_line(f"{elem_c} * {loc_restr}{ptr_tmp} = {vb.c_name}.typed;")
+                            self._emit_line(f"ZC_MAYBE_UNUSED {elem_c} * {loc_restr}{ptr_tmp} = {vb.c_name}.typed;")
                         else:
-                            self._emit_line(f"const {elem_c} * {loc_restr}{ptr_tmp} = {vb.c_name}.typed;")
+                            self._emit_line(f"ZC_MAYBE_UNUSED const {elem_c} * {loc_restr}{ptr_tmp} = {vb.c_name}.typed;")
                 else:
                     # Unboxed view / byte slice — hoist into local ZC_RESTRICT pointer (0 raw casts from uint8_t[]!)
                     len_c = f"{vb.c_name}.len"
                     ptr_tmp = self._fresh_tmp("hp")
                     loc_restr = "ZC_RESTRICT " if (already_restr_param or restr) else ""
                     if plan["needs_write"]:
-                        self._emit_line(f"uint8_t * {loc_restr}{ptr_tmp} = {vb.c_name}.data;")
+                        self._emit_line(f"ZC_MAYBE_UNUSED uint8_t * {loc_restr}{ptr_tmp} = {vb.c_name}.data;")
                     else:
-                        self._emit_line(f"const uint8_t * {loc_restr}{ptr_tmp} = {vb.c_name}.data;")
+                        self._emit_line(f"ZC_MAYBE_UNUSED const uint8_t * {loc_restr}{ptr_tmp} = {vb.c_name}.data;")
                 self._hoisted_arrays[plan["arr_name"]] = _HoistedArrayInfo(
                     zc_name=plan["arr_name"],
                     var_c_name=vb.c_name,
@@ -12348,9 +12354,9 @@ class _C11Codegen:
                     ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
                     src_p_c = f"{plan['vb'].c_name}.typed" if plan["is_dual_slice"] else plan["raw_ptr_c"]
                     if plan["needs_write"]:
-                        self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                        self._emit_line(f"ZC_MAYBE_UNUSED {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
                     else:
-                        self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                        self._emit_line(f"ZC_MAYBE_UNUSED const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
                 self._hoisted_arrays[plan["arr_name"]] = _HoistedArrayInfo(
                     zc_name=plan["arr_name"],
                     var_c_name=plan["vb"].c_name,
@@ -12386,9 +12392,9 @@ class _C11Codegen:
                 ptr_base_c = "uint8_t" if plan["is_byte_ptr"] else elem_c
                 src_p_c = f"{plan['vb'].c_name}.typed" if plan["is_dual_slice"] else plan["raw_ptr_c"]
                 if plan["needs_write"]:
-                    self._emit_line(f"{ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                    self._emit_line(f"ZC_MAYBE_UNUSED {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
                 else:
-                    self._emit_line(f"const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
+                    self._emit_line(f"ZC_MAYBE_UNUSED const {ptr_base_c} * {restr}{ptr_tmp} = {src_p_c};")
             self._hoisted_arrays[plan["arr_name"]] = _HoistedArrayInfo(
                 zc_name=plan["arr_name"],
                 var_c_name=plan["vb"].c_name,
@@ -13347,6 +13353,17 @@ class _C11Codegen:
             return f"(&({base_ptr})->{_mangle_ident(target.field)})", commit
 
         if isinstance(target, IndexExpr):
+            found = self._emit_slice_field_elem_addr(target)
+            if found is not None:
+                addr, e_c = found
+                el = self._fresh_tmp("sfw")
+                self._emit_line(f"{e_c} {el};")
+                self._emit_line(f"memcpy(&{el}, {addr}, sizeof({e_c}));")
+
+                def _commit_sfe(_a: str = addr, _ec: str = e_c, _el: str = el) -> None:
+                    self._emit_line(f"memcpy({_a}, &{_el}, sizeof({_ec}));")
+
+                return f"&{el}", _commit_sfe
             arr_ty = self.tc.type_of(target.target)
             if isinstance(arr_ty, FixedArrayTy):
                 if isinstance(target.target, IdentExpr):
@@ -13793,6 +13810,13 @@ class _C11Codegen:
                 c_sc = self._contracted_temp_scalars[stmt.target.target.name]
                 self._emit_line(f"{c_sc} = {rhs_val};")
                 return
+            found = self._emit_slice_field_elem_addr(stmt.target)
+            if found is not None:
+                addr, e_c = found
+                setv = self._fresh_tmp("sfv")
+                self._emit_line(f"{e_c} {setv} = {rhs_val};")
+                self._emit_line(f"memcpy({addr}, &{setv}, sizeof({e_c}));")
+                return
             idx_val = self._emit_expr(stmt.target.index)
             arr_ty = self.tc.type_of(stmt.target.target)
             elide = self._can_elide_bounds_check(stmt.target.target, stmt.target.index, width=1)
@@ -14046,6 +14070,62 @@ class _C11Codegen:
             message="unsupported lvalue target in C11 emission",
             span=target.span,
         )
+
+    def _emit_slice_field_elem(self, expr: IndexExpr) -> Optional[str]:
+        """`s[i].field[k]` on a struct slice: memcpy the one element, not the struct."""
+        found = self._emit_slice_field_elem_addr(expr)
+        if found is None:
+            return None
+        addr, e_c = found
+        out = self._fresh_tmp("sfe")
+        self._emit_line(f"{e_c} {out};")
+        self._emit_line(f"memcpy(&{out}, {addr}, sizeof({e_c}));")
+        return out
+
+    def _emit_slice_field_elem_addr(self, expr: IndexExpr) -> Optional[Tuple[str, str]]:
+        """Byte address and C type of `s[i].field[k]`, with both bounds checked."""
+        fld = expr.target
+        if not (isinstance(fld, FieldExpr) and isinstance(fld.target, IndexExpr)):
+            return None
+        at = fld.target
+        arr_ty = self.tc.type_of(fld)
+        sl_ty = self.tc.type_of(at.target)
+        if not (
+            isinstance(at.target, IdentExpr)
+            and isinstance(arr_ty, FixedArrayTy)
+            and isinstance(arr_ty.elem, PrimTy)
+            and self._soa_struct_of(arr_ty) is None
+            and isinstance(sl_ty, SliceTy)
+            and isinstance(sl_ty.elem, StructTy)
+        ):
+            return None
+        sinfo = self.tc.structs.get(sl_ty.elem.name)
+        if sinfo is None or sinfo.layout == "packed" or sinfo.cimport_header is not None:
+            return None
+        vb = self._lookup_var(at.target.name)
+        if vb is None or vb.is_pointer_param:
+            return None
+        i_val = self._emit_expr(at.index)
+        i_tmp = self._fresh_tmp("sfi")
+        self._emit_line(f"int64_t {i_tmp} = (int64_t)({i_val});")
+        if not self._can_elide_bounds_check(at.target, at.index, width=1):
+            self._emit_line(
+                f"zc_rt_check_idx((uint64_t)({i_tmp}), (uint64_t){vb.c_name}.len, \"slice index OOB\");"
+            )
+        k_val = self._emit_expr(expr.index)
+        k_tmp = self._fresh_tmp("sfk")
+        self._emit_line(f"int64_t {k_tmp} = (int64_t)({k_val});")
+        if not self._can_elide_bounds_check(fld, expr.index, width=1):
+            self._emit_line(
+                f"zc_rt_check_idx((uint64_t)({k_tmp}), {arr_ty.size}u, \"fixed array index OOB\");"
+            )
+        s_c = self._c_val_type(sl_ty.elem)
+        e_c = self._c_val_type(arr_ty.elem)
+        addr = (
+            f"{vb.c_name}.data + (size_t){i_tmp} * sizeof({s_c}) + "
+            f"offsetof({s_c}, {_mangle_ident(fld.field)}) + (size_t){k_tmp} * sizeof({e_c})"
+        )
+        return addr, e_c
 
     def _resolve_var_binding(self, expr: Expr) -> _VarBinding:
         if isinstance(expr, IdentExpr):
@@ -14856,6 +14936,9 @@ class _C11Codegen:
                 and expr.target.name in self._contracted_temp_scalars
             ):
                 return self._contracted_temp_scalars[expr.target.name]
+            direct = self._emit_slice_field_elem(expr)
+            if direct is not None:
+                return direct
             idx_val = self._emit_expr(expr.index)
             arr_ty = self.tc.type_of(expr.target)
             elide = self._can_elide_bounds_check(expr.target, expr.index, width=1)
@@ -17109,6 +17192,27 @@ class _C11Codegen:
             self._emit_line(f"memcpy({p_val}, &{vtmp}, sizeof({val_c}));")
             return "0u"
 
+        if bname == "raw_slice":
+            res_ty = self.tc.type_of(expr)
+            assert isinstance(res_ty, SliceTy)
+            p_ty = self.tc.type_of(expr.args[0])
+            assert isinstance(p_ty, PtrTy)
+            c_ty = self._c_type(res_ty)
+            p_val = self._emit_expr(expr.args[0])
+            n_val = self._emit_expr(expr.args[1])
+            n_tmp = self._fresh_tmp("rsn")
+            out = self._fresh_tmp("rsl")
+            cast = "(const void *)" if p_ty.is_const else "(void *)"
+            self._emit_line(f"int64_t {n_tmp} = (int64_t)({n_val});")
+            # slice lengths are 32-bit
+            self._emit_line(
+                f"if ({n_tmp} < 0 || (uint64_t){n_tmp} > (uint64_t)UINT32_MAX) "
+                f"{{ zc_rt_check_idx((uint64_t){n_tmp}, (uint64_t)UINT32_MAX, \"raw_slice length\"); }}"
+            )
+            typed = f", .typed = {cast}({p_val})" if self._slice_has_typed_field(res_ty.elem) else ""
+            self._emit_line(f"{c_ty} {out} = {{ .data = {cast}({p_val}), .len = (uint32_t){n_tmp}{typed} }};")
+            return out
+
         if bname == "ptr_add":
             p_ty = self.tc.type_of(expr.args[0])
             assert isinstance(p_ty, PtrTy)
@@ -19230,7 +19334,7 @@ class _C11Codegen:
                     src_p = f"{vb.c_name}.data"
                     ptr_base = "uint8_t"
                     len_c = f"{vb.c_name}.len"
-                self._emit_line(f"const {ptr_base} * ZC_RESTRICT {ptr_tmp} = {src_p};")
+                self._emit_line(f"ZC_MAYBE_UNUSED const {ptr_base} * ZC_RESTRICT {ptr_tmp} = {src_p};")
                 self._hoisted_arrays[pl["arr_name"]] = _HoistedArrayInfo(
                     zc_name=pl["arr_name"],
                     var_c_name=vb.c_name,
@@ -19578,7 +19682,7 @@ class _C11Codegen:
                     src_p = f"{vb.c_name}.data"
                     ptr_base = "uint8_t"
                     len_c = f"{vb.c_name}.len"
-                self._emit_line(f"const {ptr_base} * ZC_RESTRICT {ptr_tmp} = {src_p};")
+                self._emit_line(f"ZC_MAYBE_UNUSED const {ptr_base} * ZC_RESTRICT {ptr_tmp} = {src_p};")
                 self._hoisted_arrays[pl["arr_name"]] = _HoistedArrayInfo(
                     zc_name=pl["arr_name"],
                     var_c_name=vb.c_name,

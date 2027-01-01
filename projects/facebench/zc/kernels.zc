@@ -1,18 +1,18 @@
 // The ZC half of the benchmark: every byte is read, split, counted, hashed and
-// merged here. host.c only maps the files, gives memory and reads the clock.
+// merged here. bench.zc maps the files, times and prints.
 
-import "std/string"
+import "std/bytes"
 
-pub struct Top { lat: u32[10], off: u64[10] }
-pub struct Codes { c: u64[600] }
-pub struct Node { b: u64, r: u64, errors: u64, codes: u32[600], top: Top }
+pub struct Top { pub lat: u32[10], pub off: u64[10] }
+pub struct Codes { pub c: u64[600] }
+pub struct Node { pub b: u64, pub r: u64, pub errors: u64, pub codes: u32[600], pub top: Top }
 
 // chunk i holds the lines that start in [i*65536, (i+1)*65536)
 fn start(d: const u8[], i: i64) -> i64 {
     if i == 0 => return 0
     at := i * 65536 - 1
     if at >= d.len => return d.len
-    q := str_find_byte(d[at..d.len], '\n')
+    q := bytes_find(d[at..d.len], '\n')
     if q < 0 => return d.len
     at + q + 1
 }
@@ -78,27 +78,31 @@ fn parse(l: const u8[]) -> u64 {
 }
 
 fn line_end(d: const u8[], at: i64, hi: i64) -> i64 {
-    q := str_find_byte(d[at..hi], '\n')
+    q := bytes_find(d[at..hi], '\n')
     if q < 0 => return hi
     at + q
 }
 
-// 128 positions at a time into a byte counter, so that the C compiler vectorizes
+// first letter at i and last at i + 4, 32 positions per step, then the middle
 fn count_word(p: const u8[]) -> u64 {
-    n := p.len - 4
-    if n <= 0 => return 0u64
+    if p.len < 5 => return 0u64
     c := 0u64
-    blocks := n / 128
+    e := u8x32_splat('E')
+    r := u8x32_splat('R')
+    blocks := (p.len - 4) / 32
     for b in 0..blocks {
-        w := p[b * 128..b * 128 + 132]
-        acc := 0u8
-        for k in 0..128 {
-            acc += u8(w[k] == 'E') & u8(w[k + 1] == 'R') & u8(w[k + 2] == 'R') & u8(w[k + 3] == 'O') & u8(w[k + 4] == 'R')
+        i := b * 32
+        first := u8x32_movemask(u8x32_eq(u8x32_load(p, i), e))
+        m := first & u8x32_movemask(u8x32_eq(u8x32_load(p, i + 4), r))
+        for _hit in 0..32 {
+            if m == 0u32 => stop
+            k := i + i64(u64_trailing_zeros(u64(m)))
+            c += u64(p[k + 1] == 'R' and p[k + 2] == 'R' and p[k + 3] == 'O')
+            m &= m -% 1u32
         }
-        c += u64(acc)
     }
-    for i in blocks * 128..n {
-        c += u64(u8(p[i] == 'E') & u8(p[i + 1] == 'R') & u8(p[i + 2] == 'R') & u8(p[i + 3] == 'O') & u8(p[i + 4] == 'R'))
+    for i in blocks * 32..p.len - 4 {
+        c += u64(p[i] == 'E' and p[i + 1] == 'R' and p[i + 2] == 'R' and p[i + 3] == 'O' and p[i + 4] == 'R')
     }
     c
 }
@@ -113,36 +117,38 @@ pub fn q_count(d: const u8[], per: u64[]) -> u64 {
     t
 }
 
-fn codes_chunk(d: const u8[], i: i64) -> Codes {
-    out := Codes { c: [..0u64] }
+fn codes_chunk(d: const u8[], i: i64, out: &Codes) {
     at := start(d, i)
     hi := start(d, i + 1)
-    for _line in at..hi {   // ZC refuses the `while`: it wants a bounded loop
+    for _line in at..hi { // ZC refuses the `while`: it wants a bounded loop
         if at >= hi => stop
         e := line_end(d, at, hi)
         s := i64(parse(d[at..e]) >> 32u64)
         out.c[s] += 1u64
         at = e + 1
     }
+}
+
+// 128 groups of chunks, one counter each: `par for` under 128 iterations stays on one thread
+fn codes_group(d: const u8[], g: i64, chunks: i64) -> Codes {
+    out := Codes { c: [..0u64] }
+    per := (chunks + 127) / 128
+    for i in g * per..min((g + 1) * per, chunks) { codes_chunk(d, i, &out) }
     out
 }
 
-// Through references on purpose: `out.c[s] += per[i].c[s]` compiles to a copy of
-// the whole 4.8 KB struct for every `s`, which made this query 6 times slower.
-fn add_codes(out: &Codes, one: &Codes) {
-    for s in 0..600 { out.c[s] += one.c[s] }
-}
-
-pub fn q_codes(d: const u8[], per: Codes[], out: &Codes) {
-    par for i in 0..per.len { per[i] = codes_chunk(d, i) }
-    for i in 0..per.len { add_codes(out, &per[i]) }
+pub fn q_codes(d: const u8[], per: Codes[], chunks: i64, out: &Codes) {
+    par for g in 0..per.len { per[g] = codes_group(d, g, chunks) }
+    for g in 0..per.len {
+        for s in 0..600 { out.c[s] += per[g].c[s] }
+    }
 }
 
 fn top_chunk(d: const u8[], i: i64) -> Top {
     t := top_clear()
     at := start(d, i)
     hi := start(d, i + 1)
-    for _line in at..hi {   // ZC refuses the `while`: it wants a bounded loop
+    for _line in at..hi { // ZC refuses the `while`: it wants a bounded loop
         if at >= hi => stop
         e := line_end(d, at, hi)
         top_add(&t, u32(parse(d[at..e]) & 0xFFFF_FFFFu64), u64(at))
@@ -162,24 +168,18 @@ fn first_diff_block(a: const u8[], b: const u8[], k: i64) -> i64 {
     lo := k * 65536
     hi := min(lo + 65536, a.len)
     if lo >= hi => return a.len
-    x := a[lo..hi]
-    y := b[lo..hi]
-    acc := 0u8
-    for i in 0..x.len { acc |= x[i] ^ y[i] }
-    if acc == 0u8 => return a.len
-    for i in 0..x.len {
-        if x[i] != y[i] => return lo + i
-    }
-    a.len
+    at := bytes_mismatch(a[lo..hi], b[lo..hi])
+    if at == hi - lo => return a.len
+    lo + at
 }
 
-// 2048 blocks (128 MiB) at a time, to stop soon after the first difference.
-// `par for` runs on one thread below 1024 iterations, however big each one is.
+// 512 blocks (32 MiB) at a time, to stop soon after the first difference.
+// `par for` runs on one thread below 128 iterations, however big each one is.
 pub fn q_diff(a: const u8[], b: const u8[], per: i64[]) -> i64 {
     blocks := (a.len + 65535) / 65536
-    for round in 0..(blocks + 2047) / 2048 {
-        done := round * 2048
-        batch := per[0..min(2048, blocks - done)]
+    for round in 0..(blocks + 511) / 512 {
+        done := round * 512
+        batch := per[0..min(512, blocks - done)]
         par for k in 0..batch.len { batch[k] = first_diff_block(a, b, done + k) }
         for k in 0..batch.len {
             if batch[k] < a.len => return batch[k]
@@ -192,15 +192,11 @@ pub fn q_diff(a: const u8[], b: const u8[], per: i64[]) -> i64 {
 const P: u64 := 0x1FFF_FFFF_FFFF_FFFFu64
 const R: u64 := 0x0123_4567_89AB_CDEFu64
 
-// a*b mod 2^61-1 with 31-bit halves: ZC has no 64x64 -> 128 multiply
+// a*b mod 2^61-1
 fn mulm(a: u64, b: u64) -> u64 {
-    ah := a >> 31u64
-    al := a & 0x7FFF_FFFFu64
-    bh := b >> 31u64
-    bl := b & 0x7FFF_FFFFu64
-    mid := ah * bl + al * bh
-    s := 2u64 * ah * bh + (mid >> 30u64) + ((mid & 0x3FFF_FFFFu64) << 31u64) + al * bl
-    r := (s & P) + (s >> 61u64)
+    lo := a *% b
+    hi := u64_mul_hi(a, b)
+    r := (lo & P) + ((hi << 3u64) | (lo >> 61u64))
     if r >= P { r - P } else { r }
 }
 
@@ -221,10 +217,7 @@ fn powm(base: u64, exp: i64) -> u64 {
     r
 }
 
-fn word32(p: const u8[], i: i64) -> u64 {
-    w := p[i..i + 4]
-    u64(w[0]) | (u64(w[1]) << 8u64) | (u64(w[2]) << 16u64) | (u64(w[3]) << 24u64)
-}
+fn word32(p: const u8[], i: i64) -> u64 { u64(read_u32_le(p, i)) }
 
 fn hash(p: const u8[]) -> u64 {
     h0 := 0u64
@@ -250,7 +243,7 @@ fn leaf(d: const u8[], i: i64, chunks: i64) -> Node {
     p := d[lo..hi]
     m := Node { b: hash(p), r: powm(R, p.len), errors: count_word(p), codes: [..0u32], top: top_clear() }
     at := lo
-    for _line in at..hi {   // ZC refuses the `while`: it wants a bounded loop
+    for _line in at..hi { // ZC refuses the `while`: it wants a bounded loop
         if at >= hi => stop
         e := line_end(d, at, hi)
         f := parse(d[at..e])
@@ -262,24 +255,21 @@ fn leaf(d: const u8[], i: i64, chunks: i64) -> Node {
     m
 }
 
-fn join(a: &Node, b: &Node) -> Node {
-    m := Node {
-        b: addm(mulm(a.b, b.r), b.b),
-        r: mulm(a.r, b.r),
-        errors: a.errors + b.errors,
-        codes: a.codes,
-        top: top_merge(&a.top, &b.top),
-    }
-    for s in 0..600 { m.codes[s] += b.codes[s] }
-    m
-}
-
+// written in place in `t` (returning a 2.5 KB `Node` by value copies it twice,
+// and ZC refuses `join(&t[j], &t[2 * j], &t[2 * j + 1])`: one slice, both ways)
 fn join_up(t: Node[], j: i64) {
-    m := join(&t[2 * j], &t[2 * j + 1])
-    t[j] = m
+    l := 2 * j
+    r := l + 1
+    rr := t[r].r
+    t[j].b = addm(mulm(t[l].b, rr), t[r].b)
+    t[j].r = mulm(t[l].r, rr)
+    t[j].errors = t[l].errors + t[r].errors
+    for s in 0..600 { t[j].codes[s] = t[l].codes[s] + t[r].codes[s] }
+    top := top_merge(&t[l].top, &t[r].top)
+    t[j].top = top
 }
 
-// `leaves` is the second half of `t` (host.c passes both: ZC refuses `t[half + i]` in `par for`)
+// `leaves` is the second half of `t` (the caller passes both: ZC refuses `t[half + i]` in `par for`)
 pub fn build(t: Node[], leaves: Node[], d: const u8[], chunks: i64) {
     half := leaves.len
     par for i in 0..leaves.len { leaves[i] = leaf(d, i, chunks) }
@@ -322,6 +312,5 @@ pub fn diff(x: Node[], y: Node[], a: const u8[], b: const u8[]) -> i64 {
         if x[j].b == y[j].b and x[j].r == y[j].r { j += 1 }
     }
     i := start(a, j - half)
-    while i < a.len and a[i] == b[i] { i += 1 }
-    i
+    i + bytes_mismatch(a[i..a.len], b[i..b.len])
 }

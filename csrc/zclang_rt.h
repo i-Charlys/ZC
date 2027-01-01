@@ -3373,6 +3373,30 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
  * 9B. Portable First-Class 256-Bit SIMD Value Types (AVX2 / Dual-NEON / C11)
  * ========================================================================= */
 
+/* 64 trailing zeros for 0, so every input has an answer. */
+static inline uint32_t zc_rt_u64_trailing_zeros(uint64_t x) {
+    if (x == 0u) return 64u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(x);
+#else
+    uint32_t n = 0u;
+    while ((x & 1u) == 0u) { x >>= 1; ++n; }
+    return n;
+#endif
+}
+/* High half of the 128-bit product; the low half is `a *% b`. */
+static inline uint64_t zc_rt_u64_mul_hi(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 zc_rt_u128;
+    return (uint64_t)(((zc_rt_u128)a * b) >> 64);
+#else
+    uint64_t al = a & 0xFFFFFFFFu, ah = a >> 32, bl = b & 0xFFFFFFFFu, bh = b >> 32;
+    uint64_t t = ah * bl + ((al * bl) >> 32);
+    uint64_t u = al * bh + (t & 0xFFFFFFFFu);
+    return ah * bh + (t >> 32) + (u >> 32);
+#endif
+}
+
 #if defined(__AVX2__) && !defined(ZC_RT_FORCE_SCALAR_SIMD)
 #  define ZC_RT_SIMD256_AVX2 1
 
