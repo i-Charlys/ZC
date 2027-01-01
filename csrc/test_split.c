@@ -39,7 +39,13 @@ struct Sim {
     bool trying;        /* the run in flight is a trial */
     bool drag;          /* a trial slows the CPU by 1.3 and the device by 1.4 */
     bool wrong;         /* the device computes other bits */
-    uint64_t real_rows; /* rows the device ran for real */
+    uint64_t real_rows;
+    uint64_t dropped; /* trials that outlived their call */
+    uint64_t busy_ps; /* a trial given up keeps the device until then */
+    uint64_t grain_rows; /* fewer CPU rows than this run on one thread ... */
+    uint64_t alone;      /* ... this many times slower */
+    uint64_t jitter_ps;  /* random extra launch time, up to this much */
+    uint64_t seed; /* rows the device ran for real */
     uint64_t submits;
     /* the one submission in flight */
     uint64_t ticket, ready_ps, first, count;
@@ -63,6 +69,9 @@ static void cpu_rows(void *ctx, uint64_t first, uint64_t count) {
     }
     Sim *s = k->sim;
     uint64_t ps = count * k->cpu_ps;
+    if (count < s->grain_rows) {
+        ps *= s->alone;
+    }
     if (s->ticket != 0u && !s->trying && s->disturb != 0u) {
         ps *= s->disturb;
     }
@@ -73,7 +82,7 @@ static void cpu_rows(void *ctx, uint64_t first, uint64_t count) {
 }
 
 static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count, bool trying) {
-    if (s->refuse || s->ticket != 0u) {
+    if (s->refuse || s->ticket != 0u || s->now_ps < s->busy_ps) {
         return 0u;
     }
     assert(first % 256u == 0u && group < KERNELS);
@@ -88,12 +97,22 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
         run = run * 14u / 10u;
     }
     s->ready_ps = s->now_ps + s->launch_ps + run;
+    if (s->jitter_ps != 0u) {
+        s->seed = s->seed * UINT64_C(6364136223846793005) + 1u;
+        s->ready_ps += (s->seed >> 33) % s->jitter_ps;
+    }
     if (count > s->warm_rows + s->warm_rows / 8u) {
         s->ready_ps += count * s->cold_ps;
         s->warm_rows = count;
     }
     s->ticket = ++s->submits;
     return s->ticket;
+}
+
+static uint64_t dev_ready_ns(void *ctx, uint64_t ticket) {
+    Sim *s = ctx;
+    assert(s->ticket == ticket);
+    return s->now_ps >= s->ready_ps ? (s->ready_ps + 999u) / 1000u : 0u;
 }
 
 static uint64_t dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
@@ -144,7 +163,13 @@ static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint6
 /* A trial writes nothing: it says whether the CPU's rows match. */
 static bool dev_try_collect(void *ctx, uint64_t ticket, bool *same) {
     Sim *s = ctx;
-    assert(s->trying);
+    assert(s->trying && s->ticket == ticket);
+    if (s->now_ps < s->ready_ps) { /* given up: the device stays busy */
+        s->busy_ps = s->ready_ps;
+        s->ticket = 0u;
+        ++s->dropped;
+        return false;
+    }
     dev_finish(s, ticket);
     if (s->fail) {
         return false;
@@ -224,7 +249,7 @@ static void run_init(Run *r, const Scenario *sc) {
     memset(r, 0, sizeof(*r));
     r->sc = sc;
     r->sim = sim_new(sc);
-    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect, dev_try_submit, dev_try_collect};
+    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect, dev_try_submit, dev_try_collect, dev_ready_ns};
     r->split.device = &r->device;
     r->split.now_ns = sim_now;
     r->split.clock_ctx = r->sim;
@@ -402,6 +427,25 @@ int main(void) {
         }
     }
 
+    /* A card forty times slower than the CPU: no call ever waits for it. */
+    {
+        static const Scenario SLOW = {"slow card", 1, {100000}, {100000}, {4000000}, {0}, {1000}, 100000000};
+        Run r;
+        run_init(&r, &SLOW);
+        uint64_t cpu = model_ps(&SLOW, 0, 0u);
+        uint64_t worst = 0u;
+        for (int t = 0; t < 40; ++t) {
+            uint64_t x = run_wave(&r);
+            worst = x > worst ? x : worst;
+        }
+        assert(r.sim->real_rows == 0u);
+        printf("%-26s CPU %llu, worst of 40 calls %llu\n", SLOW.name, (unsigned long long)(cpu / 1000000u),
+               (unsigned long long)(worst / 1000000u));
+        assert(worst <= cpu + cpu / 10u);
+        assert(r.sim->dropped > 0u); /* some trials outlived their call */
+        free(r.sim);
+    }
+
     /* A device that computes other bits is found by the trial and never used. */
     {
         Run r;
@@ -410,6 +454,41 @@ int main(void) {
         settle(&r, 300);
         assert(r.sim->real_rows == 0u && r.group[0].banned == 1u && r.sim->submits == 1u);
         free(r.sim);
+    }
+
+    /* Two traces from an M1, heavy kernels called 12 times: the card wins, its
+     * sends vary by milliseconds, and small CPU slices run on one thread. Every
+     * run must end on the card, and no call may cost much more than the CPU. */
+    {
+        static const Scenario NOISY[] = {
+            {"M1 all pairs", 1, {16384}, {989000}, {232000}, {0}, {1000}, 200000000},
+            {"M1 bench", 1, {100000}, {300000}, {234000}, {0}, {2000}, 200000000},
+        };
+        for (size_t i = 0u; i < 2u; ++i) {
+            const Scenario *sc = &NOISY[i];
+            uint64_t cpu = model_ps(sc, 0, 0u);
+            int on_card = 0;
+            uint64_t worst = 0u;
+            for (uint64_t seed = 1u; seed <= 10u; ++seed) {
+                Run r;
+                run_init(&r, sc);
+                r.sim->grain_rows = 512u;
+                r.sim->alone = 8u;
+                r.sim->jitter_ps = 2800000000u; /* up to 2.8 ms */
+                r.sim->seed = seed;
+                r.sim->drag = true;
+                for (int t = 0; t < 12; ++t) {
+                    uint64_t x = run_wave(&r);
+                    worst = x > worst ? x : worst;
+                }
+                on_card += r.work[0].device_rows >= sc->rows[0] / 2u; /* alone or with help */
+                free(r.sim);
+            }
+            printf("%-26s CPU %llu, on the card in %d runs of 10, worst call %llu\n", sc->name,
+                   (unsigned long long)(cpu / 1000000u), on_card, (unsigned long long)(worst / 1000000u));
+            assert(on_card == 10);
+            assert(worst <= cpu + cpu * 2u / 5u);
+        }
     }
 
     /* Without trials the probes are real rows, measured with the CPU idle. */
