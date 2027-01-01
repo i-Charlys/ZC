@@ -21,11 +21,13 @@
  * sizes, which separate the price of a launch from the price of a row. The
  * rest of that same call already takes the faster side alone.
  *
- * Both sides may disturb each other, which no linear model sees. So for a wave
- * of one group the three ways are compared by measured time: CPU, device, both.
- * Both is only tried once the model says it would win, and is kept only if the
- * clock agrees (every 64th call the model is believed again, so that a way that
- * got better is found). In a wave of several groups the model decides, and a split that
+ * Both sides may disturb each other, which no linear model sees: speeds do not
+ * simply add. So for a wave of one group the model only says what is worth
+ * trying, and the clock decides. There are three ways (CPU, device, both); each
+ * is timed on a whole call if it looks within twice the best, then the fastest
+ * is kept until another beats it clearly. Every 64th call one of the others is
+ * timed again. When both is the kept way, every 8th call moves the cut a little
+ * and keeps the move only if the clock says it is faster. In a wave of several groups the model decides, and a split that
  * keeps losing goes back to the CPU. Costs are measured again every 256 calls.
  * A group too small to pay for a launch stays on the CPU. Integers only, no
  * allocation.
@@ -33,8 +35,8 @@
  * Only the host clock is used: a real board reported 50 us for runs of
  * milliseconds. A probe is waited for, so both parts are exact. Later, the
  * return is exact every time, and "go" is exact when the CPU had to wait.
- * Otherwise it is only known to be shorter than the CPU part, so the estimate
- * is lowered a little and the next turn sends more.
+ * Otherwise it is only known to be shorter than the CPU part; in a wave of
+ * several groups the estimate is then lowered a little.
  *
  * Every device run starts at a multiple of `align` rows past the first one, so a
  * kernel whose start must be a multiple of its workgroup size is fine.
@@ -65,6 +67,8 @@ typedef struct ZcDevice {
 
 typedef void (*ZcSplitRows)(void *ctx, uint64_t first, uint64_t count);
 
+enum { ZC_SPLIT_CPU = 0, ZC_SPLIT_DEVICE = 1, ZC_SPLIT_BOTH = 2 };
+
 /* One kernel. Set the first three fields, zero the rest, keep it across turns. */
 typedef struct ZcSplitGroup {
     ZcSplitRows cpu;
@@ -76,11 +80,12 @@ typedef struct ZcSplitGroup {
     uint64_t launch_ps;
     uint64_t go_row_ps;
     uint64_t back_row_ps;
-    uint64_t dev_row_ps; /* whole call on the device alone, per row */
-    uint64_t duo_row_ps; /* whole call on both, per row */
+    uint64_t way_row_ps[3]; /* whole call done that way, per row; 0 = not timed */
     /* state */
+    uint32_t share;  /* device rows per 1024 when both run */
     uint32_t turns; /* calls since the costs were measured */
     uint8_t known;  /* the device costs above are measured */
+    uint8_t way;    /* the way being kept */
     uint8_t losses; /* split waves in a row slower than the CPU alone */
 } ZcSplitGroup;
 
@@ -225,36 +230,113 @@ static inline void zc_split_plan(const ZcSplit *s, ZcSplitWork *w, size_t count)
     }
 }
 
-/* One group alone in its wave: CPU, device or both, whichever the measured
- * times favour; the model stands in for a way that has not been timed. */
-static inline void zc_split_choose(const ZcSplit *s, ZcSplitWork *w) {
+static inline void zc_split_forget(ZcSplitGroup *g) {
+    for (int m = 0; m < 3; ++m) {
+        g->way_row_ps[m] = 0u;
+    }
+    g->share = 0u;
+    g->way = ZC_SPLIT_CPU;
+    g->turns = 0u;
+}
+
+/* One group alone in its wave. Returns the way of this call and sets
+ * device_rows. The model says what is worth a try, the clock what is kept. */
+static inline int zc_split_choose(const ZcSplit *s, ZcSplitWork *w) {
     ZcSplitGroup *g = w->group;
     uint64_t n = w->hi - w->lo;
     uint32_t margin = s->margin_permille != 0u ? s->margin_permille : 50u;
     w->device_rows = 0u;
-    if (g->known == 0u || zc_split_mul(n, g->cpu_row_ps) < zc_split_min_ps(s)) {
+    if (g->known == 0u || n == 0u || zc_split_mul(n, g->cpu_row_ps) < zc_split_min_ps(s)) {
+        return ZC_SPLIT_CPU;
+    }
+    uint64_t cut = zc_split_cut(g, n, 0u, 0u, margin);
+    uint64_t share = cut != 0u && cut < n ? zc_split_mul(cut, 1024u) / n : 0u;
+    uint64_t guess[3];
+    guess[ZC_SPLIT_CPU] = zc_split_mul(n, g->alone_row_ps);
+    guess[ZC_SPLIT_DEVICE] = zc_split_add(g->launch_ps, zc_split_mul(n, zc_split_add(g->go_row_ps, g->back_row_ps)));
+    guess[ZC_SPLIT_BOTH] = share != 0u ? zc_split_finish(g, n, cut, 0u, 0u) : UINT64_MAX;
+
+    /* The best timed way, keeping the current one unless clearly beaten. */
+    int best = -1;
+    uint64_t best_t = UINT64_MAX;
+    if (g->way_row_ps[g->way] != 0u) {
+        best = g->way;
+        best_t = zc_split_mul(n, g->way_row_ps[best]);
+    }
+    for (int m = 0; m < 3; ++m) {
+        uint64_t t = zc_split_mul(n, g->way_row_ps[m]);
+        if (g->way_row_ps[m] != 0u && zc_split_add(t, zc_split_mul(t / 1000u, margin)) < best_t) {
+            best = m;
+            best_t = t;
+        }
+    }
+
+    int way = best;
+    if (best < 0) {
+        /* Right after measuring: one side alone, the model's choice. */
+        uint64_t cpu = guess[ZC_SPLIT_CPU];
+        way = guess[ZC_SPLIT_DEVICE] < cpu - zc_split_mul(cpu / 1000u, margin) ? ZC_SPLIT_DEVICE : ZC_SPLIT_CPU;
+        best = way;
+    } else {
+        uint64_t near = zc_split_mul(best_t, 2u);
+        int try_way = -1;
+        /* A side alone that was never timed and could be close. */
+        for (int m = ZC_SPLIT_CPU; m <= ZC_SPLIT_DEVICE && try_way < 0; ++m) {
+            if (g->way_row_ps[m] == 0u && guess[m] <= near) {
+                try_way = m;
+            }
+        }
+        /* Both, when the model says it would win. */
+        if (try_way < 0 && g->way_row_ps[ZC_SPLIT_BOTH] == 0u && guess[ZC_SPLIT_BOTH] < best_t) {
+            try_way = ZC_SPLIT_BOTH;
+        }
+        /* Now and then, another way that was close. */
+        if (try_way < 0 && g->turns % 64u == 63u) {
+            int m = (int)((g->turns / 64u) % 2u);
+            m = (best + 1 + m) % 3;
+            uint64_t t = g->way_row_ps[m] != 0u ? zc_split_mul(n, g->way_row_ps[m]) : guess[m];
+            if (t <= near) {
+                try_way = m;
+            }
+        }
+        if (try_way >= 0) {
+            way = try_way;
+        }
+    }
+    g->way = (uint8_t)best;
+
+    if (way == ZC_SPLIT_DEVICE) {
+        w->device_rows = n;
+    } else if (way == ZC_SPLIT_BOTH) {
+        /* Keep the share that was timed; a new one is tried with the model. */
+        uint64_t use = way == best && g->share != 0u ? g->share : share != 0u ? share : g->share;
+        if (way == best && g->share != 0u && g->turns % 8u == 7u) {
+            uint64_t moved = (g->turns / 8u) % 2u == 0u ? use + 32u : use - (use > 32u ? 32u : 0u);
+            use = moved < 1024u ? moved : use;
+        }
+        w->device_rows = zc_split_mul(n, use) / 1024u;
+        if (w->device_rows == 0u) {
+            return ZC_SPLIT_CPU;
+        }
+    }
+    return way;
+}
+
+/* Record what a call done `way` took. */
+static inline void zc_split_timed(ZcSplitGroup *g, int way, uint64_t n, uint64_t rows_to_device, uint64_t ps) {
+    uint64_t row = ps / n != 0u ? ps / n : 1u;
+    uint64_t *t = &g->way_row_ps[way];
+    if (way != ZC_SPLIT_BOTH) {
+        *t = zc_split_learn(*t, row);
         return;
     }
-    uint64_t cpu = zc_split_mul(n, g->alone_row_ps);
-    uint64_t limit = cpu - zc_split_mul(cpu / 1000u, margin);
-    /* Now and then the model speaks again: a way not run is not timed. */
-    bool timed = g->turns % 64u != 63u;
-    uint64_t dev = timed && g->dev_row_ps != 0u
-                       ? zc_split_mul(n, g->dev_row_ps)
-                       : zc_split_add(g->launch_ps, zc_split_mul(n, zc_split_add(g->go_row_ps, g->back_row_ps)));
-    uint64_t best = cpu;
-    if (dev < limit) {
-        best = dev;
-        w->device_rows = n;
-    }
-    /* The first choice after measuring is between the two sides alone. */
-    uint64_t k = g->turns != 0u ? zc_split_cut(g, n, 0u, 0u, margin) : 0u;
-    if (k != 0u && k < n) {
-        uint64_t duo = timed && g->duo_row_ps != 0u ? zc_split_mul(n, g->duo_row_ps)
-                                                    : zc_split_finish(g, n, k, 0u, 0u);
-        if (duo < limit && zc_split_add(duo, zc_split_mul(duo / 1000u, margin)) < best) {
-            w->device_rows = k;
-        }
+    uint32_t share = (uint32_t)((zc_split_mul(rows_to_device, 1024u) + n / 2u) / n);
+    if (way == g->way && share == g->share) {
+        *t = zc_split_learn(*t, row);
+    } else if (*t == 0u || row < *t - *t / 128u) {
+        /* A trial: another cut is taken up only with a better time. */
+        *t = row;
+        g->share = share;
     }
 }
 
@@ -288,9 +370,7 @@ static inline void zc_split_give_up(ZcSplitGroup *g) {
     g->launch_ps = 0u;
     g->go_row_ps = UINT64_MAX / 4u;
     g->back_row_ps = 0u;
-    g->dev_row_ps = 0u;
-    g->duo_row_ps = 0u;
-    g->turns = 0u;
+    zc_split_forget(g);
 }
 
 /* Wait for the submission sent at sent_ns and collect it. go = until the device
@@ -372,9 +452,7 @@ static inline void zc_split_measure(const ZcSplit *s, ZcSplitWork *w) {
     g->go_row_ps = row != 0u ? row : 1u;
     g->launch_ps = go_a > of_a ? go_a - of_a : 0u;
     g->back_row_ps = back_b / (4u * b);
-    g->dev_row_ps = 0u;
-    g->duo_row_ps = 0u;
-    g->turns = 0u;
+    zc_split_forget(g);
     g->known = 1u;
 }
 
@@ -391,9 +469,10 @@ static inline void zc_split_wave(const ZcSplit *s, ZcSplitWork *w, size_t count)
         zc_split_measure(s, &w[i]);
     }
     uint64_t start_ns = count == 1u && w[0].group->known != 0u ? zc_split_now(s) : 0u;
+    int way = ZC_SPLIT_CPU;
     if (s->device != NULL) {
         if (count == 1u) {
-            zc_split_choose(s, &w[0]);
+            way = zc_split_choose(s, &w[0]);
         } else {
             zc_split_plan(s, w, count);
         }
@@ -425,24 +504,21 @@ static inline void zc_split_wave(const ZcSplit *s, ZcSplitWork *w, size_t count)
             return;
         }
         uint64_t rows_ps = go > g->launch_ps ? go - g->launch_ps : 0u;
-        if (!waited) {
+        if (!waited && count > 1u) {
             /* It finished in time: try a little more of it next time. */
             uint64_t lower = g->go_row_ps - g->go_row_ps / 16u;
             rows_ps = rows_ps / k < lower ? rows_ps : zc_split_mul(lower, k);
         }
-        g->go_row_ps = zc_split_learn(g->go_row_ps, rows_ps / k);
+        if (waited || count > 1u) {
+            g->go_row_ps = zc_split_learn(g->go_row_ps, rows_ps / k);
+        }
         g->back_row_ps = zc_split_learn(g->back_row_ps, back / k);
     }
-    /* What did this way cost, and is it time to measure again? */
-    if (count == 1u && start_ns != 0u && w[0].group->known != 0u && w[0].hi > w[0].lo) {
-        ZcSplitGroup *g = w[0].group;
-        uint64_t n = w[0].hi - w[0].lo;
-        uint64_t row = zc_split_ps(start_ns, zc_split_now(s)) / n;
-        if (item != NULL) {
-            uint64_t *way = item->device_rows == n ? &g->dev_row_ps : &g->duo_row_ps;
-            /* On a call where the model spoke, the old time is what it overrode. */
-            *way = zc_split_learn(g->turns % 64u == 63u ? 0u : *way, row);
-        }
+    /* What did this way cost? Not recorded if the device was refused. */
+    if (count == 1u && start_ns != 0u && w[0].group->known != 0u && w[0].hi > w[0].lo &&
+        (way == ZC_SPLIT_CPU || item != NULL)) {
+        zc_split_timed(w[0].group, way, w[0].hi - w[0].lo, w[0].device_rows,
+                       zc_split_ps(start_ns, zc_split_now(s)));
     }
     if (item != NULL && count > 1u) {
         uint64_t took = zc_split_ps(sent_ns, zc_split_now(s));
