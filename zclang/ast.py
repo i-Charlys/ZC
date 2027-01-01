@@ -450,6 +450,8 @@ class PhaseDef(TopItem):
     span: SourceSpan
     is_pub: bool = False
     exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpus" | "all"
+    every: Optional[Expr] = None  # `every N`: due when the instant % N == `after`
+    after: Optional[Expr] = None
 
 
 # ---------------------------------------------------------------------------
