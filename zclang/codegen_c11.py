@@ -666,6 +666,7 @@ class _C11Codegen:
         gpu_bundles_sink: Optional[List[Any]] = None,
         dbsp_report: Optional[Any] = None,
         phase_report: Optional[Any] = None,
+        phase_times: bool = False,
         ram_budget_rep: Optional[Any] = None,
     ) -> None:
         self.prog = prog
@@ -708,6 +709,8 @@ class _C11Codegen:
             self._phase_report = analyze_phase_schedules(prog, tc)
         self._zc20_defs: List[str] = []
         self._zc20_phase_defs: List[str] = []
+        self._phase_times = phase_times
+        self._zc20_timed_phases: List[str] = []
         self._zc20_phase_protos: List[str] = []
         self._zc20_wave_defs: List[str] = []
         self._zc20_wave_id = 0
@@ -3451,6 +3454,8 @@ class _C11Codegen:
             lines.append("")
         if self._zc20_phase_protos:
             lines.extend(self._zc20_phase_protos)
+        if self._zc20_timed_phases:
+            lines.extend(self._emit_phase_timer_c())
             lines.append("")
         if self._fn_protos:
             lines.extend(self._fn_protos)
@@ -21153,6 +21158,7 @@ class _C11Codegen:
         pm = _mangle_ident(pdef.name)
         c_fn_name = f"zc_phase_{pm}"
         self._zc20_phase_protos.append(f"static ZC_MAYBE_UNUSED void {c_fn_name}(void);")
+        body_name = f"{c_fn_name}_body" if self._phase_times else c_fn_name
 
         saved_state = (
             self._cur_fn, self._cur_ret_type, self._scopes, self._stmts, self._indent,
@@ -21192,8 +21198,60 @@ class _C11Codegen:
         ) = saved_state
 
         self._zc20_phase_defs.append(
-            f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n{body_code}\n}}"
+            f"static ZC_MAYBE_UNUSED void {body_name}(void) {{\n{body_code}\n}}"
         )
+        if self._phase_times:
+            self._zc20_timed_phases.append(pdef.name)
+            slot = len(self._zc20_timed_phases) - 1
+            self._zc20_phase_defs.append(
+                f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n"
+                f"    uint64_t t0 = zc_pt_now();\n"
+                f"    {body_name}();\n"
+                f"    zc_pt_add({slot}u, zc_pt_now() - t0);\n"
+                f"}}"
+            )
+
+    def _emit_phase_timer_c(self) -> List[str]:
+        """Counters behind `--phase-times`, written out when the program exits."""
+        names = self._zc20_timed_phases
+        n = len(names)
+        labels = ", ".join(f'"{name}"' for name in names)
+        return [
+            "#include <stdatomic.h>",
+            "#include <stdio.h>",
+            "#include <stdlib.h>",
+            "#include <time.h>",
+            f"static const char *const zc_pt_name[{n}] = {{ {labels} }};",
+            f"static _Atomic uint64_t zc_pt_ns[{n}];",
+            f"static _Atomic uint64_t zc_pt_calls[{n}];",
+            "static atomic_flag zc_pt_registered = ATOMIC_FLAG_INIT;",
+            "static uint64_t zc_pt_now(void) {",
+            "    struct timespec ts;",
+            "    (void)timespec_get(&ts, TIME_UTC);",
+            "    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;",
+            "}",
+            "static void zc_pt_dump(void) {",
+            '    const char *path = getenv("ZC_PHASE_TIMES");',
+            '    FILE *f = path != NULL ? fopen(path, "w") : stderr;',
+            "    if (f == NULL) { f = stderr; }",
+            '    fputs("{\\"phases\\": {", f);',
+            "    const char *sep = \"\";",
+            f"    for (unsigned i = 0u; i < {n}u; ++i) {{",
+            "        uint64_t calls = atomic_load(&zc_pt_calls[i]);",
+            "        if (calls == 0u) { continue; }",
+            '        fprintf(f, "%s\\"%s\\": {\\"calls\\": %llu, \\"ns\\": %llu}", sep, zc_pt_name[i],',
+            "                (unsigned long long)calls, (unsigned long long)atomic_load(&zc_pt_ns[i]));",
+            '        sep = ", ";',
+            "    }",
+            '    fputs("}}\\n", f);',
+            "    if (f != stderr) { (void)fclose(f); }",
+            "}",
+            "static void zc_pt_add(unsigned slot, uint64_t ns) {",
+            "    if (!atomic_flag_test_and_set(&zc_pt_registered)) { (void)atexit(zc_pt_dump); }",
+            "    atomic_fetch_add(&zc_pt_ns[slot], ns);",
+            "    atomic_fetch_add(&zc_pt_calls[slot], 1u);",
+            "}",
+        ]
 
     def _emit_for_each_stmt(self, stmt: ForEachStmt) -> None:
         fe = self.tc.for_each_info[id(stmt)]
@@ -21620,6 +21678,7 @@ def emit_c11(
     gpu_bundles_sink: Optional[List[Any]] = None,
     dbsp_report: Optional[Any] = None,
     phase_report: Optional[Any] = None,
+    phase_times: bool = False,
     ram_budget_rep: Optional[Any] = None,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
@@ -21641,6 +21700,7 @@ def emit_c11(
         gpu_bundles_sink=gpu_bundles_sink,
         dbsp_report=dbsp_report,
         phase_report=phase_report,
+        phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
     ).generate()
 

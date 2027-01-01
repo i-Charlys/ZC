@@ -802,6 +802,8 @@ class TypedProgram:
     run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
     table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
+    # Columns each phase really reads (`reads(...)` may list more, `writes(...)` may hide some).
+    phase_used_reads: Dict[str, Set[Tuple[str, str, str]]] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -856,6 +858,10 @@ class TypeCheckResult:
     @property
     def ident_ctors(self) -> Dict[int, VarPatCtorInfo]:
         return self.typed_program.ident_ctors
+
+    @property
+    def phase_used_reads(self) -> Dict[str, Set[Tuple[str, str, str]]]:
+        return self.typed_program.phase_used_reads
 
     @property
     def call_targets(self) -> Dict[int, CallTargetInfo]:

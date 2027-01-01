@@ -608,6 +608,8 @@ pub phase Physics
 }
 ```
 
+**Critical path.** Build with `--phase-times` and run the program: it writes each phase's total time to `$ZC_PHASE_TIMES` on exit. Then `zc file.zc --critical-path --durations times.json` prints, for each `run_phases` call, the earliest and latest start of every phase, its slack and the longest chain (PERT / CPM). A phase also answers for the columns the functions it calls touch (`E5401` / `E5402` name the function).
+
 ---
 
 ## 12. Toolchain CLI
@@ -633,7 +635,7 @@ pub phase Physics
 | `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
 | `zc lsp` / `--diag=human\|ai\|json\|sarif` | Language Server Protocol & structured diagnostics |
 
-Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
+Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
 
 ---
 

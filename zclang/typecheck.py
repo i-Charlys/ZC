@@ -1033,6 +1033,9 @@ class TypeChecker:
         self._scopes: List[Dict[str, _VarBinding]] = []
         self._current_return_type: Type = UNIT_TY
         self._current_fn_name: str = ""
+        # Table accesses of each function body, so that a phase answers for what it calls.
+        self._fn_table_effects: Dict[str, Set[Tuple[str, str, str, str]]] = {}
+        self._phase_used_reads: Dict[str, Set[Tuple[str, str, str]]] = {}
         self._current_fn_node: Optional[FnDef] = None
         self._current_fn_ret_span: Optional[SourceSpan] = None
         self._active_path_guards: List[Tuple[Expr, bool]] = []
@@ -1473,6 +1476,7 @@ class TypeChecker:
                 except ZcError as exc:
                     self.errors.extend(exc.diagnostics)
 
+        self._check_phase_callee_effects()
         self.errors.raise_if_errors()
 
         # Wall 3B: enforce `#[deterministic]` purity effect guard (`E5301`)
@@ -1510,6 +1514,7 @@ class TypeChecker:
             run_phases_calls=self.run_phases_calls,
             table_apply_calls=self.table_apply_calls,
             table_move_state_calls=self.table_move_state_calls,
+            phase_used_reads=self._phase_used_reads,
         )
         return TypeCheckResult(typed_program=typed, warnings=tuple(self.warnings))
 
@@ -11180,9 +11185,79 @@ class TypeChecker:
             return f"{table}.{col}"
         return f"{table}.{state}.{col}"
 
+    def _note_fn_effect(self, kind: str, table: str, state: str, col: str) -> None:
+        self._fn_table_effects.setdefault(self._current_fn_name, set()).add((kind, table, state, col))
+
+    def _check_phase_callee_effects(self) -> None:
+        """A phase declares what the functions it calls touch, not only its own body.
+
+        Without this, `run_phases` would run two phases in parallel while one reaches
+        the other's columns through a call."""
+        for pdef in self.prog.items:
+            if not isinstance(pdef, PhaseDef) or pdef.name not in self.phases:
+                continue
+            pinfo = self.phases[pdef.name]
+            reads, writes = set(pinfo.reads), set(pinfo.writes)
+            trans = set(pinfo.transitions)
+            visited: Set[str] = set()
+            # (node, call written in the phase that leads to it)
+            todo: List[Tuple[Any, Optional[SourceSpan]]] = [(pdef.body, None)]
+            while todo:
+                node, site = todo.pop()
+                if isinstance(node, (list, tuple)):
+                    todo.extend((n, site) for n in reversed(node))
+                    continue
+                if not is_dataclass(node) or isinstance(node, SourceSpan):
+                    continue
+                called: Optional[str] = None
+                if isinstance(node, CallExpr):
+                    ct = self.call_targets.get(id(node))
+                    if ct is not None and ct.kind == "fn":
+                        called = ct.name
+                elif isinstance(node, IdentExpr) and isinstance(self.expr_types.get(id(node)), FnTy):
+                    called = node.name
+                todo.extend((getattr(node, f.name), site) for f in reversed(fields(node)) if f.name != "span")
+                if called is None or called not in self.fns or called in visited:
+                    continue
+                visited.add(called)
+                here = site or getattr(node, "span", pdef.span)
+                todo.append((self.fns[called].ast_node, here))
+                for kind, table, state, col in sorted(self._fn_table_effects.get(called, ())):
+                    if kind == "r":
+                        self._phase_used_reads.setdefault(pdef.name, set()).add((table, state, col))
+                    if kind == "t":
+                        if (table, state, col) not in trans:
+                            self.errors.error(
+                                code="E5404",
+                                message=f"phase `{pdef.name}` performs undeclared transition `{table}: {state} -> {col}` through `{called}`",
+                                span=here,
+                                hint=f"add `transitions({table}: {state} -> {col})` to `phase {pdef.name}`",
+                                kind="phase_undeclared_transition",
+                                facts={"phase": pdef.name, "table": table, "from_state": state, "to_state": col, "callee": called},
+                            )
+                        continue
+                    key = (table, state, col)
+                    if key in writes or (kind == "r" and key in reads):
+                        continue
+                    if kind == "r" and ("w", table, state, col) in self._fn_table_effects[called]:
+                        continue  # one error per column: the write one says it
+                    qual = self._format_qual_col(table, state, col)
+                    verb, clause, code = ("reads", "reads", "E5401") if kind == "r" else ("writes", "writes", "E5402")
+                    self.errors.error(
+                        code=code,
+                        message=f"phase `{pdef.name}` {verb} undeclared column `{qual}` through `{called}`",
+                        span=here,
+                        hint=f"add `{qual}` to `{clause}(...)` on `phase {pdef.name}`",
+                        kind=f"phase_undeclared_{'read' if kind == 'r' else 'write'}",
+                        facts={"phase": pdef.name, "table": table, "state": state, "column": col, "qualified": qual, "callee": called},
+                        fixes=(self._make_phase_clause_fix(pdef, clause, qual),),
+                    )
+
     def _enforce_phase_read(self, table: str, state: str, col: str, span: SourceSpan) -> None:
         if self._active_phase is None:
+            self._note_fn_effect("r", table, state, col)
             return
+        self._phase_used_reads.setdefault(self._active_phase.name, set()).add((table, state, col))
         if (table, state, col) in self._active_phase_reads or (
             table,
             state,
@@ -11214,6 +11289,7 @@ class TypeChecker:
 
     def _enforce_phase_write(self, table: str, state: str, col: str, span: SourceSpan) -> None:
         if self._active_phase is None:
+            self._note_fn_effect("w", table, state, col)
             return
         if (table, state, col) in self._active_phase_writes:
             return
@@ -11244,6 +11320,7 @@ class TypeChecker:
         self, table: str, src_state: str, dst_state: str, span: SourceSpan
     ) -> None:
         if self._active_phase is None:
+            self._note_fn_effect("t", table, src_state, dst_state)
             return
         if (table, src_state, dst_state) in self._active_phase_transitions:
             return
@@ -11464,6 +11541,11 @@ class TypeChecker:
         col_ty = sinfo.col_map[col_name].ty
         self._record_expr(target, col_ty)
         self._enforce_phase_write(tinfo.name, sinfo.name, col_name, stmt.span)
+        if stmt.op is not None:  # `+=` also reads; the write check above already covers the clause
+            if self._active_phase is None:
+                self._note_fn_effect("r", tinfo.name, sinfo.name, col_name)
+            else:
+                self._phase_used_reads.setdefault(self._active_phase.name, set()).add((tinfo.name, sinfo.name, col_name))
         if stmt.op is None:
             self._check_expr(stmt.value, col_ty)
         elif stmt.op in ("+", "-", "*", "/"):
@@ -11798,6 +11880,7 @@ class TypeChecker:
                         )
                     if p.by_ref or p.is_mut:
                         self._enforce_phase_write(tinfo.name, eff_st, cinfo.name, expr.span)
+                        self._enforce_phase_read(tinfo.name, eff_st, cinfo.name, expr.span)
                     else:
                         self._enforce_phase_read(tinfo.name, eff_st, cinfo.name, expr.span)
                     bindings.append((p.name, "col", cinfo.name, None, p.by_ref or p.is_mut))
