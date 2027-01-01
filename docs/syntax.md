@@ -684,6 +684,24 @@ results do not change.
   needs GCC/Clang atomics.
 * `--dump-situations` says which loops qualify and why the others do not.
 
+### Columns that only pay for the bytes they use
+
+Write `i64`. When ZC can see every use of a table, its `i64` columns are stored in
+blocks (`csrc/zc_col.h`): each block keeps `base + delta` on 0, 1, 2, 4 or 8 bytes and
+widens by itself. Nothing changes in the program, only its memory and speed.
+
+* It happens for a table of at least 65536 rows that is only spawned into, counted and
+  walked by `for`: no handle is consumed, no `diff`, `snapshot` or `fork`, no view,
+  invariant, `par`, `#[task]`, `zc_reload` or `run_until_idle`, and no loop over it that
+  would run once per distinct situation. In any doubt the column stays a plain array.
+* A loop takes 512 rows at a time. A body with a call, a loop, `break` or `return` goes
+  row by row instead.
+* Whole-column work on small values gets faster; a few large values widen only their
+  block, many of them spread out cost more than a plain array.
+* `--dump-columns` says what was chosen and why. `--no-block-columns` turns it off, as
+  do `--tiny`, `--ram-budget`, `--target`, CompCert and Windows. `zc build` keeps plain
+  arrays for now.
+
 ---
 
 ### A program with no loop: `run_until_idle`
@@ -831,7 +849,7 @@ The program becomes the new file with every table as it was: rows, handles, view
 | `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
 | `zc lsp` / `--diag=human\|ai\|json\|sarif` | Language Server Protocol & structured diagnostics |
 
-Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--no-prefetch`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--dump-situations`, `--no-situations`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
+Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--no-prefetch`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--dump-situations`, `--no-situations`, `--dump-columns`, `--no-block-columns`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
 
 ---
 

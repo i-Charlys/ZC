@@ -276,6 +276,79 @@ ZC_COL_FN int zc_col_store(ZcCol *c, uint64_t i, int64_t v) {
     return ZC_COL_OK;
 }
 
+/* Rows a compiled loop takes at a time: they share one block and one page. */
+#define ZC_COL_CHUNK 512u
+
+/* Rows [first, first + n) as plain i64; `first` a multiple of ZC_COL_CHUNK,
+ * n <= ZC_COL_CHUNK, all rows existing. The width is looked at once. */
+ZC_COL_FN void zc_col_load(const ZcCol *c, uint64_t first, uint32_t n, int64_t *out) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    size_t j = (size_t)first & (ZC_COL_BLOCK - 1u);
+    const ZcColMeta *m = &c->meta[b];
+    uint64_t base = (uint64_t)m->base;
+    const uint8_t *p = m->width == 0u ? c->data : zc_col_at(c, b, j * m->width);
+    switch (m->width) {
+    case 0:
+        for (uint32_t i = 0u; i < n; ++i) out[i] = (int64_t)base;
+        break;
+    case 1:
+        for (uint32_t i = 0u; i < n; ++i) out[i] = (int64_t)(base + p[i]);
+        break;
+    case 2:
+        for (uint32_t i = 0u; i < n; ++i) out[i] = (int64_t)(base + ((const zc_col_u16 *)(const void *)p)[i]);
+        break;
+    case 4:
+        for (uint32_t i = 0u; i < n; ++i) out[i] = (int64_t)(base + ((const zc_col_u32 *)(const void *)p)[i]);
+        break;
+    default:
+        for (uint32_t i = 0u; i < n; ++i) out[i] = (int64_t)(base + ((const zc_col_u64 *)(const void *)p)[i]);
+        break;
+    }
+}
+
+/* Write back rows taken by zc_col_load: one test for all, then one typed loop. */
+ZC_COL_FN int zc_col_save(ZcCol *c, uint64_t first, uint32_t n, const int64_t *in) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    size_t j = (size_t)first & (ZC_COL_BLOCK - 1u);
+    const ZcColMeta *m = &c->meta[b];
+    uint64_t base = (uint64_t)m->base;
+    uint64_t any = 0u;
+    for (uint32_t i = 0u; i < n; ++i) any |= (uint64_t)in[i] - base;
+    if (any > zc_col_mask(m->width)) {
+        /* some value left the window: store one by one, widening as needed */
+        for (uint32_t i = 0u; i < n; ++i) {
+            int rc = zc_col_store(c, first + i, in[i]);
+            if (rc != ZC_COL_OK) return rc;
+        }
+        return ZC_COL_OK;
+    }
+    if (m->width == 0u) return ZC_COL_OK;
+    uint8_t *p = zc_col_at(c, b, j * m->width);
+    switch (m->width) {
+    case 1:
+        for (uint32_t i = 0u; i < n; ++i) p[i] = (uint8_t)((uint64_t)in[i] - base);
+        break;
+    case 2:
+        for (uint32_t i = 0u; i < n; ++i) ((zc_col_u16 *)(void *)p)[i] = (uint16_t)((uint64_t)in[i] - base);
+        break;
+    case 4:
+        for (uint32_t i = 0u; i < n; ++i) ((zc_col_u32 *)(void *)p)[i] = (uint32_t)((uint64_t)in[i] - base);
+        break;
+    default:
+        for (uint32_t i = 0u; i < n; ++i) ((zc_col_u64 *)(void *)p)[i] = (uint64_t)in[i] - base;
+        break;
+    }
+    return ZC_COL_OK;
+}
+
+/* Row `i` of a table column: `i` is an existing row or the next one. */
+ZC_COL_FN int zc_col_put(ZcCol *c, uint64_t i, int64_t v) {
+    if (i > c->len || i >= c->max_rows) return ZC_COL_EBOUNDS;
+    int rc = zc_col_store(c, i, v);
+    if (rc == ZC_COL_OK && i == c->len) c->len++;
+    return rc;
+}
+
 ZC_COL_FN int zc_col_push(ZcCol *c, int64_t v) {
     if (c->len >= c->max_rows) return ZC_COL_EFULL;
     int rc = zc_col_store(c, c->len, v);

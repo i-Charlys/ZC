@@ -72,6 +72,43 @@ somme verifiee 8 ms (colonne i64 avec un controle par ligne : 119 ms), comptage 
 Depuis ZC, chaque appel traverse une frontiere C et prend le verrou de la colonne :
 une boucle de `col_get` coute donc bien plus qu'un tableau.
 
+## Depuis un programme ZC (2^24 lignes, petites valeurs)
+Par appel de bibliotheque (`depuis_zc/lecture.zc` pour la lecture au hasard) :
+
+| | `std/col` | colonne i64 |
+|---|---|---|
+| somme, une passe | 0,74 ms | 19 ms (boucle de table) |
+| filtre | 0,65 ms | 25 ms (boucle de table) |
+| +1 partout | 0,02 ms | 14 ms |
+| boucle `col_get` case par case | 18 ns | 1,1 ns (boucle de table) |
+| lecture au hasard | 19 ns | 11 ns (tranche) |
+| lecture puis ecriture au hasard | 38 ns | 11 ns (tranche) |
+
+Le gain des operations sur toute la colonne tient ; il disparait case par case (appel C et
+verrou a chaque fois). D'ou le parcours par paquets fait par le compilateur.
+
+## Choix automatique pour les tables
+Une colonne `i64` passe en blocs quand la table n'est que remplie (`spawn`), comptee et
+parcourue par `for`, sans vue, invariant, `par`, `#[task]`, `zc_reload` ni
+`run_until_idle`, avec au moins 65536 lignes, et qu'aucune boucle dessus ne se calculerait
+une fois par situation. Sinon elle reste en `i64`. `--dump-columns` dit pourquoi,
+`--no-block-columns` coupe tout. La boucle compilee prend 512 lignes a la fois, choisit la
+largeur une fois, travaille sur des i64, puis range avec un test pour le paquet. Un corps
+avec appel, boucle, `break` ou `return` passe ligne par ligne.
+
+`depuis_zc/table.zc`, memes boucles, 2^24 lignes (gcc 13.3, un coeur) :
+
+| par passe | blocs | i64 |
+|---|---|---|
+| somme | 9,5 ms | 18 ms |
+| filtre | 17 ms | 22 ms |
+| `e.x += 1` | 13 ms | 12 ms |
+| RAM du programme | 339 Mo | 451 Mo |
+
+Ce qui reste est le controle de depassement fait a chaque ligne, dans les deux cas.
+`col_sum` le fait une fois par bloc (0,7 ms) : faire pareil dans ces boucles est l'etape
+suivante.
+
 ## Deja vu ailleurs
 ZC avait deja `ZcFor64Array` (`zc_ultra_mem.h`) : base + ecarts en bits par blocs de 64,
 construit une fois, sans ecriture.

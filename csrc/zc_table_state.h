@@ -392,7 +392,8 @@ static inline int zc_table_init(
     }
 
     for (c = 0u; c < num_cols; ++c) {
-        if (cols[c].elem_size == 0u || cols[c].elem_size > ZC_TABLE_MAX_ELEM_BYTES) {
+        /* size 0: the values live outside the table (block columns, zc_col.h) */
+        if (cols[c].elem_size > ZC_TABLE_MAX_ELEM_BYTES) {
             return ZC_TABLE_ERR_ARG;
         }
     }

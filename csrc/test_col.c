@@ -77,7 +77,27 @@ int main(void) {
         CHECK(check_all(&c, seed, 100) == 0);
         for (int op = 0; op < 120; ++op) {
             uint64_t i = rng() % rows;
-            switch (rng() % 5u) {
+            switch (rng() % 6u) {
+            case 5: {
+                /* a compiled loop: take a chunk, change it, put it back */
+                uint64_t first = i / ZC_COL_CHUNK * ZC_COL_CHUNK;
+                uint32_t n = rows - first < ZC_COL_CHUNK ? (uint32_t)(rows - first) : ZC_COL_CHUNK;
+                int64_t buf[ZC_COL_CHUNK];
+                zc_col_load(&c, first, n, buf);
+                for (uint32_t k = 0u; k < n; ++k) CHECK(buf[k] == shadow[first + k]);
+                int how = (int)(rng() % 3u);
+                for (uint32_t k = 0u; k < n; ++k) {
+                    if (how == 0) buf[k] = (int64_t)((uint64_t)buf[k] + rng() % 3u - 1u);
+                    else if (how == 1 && rng() % 100u == 0u) buf[k] = any_value();
+                    shadow[first + k] = buf[k];
+                }
+                CHECK(zc_col_save(&c, first, n, buf) == ZC_COL_OK);
+                for (uint32_t k = 0u; k < n; ++k) {
+                    int64_t v;
+                    CHECK(zc_col_get(&c, first + k, &v) == ZC_COL_OK && v == buf[k]);
+                }
+                break;
+            }
             case 0: {
                 int64_t v = rng() % 20u ? (int64_t)((uint64_t)shadow[i] + rng() % 100u - 50u) : any_value();
                 CHECK(zc_col_set(&c, i, v) == ZC_COL_OK);
