@@ -537,6 +537,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         fix="Remove `raw {}` and ambient OS calls; pass virtual time, PRNG, and fault-injected I/O explicitly via `std/sim` (`ZcSimWorld`).",
     ),
     ErrorExplanation(
+        code="E5302",
+        title="Host service used without its capability",
+        category="Capabilities",
+        cause="A function annotated with `#[caps(...)]`, or one it calls, used a host service (`fs`, `net`, `time`, `env`, `stdin`, `stdout`, or `ffi` for `raw {}` and unknown C functions) that the list does not name.",
+        bad="import \"std/io\"\n#[caps()]\nfn parse(x: i64) -> i64 { print_i64(\"x\", x); x }",
+        good="import \"std/io\"\n#[caps(stdout)]\nfn parse(x: i64) -> i64 { print_i64(\"x\", x); x }",
+        fix="Add the capability to `#[caps(...)]`, or move the host access out of the restricted function.",
+    ),
+    ErrorExplanation(
         code="E5401",
         title="Phase reads undeclared table column",
         category="Relational & Phases",

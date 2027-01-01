@@ -516,7 +516,21 @@ fn handshake(c: ConnInit) -> ConnAuthed {
 packed struct PacketHdr { magic: u32, version: u16, flags: u16 }
 ```
 
-- `#[deterministic]` rejects (`E5301`) `raw { ... }` and OS clock/network/FS/RNG calls for deterministic simulation testing (`std/sim`).
+- `#[deterministic]` rejects (`E5301`) `raw { ... }`, OS clock/network/FS/env/stdin calls and C functions ZC does not know, in the function and everything it calls, for deterministic simulation testing (`std/sim`).
+
+### Capabilities (`#[caps(...)]`)
+
+A function can declare the host services it uses. The compiler checks it and everything it calls, and reports `E5302` on the line that reaches outside the list. Functions without the attribute are not limited.
+
+```zc
+#[caps()]                 // computes only: no file, network, clock, output or C call
+fn parse_header(buf: const u8[]) -> u32 { ... }
+
+#[caps(fs, stdout)]
+fn convert(path: const u8[]) -> i32 { ... }
+```
+
+Capabilities: `fs`, `net`, `time`, `env` (arguments, CPU topology, pinning), `stdin`, `stdout` (stderr too) and `ffi` (`raw { ... }` and any other C function; libm and `mem*` are free). A limited function cannot take a function value as a parameter, even inside a struct, unless it declares `ffi`.
 
 ---
 

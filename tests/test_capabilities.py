@@ -1,0 +1,89 @@
+#!/usr/bin/env python3
+"""`#[caps(...)]` limits the host services a function reaches; `#[deterministic]` too."""
+
+from __future__ import annotations
+
+import pathlib
+import re
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parent.parent
+
+HEAD = """
+import "std/fs"
+import "std/io"
+import "std/time"
+
+extern "C" {
+    fn my_c_thing() -> u64
+    fn sqrt(x: f64) -> f64
+}
+struct Hook { run: fn(i64) -> i64 }
+
+fn double(x: i64) -> i64 { x * 2 }
+fn chatty(x: i64) -> i64 { print_i64("x", x); x }
+fn apply(f: fn(i64) -> i64, x: i64) -> i64 { f(x) }
+fn late() -> bool { now_ns() > 0u64 }
+fn pick(x: i64) -> i64 requires(late()) { x }
+"""
+MAIN = "fn main() -> i32 { return 0 }\n"
+
+ACCEPTED = """
+#[caps()]
+fn pure(x: i64) -> i64 { apply(double, x) + i64(sqrt(4.0)) }
+#[caps(stdout)]
+fn out(x: i64) -> i64 { apply(chatty, x) }
+#[caps(fs)]
+fn files(path: const u8[]) -> bool { fs_file_exists(path) }
+#[caps(ffi)]
+fn foreign() -> u64 { my_c_thing() }
+#[deterministic]
+fn replayable(x: i64) -> i64 { apply(chatty, x) }
+"""
+
+# function -> (code, text the message must contain)
+REJECTED = {
+    "#[caps()]\nfn f(x: i64) -> i64 { apply(chatty, x) }": ("E5302", "`stdout` capability"),
+    "#[caps()]\nfn f(path: const u8[]) -> bool { fs_file_exists(path) }": ("E5302", "`fs_file_exists` -> `mmap_open_ro`"),
+    "#[caps(stdout)]\nfn f() -> u64 { now_ns() }": ("E5302", "`time` capability"),
+    "#[caps()]\nfn f() -> i64 { pick(1) }": ("E5302", "`pick` -> `late`"),
+    "#[caps()]\nfn f() -> u64 { g := |y: u64| y +% now_ns()\n return g(1u64) }": ("E5302", "`time` capability"),
+    "#[caps(fs, net)]\nfn f() -> u64 { my_c_thing() }": ("E5302", "`ffi` capability"),
+    "#[caps()]\nfn f(g: fn(i64) -> i64) -> i64 { g(1) }": ("E5302", "cannot take a function value"),
+    "#[caps()]\nfn f(h: Hook) -> i64 { h.run(1) }": ("E5302", "cannot take a function value"),
+    "#[caps(disk)]\nfn f() -> i64 { 0 }": ("E5302", "unknown capability `disk`"),
+    # These three were accepted before: a direct C call, a `defer`, an index expression.
+    "#[deterministic]\nfn f() -> u64 { my_c_thing() }": ("E5301", "my_c_thing"),
+    "#[deterministic]\nfn f() -> u64 { i := 0u64\n defer { i = now_ns() }\n return i }": ("E5301", "now_ns"),
+    "#[deterministic]\nfn f(a: &u8[4]) -> u8 { a[usize(now_ns() % 4u64)] }": ("E5301", "now_ns"),
+}
+
+
+def check(work: pathlib.Path, body: str) -> subprocess.CompletedProcess[str]:
+    src = work / "t.zc"
+    src.write_text(HEAD + body + "\n" + MAIN, encoding="utf-8")
+    return subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "zc"), str(src), "--check-only"], capture_output=True, text=True
+    )
+
+
+def main() -> int:
+    with tempfile.TemporaryDirectory(prefix="zc_caps_") as tmp:
+        work = pathlib.Path(tmp)
+        ok = check(work, ACCEPTED)
+        assert ok.returncode == 0, ok.stdout + ok.stderr
+        for body, (code, wanted) in REJECTED.items():
+            res = check(work, body)
+            text = res.stdout + res.stderr
+            assert res.returncode != 0 and f"error[{code}]" in text and wanted in text, f"{body}\n{text}"
+            # The error points into the restricted program, not into the standard library.
+            where = re.search(r"^(\S+?\.zc):\d+:\d+: error", text, re.M)
+            assert where is not None and where.group(1).endswith("t.zc"), text
+    print(f"OK capabilities: {len(REJECTED)} rejections")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

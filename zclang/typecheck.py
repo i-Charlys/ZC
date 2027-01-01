@@ -3,8 +3,8 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from dataclasses import dataclass, fields, is_dataclass
+from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     ArrayFillExpr,
@@ -454,6 +454,60 @@ _RESERVED_BUILTIN_NAMES = frozenset(
     | set(_WIRE_READ_BUILTINS.keys())
     | set(_WIRE_WRITE_BUILTINS.keys())
 )
+
+
+_CAPABILITIES = ("fs", "net", "time", "env", "stdin", "stdout", "ffi")
+
+# The C functions the standard library declares, by prefix. None: memory or pure computation.
+_EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
+    ("zc_std_nvme_gpu_sram_stride", None),
+    ("zc_std_nvme_little_law_depth", None),
+    ("zc_std_nvme_", "fs"),
+    ("zc_std_mmap_", "fs"),
+    ("zc_std_fs_", "fs"),
+    ("zc_std_udp_", "net"),
+    ("zc_std_tcp_", "net"),
+    ("zc_std_net_", "net"),
+    ("zc_std_uring_", "net"),
+    ("zc_std_umem_", "net"),
+    ("zc_std_af_xdp_", "net"),
+    ("zc_std_time_", "time"),
+    ("zc_std_now_", "time"),
+    ("zc_std_env_", "env"),
+    ("zc_std_cpu_", "env"),
+    ("zc_std_pin_", "env"),
+    ("zc_std_stdin_", "stdin"),
+    ("zc_std_stdout_", "stdout"),
+    ("zc_std_stderr_", "stdout"),
+    ("zc_std_print_", "stdout"),
+    ("zc_std_arena_", None),
+    ("zc_std_vvec_", None),
+    ("zc_std_tape_", None),
+    ("zc_std_smap_", None),
+    ("zc_std_csr_", None),
+    ("zc_std_tbuf_", None),
+    ("zc_std_seqlock_", None),
+)
+
+# C functions that only compute or move memory.
+_PURE_EXTERNS = frozenset(
+    name + suffix
+    for name in (
+        "sqrt cbrt exp exp2 log log2 log10 pow sin cos tan asin acos atan atan2 sinh cosh tanh "
+        "fabs floor ceil round trunc fmod fmin fmax fma hypot"
+    ).split()
+    for suffix in ("", "f")
+) | frozenset(("memcpy", "memmove", "memset", "memcmp", "strlen"))
+
+
+def _extern_capability(name: str) -> Optional[str]:
+    """Capability a call to the C function `name` needs, or None for pure ones."""
+    if name in _PURE_EXTERNS:
+        return None
+    for prefix, cap in _EXTERN_PREFIX_CAPS:
+        if name.startswith(prefix):
+            return cap
+    return "ffi"
 
 
 @dataclass(frozen=True)
@@ -10248,127 +10302,139 @@ class TypeChecker:
         )
 
     def _check_deterministic_fns(self) -> None:
-        """Wall 3B: enforce `#[deterministic]` purity effect guard (`E5301`) across direct & transitive callees."""
-        _IMPURE_EXACT = frozenset(
-            {
-                "now_ns",
-                "now_ms",
-                "now_us",
-                "monotonic_ns",
-                "sleep_ms",
-                "sleep_ns",
-                "sleep_us",
-                "clock_gettime",
-                "gettimeofday",
-                "time",
-                "rand",
-                "random",
-                "arc4random",
-                "getrandom",
-                "socket",
-                "connect",
-                "accept",
-                "bind",
-                "listen",
-            }
-        )
-        _IMPURE_PREFIXES = (
-            "zc_std_time_",
-            "zc_std_net_",
-            "zc_std_tcp_",
-            "zc_std_udp_",
-            "zc_std_fs_",
-            "zc_std_env_",
-            "zc_std_rand_",
-        )
+        """Enforce `#[caps(...)]` (`E5302`) and `#[deterministic]` (`E5301`) across all callees.
 
-        def _is_impure_callee(name: str) -> bool:
-            if name in _IMPURE_EXACT:
-                return True
-            return any(name.startswith(pfx) for pfx in _IMPURE_PREFIXES)
-
-        def _scan_fn(fdef: FnDef, root_fn: str, visited: Set[str]) -> None:
-            if fdef.name in visited:
-                return
-            visited.add(fdef.name)
-            stack: List[Any] = [fdef.body]
-            while stack:
-                nd = stack.pop()
-                if isinstance(nd, RawBlockExpr):
-                    self.errors.error(
-                        code="E5301",
-                        message=(
-                            f"non-deterministic `raw {{ ... }}` block is forbidden inside "
-                            f"`#[deterministic]` function `{root_fn}`"
-                        ),
-                        span=nd.span,
-                        hint="remove `raw {}` or inject deterministic state via `std/sim` (`ZcSimWorld`)",
-                        kind="nondeterministic_effect",
-                        facts={"fn": root_fn, "effect": "raw_block"},
-                    )
-                    continue
-                if isinstance(nd, CallExpr):
-                    ct = self.call_targets.get(id(nd))
-                    if ct is not None:
-                        if _is_impure_callee(ct.name):
-                            self.errors.error(
-                                code="E5301",
-                                message=(
-                                    f"non-deterministic ambient call `{ct.name}` is forbidden inside "
-                                    f"`#[deterministic]` function `{root_fn}`"
-                                ),
-                                span=nd.span,
-                                hint="use virtual clock / RNG / network from `std/sim` (`ZcSimWorld`) instead of ambient OS I/O or time",
-                                kind="nondeterministic_effect",
-                                facts={"fn": root_fn, "callee": ct.name},
-                            )
-                        elif ct.kind == "fn" and ct.name in self.fns:
-                            _scan_fn(self.fns[ct.name].ast_node, root_fn, visited)
-                    stack.extend(nd.args)
-                elif isinstance(nd, Block):
-                    stack.extend(nd.stmts)
-                    if nd.tail_expr is not None:
-                        stack.append(nd.tail_expr)
-                elif isinstance(nd, LetStmt) and nd.init is not None:
-                    stack.append(nd.init)
-                elif isinstance(nd, AssignStmt):
-                    stack.append(nd.target)
-                    stack.append(nd.value)
-                elif isinstance(nd, ExprStmt):
-                    stack.append(nd.expr)
-                elif isinstance(nd, ReturnStmt) and nd.value is not None:
-                    stack.append(nd.value)
-                elif isinstance(nd, IfExpr):
-                    stack.append(nd.cond)
-                    stack.append(nd.then_block)
-                    if nd.else_branch is not None:
-                        stack.append(nd.else_branch)
-                elif isinstance(nd, (ForStmt, ParForStmt, WhileStmt)):
-                    stack.append(nd.body)
-                elif isinstance(nd, MatchExpr):
-                    stack.append(nd.scrutinee)
-                    for arm in nd.arms:
-                        stack.append(arm.body)
-                elif isinstance(nd, BinExpr):
-                    stack.append(nd.left)
-                    stack.append(nd.right)
-                elif isinstance(nd, UnaryExpr):
-                    stack.append(nd.operand)
-                elif isinstance(nd, CastExpr):
-                    stack.append(nd.expr)
-                elif isinstance(nd, ParReduceExpr):
-                    stack.append(nd.body)
-                elif isinstance(nd, RegionExpr):
-                    stack.append(nd.body)
-                elif isinstance(nd, StructLitExpr):
-                    for _, fe in nd.fields:
-                        stack.append(fe)
-                elif isinstance(nd, TupleExpr):
-                    stack.extend(nd.elems)
-
+        A capability is a host service: fs, net, time, env, stdin, stdout (stderr too),
+        and ffi for `raw {}` and for any C function ZC does not know.
+        `#[deterministic]` allows `stdout` only.
+        """
         for item in self.prog.items:
-            if isinstance(item, FnDef) and any(a.name == "deterministic" for a in item.attrs):
-                _scan_fn(item, item.name, set())
+            if not isinstance(item, FnDef):
+                continue
+            for attr in item.attrs:
+                if attr.name == "deterministic":
+                    self._check_fn_caps(item, frozenset({"stdout"}), deterministic=True)
+                elif attr.name == "caps":
+                    allowed = set()
+                    for arg in attr.args:
+                        if arg.key is None and arg.value in _CAPABILITIES:
+                            allowed.add(arg.value)
+                        else:
+                            self.errors.error(
+                                code="E5302",
+                                message=f"unknown capability `{arg.value}` on `{item.name}`",
+                                span=arg.span,
+                                hint="capabilities are " + ", ".join(f"`{c}`" for c in _CAPABILITIES),
+                                kind="unknown_capability",
+                                facts={"fn": item.name, "capability": str(arg.value)},
+                            )
+                    self._check_fn_caps(item, frozenset(allowed), deterministic=False)
+
+    def _check_fn_caps(self, root: FnDef, allowed: FrozenSet[str], *, deterministic: bool) -> None:
+        code = "E5301" if deterministic else "E5302"
+        marker = "#[deterministic]" if deterministic else "#[caps]"
+        kind = "nondeterministic_effect" if deterministic else "capability_not_declared"
+
+        reported: Set[str] = set()
+
+        def report(span: SourceSpan, what: str, cap: str, callee: str, path: Tuple[str, ...], hint: str = "") -> None:
+            if cap in reported:
+                return  # one message per missing capability is enough to fix it
+            reported.add(cap)
+            via = " (through " + " -> ".join(f"`{n}`" for n in path) + ")" if path else ""
+            if deterministic:
+                message = f"{what}{via} is forbidden inside `#[deterministic]` function `{root.name}`"
+                hint = hint or "inject the value as a parameter, or use the virtual clock / RNG / network of `std/sim`"
+            else:
+                message = f"{what}{via} needs the `{cap}` capability, which `{root.name}` does not declare"
+                hint = hint or f"add `{cap}` to `#[caps(...)]` on `{root.name}`, or do this outside it"
+            self.errors.error(
+                code=code,
+                message=message,
+                span=span,
+                hint=hint,
+                kind=kind,
+                facts={"fn": root.name, "callee": callee, "capability": cap},
+            )
+
+        # A function value handed in from outside could do anything, so there must be none.
+        finfo = self.fns.get(root.name)
+        for param, pinfo in zip(root.params, finfo.params if finfo is not None else ()):
+            if "ffi" not in allowed and self._holds_fn_value(pinfo.ty, set()):
+                self.errors.error(
+                    code=code,
+                    message=(
+                        f"`{marker}` function `{root.name}` cannot take a function value: "
+                        f"what `{pinfo.name}` does cannot be checked"
+                    ),
+                    span=param.span,
+                    hint="call a named function instead, or move the restriction to the callers",
+                    kind=kind,
+                    facts={"fn": root.name, "param": pinfo.name},
+                )
+
+        # (node, call in `root` that leads to it, functions on the way): errors point into `root`.
+        visited: Set[str] = {root.name}
+        todo: List[Tuple[Any, Optional[SourceSpan], Tuple[str, ...]]] = [(root, None, ())]  # body and contracts
+
+        while todo:
+            node, site, path = todo.pop()
+            if isinstance(node, (list, tuple)):
+                todo.extend((n, site, path) for n in reversed(node))
+                continue
+            if not is_dataclass(node) or isinstance(node, SourceSpan):
+                continue
+            here: Optional[SourceSpan] = site or getattr(node, "span", None)
+            called: Optional[str] = None  # ZC function reached from this node
+            extern: Optional[str] = None  # C function reached from this node
+            if isinstance(node, RawBlockExpr) and "ffi" not in allowed:
+                report(here, "a `raw { ... }` block", "ffi", "raw", path, "remove `raw {}`")
+            elif isinstance(node, CallExpr):
+                ct = self.call_targets.get(id(node))
+                if ct is not None and ct.kind == "extern":
+                    extern = ct.name
+                elif ct is not None and ct.kind == "fn":
+                    called = ct.name
+                elif ct is not None and ct.kind == "run_phases":
+                    todo.extend((i.body, here, path + ("run_phases",)) for i in self.prog.items if isinstance(i, PhaseDef))
+            elif isinstance(node, IdentExpr) and isinstance(self.expr_types.get(id(node)), FnTy):
+                # A function used as a value may be called later: check it as well.
+                if node.name in self.extern_fns:
+                    extern = node.name
+                else:
+                    called = node.name
+            if extern is not None:
+                cap = _extern_capability(extern)
+                if cap is not None and cap not in allowed:
+                    what = f"non-deterministic ambient call `{extern}`" if deterministic else f"calling `{extern}`"
+                    report(here, what, cap, extern, path)
+            # Arguments first in source order, so the path reported is the first one written.
+            children = [getattr(node, f.name) for f in fields(node) if f.name != "span"]
+            if isinstance(node, CallExpr) and isinstance(node.callee, IdentExpr):
+                children = [node.args]  # the name is the call itself, not a value
+            todo.extend((c, site, path) for c in reversed(children))
+            if called is not None and called in self.fns and called not in visited:
+                visited.add(called)
+                todo.append((self.fns[called].ast_node, here, path + (called,)))
+
+    def _holds_fn_value(self, ty: object, seen: Set[str]) -> bool:
+        if isinstance(ty, FnTy):
+            return True
+        if isinstance(ty, (tuple, list)):
+            return any(self._holds_fn_value(t, seen) for t in ty)
+        if isinstance(ty, StructTy) and ty.name in self.structs:
+            if ty.name in seen:
+                return False
+            seen.add(ty.name)
+            return any(self._holds_fn_value(f.ty, seen) for f in self.structs[ty.name].fields)
+        if isinstance(ty, EnumTy) and ty.name in self.enums:
+            if ty.name in seen:
+                return False
+            seen.add(ty.name)
+            return any(self._holds_fn_value(v.payload_types, seen) for v in self.enums[ty.name].variants)
+        if isinstance(ty, Type):
+            return any(self._holds_fn_value(getattr(ty, f.name), seen) for f in fields(ty))
+        return False
 
     def _current_outer_var_types(self) -> Dict[str, Type]:
         out: Dict[str, Type] = {}
