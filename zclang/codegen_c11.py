@@ -3259,6 +3259,7 @@ class _C11Codegen:
             f"    bool is_scalar;\n"
             f"    uint32_t elem_size;\n"
             f"    ZcSpscChan *spsc;\n"
+            f"    ZcSpscSlotChan *fast;\n"
             f"    ZcMpscWfChan *mpsc;\n"
             f"    ZcPingPongPool *pool;\n"
             f"}} {cname};"
@@ -7558,6 +7559,49 @@ class _C11Codegen:
                 return vb.c_name
         return self._emit_expr(expr)
 
+    def _emit_slot_pipe(
+        self,
+        c_name: str,
+        ch_ty_c: str,
+        elem_c: str,
+        cap_const: Optional[int],
+        cap_expr: str,
+        use_static: bool,
+        pp_var: str,
+    ) -> None:
+        """A scalar SPSC pipe: each value sits beside its own mark (`ZcSpscSlotChan`)."""
+        obj = self._fresh_tmp("spsc")
+        size = None
+        if cap_const is not None:
+            slots = cap_const * (4 if cap_const <= 1024 else 1)  # ZC_SPSC_SLOT_STRIDE
+            size = slots * 16
+        if size is not None and (size < _STATIC_BUF_THRESHOLD or use_static):
+            buf = self._fresh_tmp("spsc_slots")
+            st_kw = "static " if (size >= _STATIC_BUF_THRESHOLD and use_static) else ""
+            self._emit_line(f"{st_kw}_Alignas(ZC_CACHELINE_ALIGN) ZcSpscSlot {buf}[{slots}u];")
+        else:
+            cur = self._fresh_tmp("spsc_cur")
+            buf = self._fresh_tmp("spsc_ptr")
+            bytes_c = (
+                f"(uint64_t){cap_expr} * ZC_SPSC_SLOT_STRIDE({cap_expr}) * (uint64_t)sizeof(ZcSpscSlot)"
+                " + (uint64_t)ZC_CACHELINE_ALIGN"
+            )
+            self._emit_line(f"ZcDpsCursor {cur} = {{0}};")
+            self._emit_line(
+                f"zc_rt_assert(zc_rstack_alloc_cursor(zc_env->rs, zc_env->cur_region, (uint32_t)zc_rt_align32_u64({bytes_c}), &{cur}) == ZC_RD_OK, \"spsc slots cur\");"
+            )
+            self._emit_line(
+                f"ZcSpscSlot *{buf} = (ZcSpscSlot *)(void *)((((uintptr_t)(zc_env->rs->buf + zc_env->rs->frames[{cur}.region].base_off + {cur}.start_off) + ZC_CACHELINE_ALIGN - 1u) & ~(uintptr_t)(ZC_CACHELINE_ALIGN - 1u)));"
+            )
+            self._cleanup_stack[-1].append(_ScopeCleanup(kind="chan_cursor", c_expr=cur))
+        st_kw = "static " if use_static else ""
+        self._emit_line(f"{st_kw}ZcSpscSlotChan {obj};")
+        self._emit_line(f"zc_rt_assert(zc_spsc_slot_init(&{obj}, {buf}, {cap_expr}) == ZC_CONC_OK, \"spsc_init\");")
+        self._emit_line(
+            f"{ch_ty_c} {c_name} = {{ .is_mpsc = false, .is_scalar = true, "
+            f".elem_size = (uint32_t)sizeof({elem_c}), .spsc = NULL, .fast = &{obj}, .mpsc = NULL, .pool = {pp_var} }};"
+        )
+
     def _emit_chan_let(
         self,
         bind: IdentBind,
@@ -7669,7 +7713,9 @@ class _C11Codegen:
                 self._cleanup_stack[-1].append(_ScopeCleanup(kind="chan_cursor", c_expr=pp_obj_cur))
                 pp_var = pp_obj_ptr
 
-        if not is_mpsc:
+        if not is_mpsc and is_scalar_fast:
+            self._emit_slot_pipe(c_name, ch_ty_c, elem_c, pow2_cap_const, pow2_cap_expr, use_static_chan, pp_var)
+        elif not is_mpsc:
             spsc_obj = self._fresh_tmp("spsc")
             if pow2_cap_const is not None and (pow2_cap_const * 8 < _STATIC_BUF_THRESHOLD or use_static_chan):
                 slots_buf = self._fresh_tmp("spsc_slots")
@@ -18397,10 +18443,10 @@ class _C11Codegen:
                 self._emit_line(f"uint64_t {wtmp} = 0u; memcpy(&{wtmp}, &{vtmp}, sizeof({vtmp}));")
                 if not ch_vb.is_chan_mpsc:
                     if bname == "send":
-                        self._emit_line(f"zc_rt_spsc_send_u64(({ch_ref})->spsc, {wtmp});")
+                        self._emit_line(f"zc_rt_slot_send_u64(({ch_ref})->fast, {wtmp});")
                         return "0u"
                     ok = self._fresh_tmp("ok")
-                    self._emit_line(f"bool {ok} = zc_rt_spsc_try_send_u64(({ch_ref})->spsc, {wtmp});")
+                    self._emit_line(f"bool {ok} = zc_rt_slot_try_send_u64(({ch_ref})->fast, {wtmp});")
                     return ok
                 else:
                     assert pid_expr is not None
@@ -18450,12 +18496,12 @@ class _C11Codegen:
                 wtmp = self._fresh_tmp("rw")
                 if not ch_vb.is_chan_mpsc:
                     if bname == "recv":
-                        self._emit_line(f"uint64_t {wtmp} = zc_rt_spsc_recv_u64(({ch_ref})->spsc);")
+                        self._emit_line(f"uint64_t {wtmp} = zc_rt_slot_recv_u64(({ch_ref})->fast);")
                         self._emit_line(f"{elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
                         self._emit_line(f"{out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
                     else:
                         self._emit_line(f"uint64_t {wtmp} = 0u;")
-                        self._emit_line(f"if (zc_rt_spsc_try_recv_u64(({ch_ref})->spsc, &{wtmp})) {{")
+                        self._emit_line(f"if (zc_rt_slot_try_recv_u64(({ch_ref})->fast, &{wtmp})) {{")
                         self._emit_line(f"    {elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
                         self._emit_line(f"    {out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
                         self._emit_line("}")
