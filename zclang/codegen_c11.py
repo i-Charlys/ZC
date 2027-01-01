@@ -8,6 +8,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
+from zclang.block_checks import BlockPlan, plan_block_checks
 from zclang.ast import (
     ArrayFillExpr,
     ArrayInitEntry,
@@ -635,6 +636,7 @@ class _LoopFrame:
     cont_label: str
     brk_used: bool = False
     cont_used: bool = False
+    brk_by_goto: bool = False  # the body sits in an extra C loop
 
 
 @dataclass
@@ -832,6 +834,7 @@ class _C11Codegen:
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
         self._loop_frames: List[_LoopFrame] = []
+        self._unchecked_i64 = False  # emitting a copy proven unable to overflow
         self._block_frames: List[_BlockFrame] = []
         self._cur_memo_ctx: Optional[Dict[str, Any]] = None
         self._cur_tce_ctx: Optional[Dict[str, Any]] = None
@@ -6357,6 +6360,10 @@ class _C11Codegen:
                 return
             if self._loop_frames:
                 self._emit_cleanups_down_to(self._loop_frames[-1].cleanup_depth)
+                if self._loop_frames[-1].brk_by_goto:
+                    self._loop_frames[-1].brk_used = True
+                    self._emit_line(f"goto {self._loop_frames[-1].brk_label};")
+                    return
             self._emit_line("break;")
             return
 
@@ -12644,7 +12651,10 @@ class _C11Codegen:
             self._indent -= 1
             self._emit_line("}")
         else:
-            if not self._try_emit_pairwise_i64_reduction(
+            plan = self._plan_block_checks(stmt, eff_var_ty, c_var)
+            if plan is not None:
+                self._emit_for_with_block_checks(stmt, plan, frame, idx_c_ty, c_var, start_tmp, end_tmp)
+            elif not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
                 if self._lanes_are_independent(stmt):
@@ -12665,6 +12675,74 @@ class _C11Codegen:
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _plan_block_checks(self, stmt: ForStmt, var_ty: Type, c_var: str) -> Optional[BlockPlan]:
+        if var_ty != I64_TY:
+            return None
+
+        def _is_plain_i64_local(name: str) -> bool:
+            vb = self._lookup_var(name)
+            return vb is not None and vb.ty == I64_TY and not vb.is_pointer_param
+
+        def _is_scalar(e: Expr) -> bool:
+            return self.tc.type_of(e) in (I64_TY, BOOL_TY)
+
+        return plan_block_checks(stmt, _is_plain_i64_local, _is_scalar)
+
+    def _emit_for_with_block_checks(
+        self,
+        stmt: ForStmt,
+        plan: BlockPlan,
+        frame: _LoopFrame,
+        idx_c_ty: str,
+        c_var: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> None:
+        """Run `plan.rounds` iterations at a time: without overflow tests when every
+        variable is small enough for none to overflow, and as usual otherwise."""
+        conds: List[str] = []
+        for name, bound in plan.bounds:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            v = c_var if name == stmt.var else vb.c_name
+            conds.append(f"((uint64_t){v} + UINT64_C({bound}) <= UINT64_C({2 * bound}))")
+        left = self._fresh_tmp("rounds")
+        j = self._fresh_tmp("round")
+        frame.brk_by_goto = True
+        self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ) {{")
+        self._indent += 1
+        self._emit_line(f"uint64_t {left} = (uint64_t){end_tmp} - (uint64_t){c_var};")
+        self._emit_line(f"if ({left} > {plan.rounds}u) {left} = {plan.rounds}u;")
+        saved_gs = self._guard_state
+        saved_unchecked = self._unchecked_i64
+        for unchecked in (True, False):
+            if unchecked:
+                self._emit_line(f"if (__builtin_expect({' && '.join(conds) or '1'}, 1)) {{")
+            else:
+                self._emit_line("} else {")
+            self._indent += 1
+            self._emit_line(f"for (uint64_t {j} = 0; {j} < {left}; ++{j}, ++{c_var}) {{")
+            self._indent += 1
+            self._guard_state = saved_gs.copy()
+            self._unchecked_i64 = unchecked or saved_unchecked
+            frame.cont_label = self._fresh_tmp("lcont")
+            frame.cont_used = False
+            self._loop_frames.append(frame)
+            try:
+                self._emit_block_expr(stmt.body, expect_unit=True)
+            finally:
+                self._loop_frames.pop()
+                self._unchecked_i64 = saved_unchecked
+            if frame.cont_used:
+                self._emit_line(f"{frame.cont_label}: ;")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+        self._guard_state = saved_gs
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
 
     def _lanes_are_independent(self, stmt: ForStmt) -> bool:
         """True when iteration `i` only touches element `i` of local arrays and only reads
@@ -13336,6 +13414,8 @@ class _C11Codegen:
                         else:
                             base = f"((uint64_t){pl} {op} (uint64_t){pr})"
                         return self._normalize_int_c(base, res_ty)
+                    if self._unchecked_i64 and width == 64 and op in ("+", "-", "*"):
+                        no_ovf_proved = True
                     if op in ("+", "-", "*", "/", "%") and not no_ovf_proved:
                         op_fn = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem"}[op]
                         if width == 64:

@@ -71,7 +71,7 @@ Mêmes boucles écrites simplement dans `calcul/k.c`, `k.rs`, `go/k.go` et
 | produit de matrices (flottants) | 6 | 10 | 12 | 12 | 38 | 41 | 6 |
 | lectures à des places imprévisibles | 49 | 45 | 49 | 49 | 50 | 51 | 49 |
 | histogramme | 114 | 112 | 114 | 114 | 113 | 114 | 112 |
-| suite de Syracuse | 214 | 130 | 135 | 198 | 228 | 238 | 232 |
+| suite de Syracuse | 214 | 130 | 135 | 198 | 228 | 224 | 136 |
 
 Options : `gcc` et `clang` `-O3 -march=native`, Rust `opt-level=3
 target-cpu=native codegen-units=1` (avec contrôle : `-C overflow-checks=on`),
@@ -79,19 +79,33 @@ Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
 
 - ZC arrête le programme sur un dépassement d'entier. C, Go et Rust en release
   ne le font pas. À contrôle égal (Rust avec contrôle), ZC est devant sur la
-  somme (28 contre 69) et sur les matrices avec clang, derrière sur Syracuse.
+  somme (28 contre 69), sur Syracuse (136 contre 198) et sur les matrices avec
+  clang (6 contre 12).
 - La somme de produits était à 58 ms ; elle est vérifiée par blocs de 1024
   depuis.
-- Syracuse : le contrôle de `3 * x + 1` empêche le calcul sans branchement. En
-  écrivant `3 *% x +% 1`, ZC avec clang fait 128 ms, comme C clang.
+- Syracuse était à 232 ms. Le compilateur calcule maintenant jusqu'où les
+  variables peuvent aller pour que 16 tours ne débordent pas, fait un seul test
+  pour ces 16 tours, et garde le contrôle à chaque opération au-delà. Le
+  programme s'arrête au même endroit qu'avant. Reste 136 contre 130 en C clang.
+  Cela ne vaut que pour les boucles de calcul sur des entiers simples (pas de
+  tableau ni d'appel dans la boucle). Avec gcc, le C non contrôlé est lui aussi
+  à 214.
 - Le produit de matrices garde des contrôles avec gcc. Corrigé dans la
   [PR 9](https://github.com/i-Charlys/ZC/pull/9), pas encore dans cette branche
   (6 ms avec elle). Avec clang, 6 ms dès maintenant.
-- Compiler la version ZC du banc prend 3,0 s, contre 0,4 s en C, 2,9 s en Go et
+- Compiler la version ZC du banc prend 2,4 s, contre 0,4 s en C, 2,9 s en Go et
   6 s en Rust (compilations propres). ZC passe par gcc : il ne peut pas être
   plus rapide que C ici.
 - Exécutable sans symboles : C 27 Ko, ZC 68 Ko (il embarque son tri), Rust
   470 Ko, Go 1,7 Mo. La mémoire est la même dans les quatre.
+
+### Perdu aujourd'hui : une phase sur une table d'un million de lignes
+
+1 M de lignes toutes différentes, 2000 tours : C 0,55 s, ZC 24 s sur `main`.
+Chaque accès à une colonne appelait `memcpy` avec une taille connue seulement à
+l'exécution. La correction donne 0,61 s sur la branche
+`claude/project-thread-hgcn00`, pas encore fusionnée. Mesure faite sur une autre
+machine de travail, pas reprise ici.
 
 ## D. Boucle de calcul lourde (`m1/`), et la carte graphique
 
