@@ -6474,16 +6474,19 @@ class _C11Codegen:
         for st in block.stmts:
             if isinstance(st, ReturnStmt):
                 return True
-        if block.tail_expr is not None:
-            if isinstance(block.tail_expr, Block):
-                return _C11Codegen._block_definitely_returns(block.tail_expr)
-            if isinstance(block.tail_expr, (RegionExpr, RawBlockExpr)):
-                return _C11Codegen._block_definitely_returns(block.tail_expr.body)
-            if isinstance(block.tail_expr, IfExpr) and block.tail_expr.else_branch is not None:
-                if isinstance(block.tail_expr.else_branch, Block):
-                    return _C11Codegen._block_definitely_returns(
-                        block.tail_expr.then_block
-                    ) and _C11Codegen._block_definitely_returns(block.tail_expr.else_branch)
+        return block.tail_expr is not None and _C11Codegen._expr_definitely_returns(block.tail_expr)
+
+    @staticmethod
+    def _expr_definitely_returns(expr: Expr) -> bool:
+        if isinstance(expr, Block):
+            return _C11Codegen._block_definitely_returns(expr)
+        if isinstance(expr, (RegionExpr, RawBlockExpr)):
+            return _C11Codegen._block_definitely_returns(expr.body)
+        if isinstance(expr, IfExpr) and expr.else_branch is not None:
+            # `else if` puts another `if` where the last branch has a block.
+            return _C11Codegen._block_definitely_returns(
+                expr.then_block
+            ) and _C11Codegen._expr_definitely_returns(expr.else_branch)
         return False
 
     def _block_exits_beyond(self, block: Block, internal_blocks: Set[int]) -> bool:
