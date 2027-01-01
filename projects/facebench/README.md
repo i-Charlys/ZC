@@ -135,6 +135,12 @@ Sur un i7-12700K (autre fil, options natives) : ZC simple 38 ms, ZC par voies
 empreinte à 20 fils en parts égales (parts non multiples de la largeur des
 voies, corrigé depuis) ; cette ligne-là serait à remesurer.
 
+Regroupement automatique (fil de la carte graphique, commit e69ae04 de
+`claude/project-thread-jrwjbt`, pas encore dans cette branche). Sur la VM, le
+code ZC simple passe de 174 à 56 ms, contre 174 pour le C simple et 27 pour le C
+écrit par voies. Pour l'instant il faut un indice de boucle sur 32 bits
+(`0u32..n`) ; avec un indice 64 bits rien ne change. Pas encore mesuré sur M1.
+
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 
 Deux vues déclarées (`count()` filtré et groupé), 16 470 268 lignes : changer une
