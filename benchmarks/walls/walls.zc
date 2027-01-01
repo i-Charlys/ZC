@@ -1,0 +1,31 @@
+// N sources send values in any order; the totals of 64 groups must be exact.
+// There is no task per source and no test per source: a value that has not
+// arrived counts for nothing, and its arrival adds a delta. The program stops at
+// one wall only: "everything has arrived".
+//
+// Written in ZC: everything below. Hand-written C (walls.h): the producer on the
+// other core, the ring and the one blocking call.
+cimport "walls.h"
+
+fn main() -> i32 {
+    w_open()
+    totals: [i64; 64] := [0; 64]
+    received: i64 := 0
+    expected := w_expected()
+    for _ in 0..1000000000 {
+        if received == expected { stop } // the wall
+        n := w_take()
+        for i in 0..n {
+            g := usize(w_src(i) & 63)
+            totals[g] += w_val(i)
+            w_seen(i)
+        }
+        received += n
+    }
+    checksum: i64 := 0
+    for g in 0..64 {
+        checksum += (i64(g) + 1) * totals[usize(g)]
+    }
+    w_report(checksum)
+    0
+}
