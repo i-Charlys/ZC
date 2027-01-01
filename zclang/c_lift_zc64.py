@@ -21,7 +21,7 @@ from typing import Dict, List, Optional, Set, Tuple
 
 from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_ast import (
-    CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
+    CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
     CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
     CStmtExpr, CStrLit, CTernary, CType,
@@ -190,6 +190,46 @@ def _prune(node):
             if not any(isinstance(n, (CLabel, CCase)) for n in _walk(dropped)):
                 return taken if taken is not None else CEmptyStmt(span=node.span)
     return node
+
+
+_C_ESCAPES = {"n": "\n", "t": "\t", "r": "\r", "a": "\a", "b": "\b", "f": "\f", "v": "\v",
+              "\\": "\\", '"': '"', "'": "'", "?": "?"}
+_C_ESCAPE_RE = re.compile(r"\\(x[0-9A-Fa-f]+|[0-7]{1,3}|.)", re.S)
+
+
+def _zc_string(c_source: str) -> str:
+    """The text of a C string literal (escapes still written out), as a ZC literal."""
+    def decode(m: "re.Match[str]") -> str:
+        esc = m.group(1)
+        if esc[0] == "x" and len(esc) > 1:
+            return chr(int(esc[1:], 16))
+        if esc[0] in "01234567":
+            return chr(int(esc, 8))
+        return _C_ESCAPES[esc]
+
+    out = []
+    for ch in _C_ESCAPE_RE.sub(decode, c_source):
+        if ch in ('"', "\\"):
+            out.append("\\" + ch)
+        elif ch == "\n":
+            out.append("\\n")
+        elif ch == "\t":
+            out.append("\\t")
+        elif 32 <= ord(ch) < 127:
+            out.append(ch)
+        elif ord(ch) < 256:
+            out.append(f"\\x{ord(ch):02x}")
+        else:
+            out.append(ch)
+    return '"' + "".join(out) + '"'
+
+
+def _ends_in_endless_loop(st) -> bool:
+    if isinstance(st, CBlock):
+        return bool(st.stmts) and _ends_in_endless_loop(st.stmts[-1])
+    if isinstance(st, (CFor, CWhile, CDoWhile)):
+        return st.cond is None or _static_truth(st.cond) is True
+    return False
 
 
 def _ident(name: str) -> str:
@@ -768,6 +808,8 @@ class _Fn:
             self.emit("next")
         elif isinstance(st, CIf):
             self.if_chain(st, "if")
+        elif isinstance(st, CAsmStmt):
+            self.inline_asm(st)
         elif isinstance(st, CWhile):
             self.loop(st.cond, st.body, None, True)
         elif isinstance(st, CDoWhile):
@@ -781,6 +823,42 @@ class _Fn:
             self.loop(st.cond, st.body, st.step, True)
         else:
             raise ZC64Error(f"unsupported C statement {type(st).__name__} in `{self.fn.name}`")
+
+    def address(self, e: CExpr) -> str:
+        """ZC pointer to the C lvalue `e`, for an asm operand that lives in memory."""
+        if isinstance(e, CIdent) and e.name in self.scope and e.name not in self.struct_locals:
+            return f"as_ptr({_ident(e.name)})"
+        if isinstance(e, CUnaryOp) and e.op == "*":
+            ptr = self.expr(e.operand)[0]
+        elif isinstance(e, CIndex):
+            ptr = self.element(e.base, e.index)[0]
+        else:
+            raise ZC64Error(f"unsupported asm operand in `{self.fn.name}`")
+        tmp = self.tr.fresh("_a")
+        self.pre.append(f"{tmp} := {ptr}")
+        return tmp
+
+    def inline_asm(self, st: CAsmStmt) -> None:
+        if st.is_goto or st.outputs is None:
+            raise ZC64Error(f"`asm goto` and unusual asm are not supported yet (in `{self.fn.name}`)")
+        args = [_zc_string(st.template)]
+        for name, constraint, e in st.outputs:
+            label = f"[{name}]" if name else ""
+            args.append(f"asm_out({_zc_string(label + constraint)}, {self.address(e)})")
+        for name, constraint, e in st.inputs:
+            label = f"[{name}]" if name else ""
+            # Only a memory constraint needs the object itself; a register can take the value.
+            if constraint.lstrip("&%") in ("m", "o", "V"):
+                operand = f"asm_mem({_zc_string(label + constraint)}, {self.address(e)})"
+            else:
+                value = self.expr(e)[0]
+                operand = f"asm_in({_zc_string(label + constraint)}, {value})"
+            args.append(operand)
+        args += [f"asm_clobber({_zc_string(c)})" for c in st.clobbers]
+        self.flush()
+        # An asm without outputs is volatile for GCC whether it says so or not.
+        word = "asm_volatile" if st.is_volatile or not st.outputs else "asm"
+        self.emit(f"{word}({', '.join(args)})")
 
     def if_chain(self, st: CIf, head: str) -> None:
         c = self.cond(st.cond)
@@ -823,6 +901,8 @@ class _Fn:
                 target = node.operand
             if isinstance(target, CIdent):
                 assigned.add(target.name)
+            if isinstance(node, CAsmStmt):
+                assigned |= {e.name for _, _, e in node.outputs or () if isinstance(e, CIdent)}
         params = []
         for p in fn.params:
             ty = self.tr.by_value(self.tr.ty(p.type))
@@ -830,12 +910,19 @@ class _Fn:
             params.append(f"{'mut ' if p.name in assigned else ''}{_ident(p.name)}: {ty.zc()}")
         ret = "" if self.ret.base == "void" and not self.ret.ptr else f" -> {self.ret.zc()}"
         vis = 'pub extern "C" ' if self.tr.emits_symbol(fn) else ""
+        if self.tr.is_weak(fn):
+            self.emit("#[weak]")
         if fn.link_section:
             self.emit(f'#[link_section(section = "{fn.link_section}")]')
         self.emit(f"{vis}fn {_ident(fn.name)}({', '.join(params)}){ret} {{")
         self.depth += 1
         self.emit("raw {")
         self.block(fn.body)
+        if ret and _ends_in_endless_loop(fn.body):
+            # ZC wants a value here; C only leaves that loop by returning from it.
+            self.depth += 1
+            self.emit(f"return {self.cast('0', INT, self.ret, 0)}")
+            self.depth -= 1
         self.emit("}")
         self.depth -= 1
         self.emit("}")
@@ -844,7 +931,7 @@ class _Fn:
 
 # Attributes that change what the linker or loader does with a function.
 _LINKAGE_ATTR_RE = re.compile(
-    r"__attribute(?:__)?\s*\(\s*\(\s*(?:__)?(weak|weakref|alias|ifunc|constructor|destructor|naked|visibility)\b"
+    r"__attribute(?:__)?\s*\(\s*\(\s*(?:__)?(weak|weakref|alias|ifunc|constructor|destructor|naked|visibility)(?:__)?\b"
 )
 _USED_ATTR_RE = re.compile(r"__attribute(?:__)?\s*\(\s*\([^;{]*?\b(?:__)?used(?:__)?\b")
 
@@ -949,9 +1036,24 @@ class Translator:
 
     def check_linkage(self, fn) -> None:
         """Fail on a linkage attribute that the ZC output would silently lose."""
-        match = _LINKAGE_ATTR_RE.search(self.header_of(fn.span))
-        if match:
+        for match in _LINKAGE_ATTR_RE.finditer(self.header_of(fn.span)):
+            if match.group(1) == "weak" and self.emits_symbol(fn) and fn.name not in self.referenced():
+                continue  # written as `#[weak]`
             raise ZC64Error(f"attribute `{match.group(1)}` on `{fn.name}` is not supported yet")
+
+    def is_weak(self, fn) -> bool:
+        return any(m.group(1) == "weak" for m in _LINKAGE_ATTR_RE.finditer(self.header_of(fn.span)))
+
+    def referenced(self) -> Set[str]:
+        """Functions the file itself calls or takes the address of.
+
+        A weak one would have to be reached through its symbol, so that a strong
+        definition elsewhere replaces it for these uses too.
+        """
+        return {
+            n.name for f in self.defined.values() for n in _walk(f.body)
+            if isinstance(n, CIdent) and n.name in self.defined
+        }
 
     def exported(self) -> List[str]:
         """Symbols the C source passed to `EXPORT_SYMBOL*`."""
@@ -970,8 +1072,11 @@ class Translator:
     def header_of(self, span) -> str:
         """Source text of a definition up to its body, for attributes the AST drops."""
         first = max(0, span.line - 3)
-        header = "\n".join(self.source_lines[first : span.line + 3]).split("{", 1)[0]
-        return header.split(";")[-1]
+        lines = self.source_lines[first : span.line + 3]
+        start = sum(len(line) + 1 for line in lines[: span.line - 1 - first])
+        text = "\n".join(lines)
+        brace = text.find("{", start)  # an earlier brace closes the previous definition
+        return re.split(r"[;{}]", text if brace < 0 else text[:brace])[-1]
 
     def emits_symbol(self, fn) -> bool:
         """False for `static`, and for GNU89 `extern inline` which never makes one."""

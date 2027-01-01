@@ -99,6 +99,7 @@ _ZC_EXTERN_COLLIDE = frozenset({
     "send", "recv", "try_send", "try_recv", "as_ptr", "zeroed",
     "as_bytes_ptr", "as_mut_bytes_ptr", "slice", "mut_slice", "parallel",
     "region", "select", "min", "max", "clamp", "abs", "raw_read", "raw_write", "volatile_read", "volatile_write",
+    "asm", "asm_volatile", "asm_out", "asm_mem", "asm_in", "asm_clobber",
     "ptr_add", "sizeof", "f64_to_bits", "f64_from_bits", "popcount_u64",
     "ctz_u64", "clz_u64", "mulhi_u64",
     "has_hw_crc32_ieee", "crc32_ieee_u64", "crc32_ieee_u8",

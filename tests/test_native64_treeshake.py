@@ -696,7 +696,7 @@ int clamp_pos(int x, int hi) {
         self.assertNotIn("// return", zc_out)
         self.assertNotIn("// if", zc_out)
 
-        asm_src = "int asm_fn(int x) { __asm__ volatile(\"\" : \"+r\"(x)); return x; }\n"
+        asm_src = "int asm_fn(int x) { __asm__ goto(\"\" :::: out); return x; out: return 0; }\n"
         with self.assertRaises(NotImplementedError):
             lift_c_native64_source(asm_src, emit="zc", prune=True)
 

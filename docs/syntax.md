@@ -598,3 +598,17 @@ Run `zc explain <CODE>` (or `zc explain --list`) for full details and quick fixe
 | `E5601`–`E5604` | Ultra-Memory Engine | `E5601` `#[ram_budget]` exceeded, `E5602`–`E5604` `@virtual` / catalytic constraints |
 | `E6001`–`E6003` | C11 Backend | Unsupported codegen, missing C compiler, link failure |
 | `W2001`–`W5205` | Warnings | `W2001` unreachable arm, `W2002` unused local, `W2003` boolean blindness, `W4001` PackedCompact fallback, `W4002` legacy hint, `W5205` runtime-checked contract |
+
+## Inline assembly
+
+Inside `raw`, `asm(...)` and `asm_volatile(...)` are GCC extended asm. The
+template is passed through unchanged. Whatever the instructions write goes
+through a pointer, and operands are listed in GCC order (outputs, inputs,
+clobbers), so `%0`, `%1` mean what they mean in C.
+
+```zc
+raw {
+    asm_volatile("btsq %1,%0", asm_mem("m", words), asm_in("Ir", bit), asm_clobber("memory"))
+    asm("rep; bsf %1,%0", asm_out("=r", as_ptr(x)), asm_in("rm", x))
+}
+```

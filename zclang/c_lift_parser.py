@@ -5499,8 +5499,10 @@ class _CParser:
                 is_goto = True
         tpl_parts: List[str] = []
         raw_parts: List[str] = []
+        operands = None
         if self.cur.kind == "OP" and self.cur.value == "(":
             self.advance()
+            operands = self._asm_operands()
             depth = 1
             in_tpl = True
             while depth > 0 and self.cur.kind != "EOF":
@@ -5539,8 +5541,51 @@ class _CParser:
             is_volatile=is_volatile,
             is_goto=is_goto,
             raw_body=" ".join(raw_parts),
+            outputs=None if operands is None else operands[0],
+            inputs=() if operands is None else operands[1],
+            clobbers=() if operands is None else operands[2],
             span=self._span(start),
         )
+
+    def _asm_operands(self):
+        """Look ahead over `tpl : outputs : inputs : clobbers )` without consuming it.
+
+        Returns None for anything else (a goto label list, unknown syntax).
+        """
+        saved = self.pos, self.cur
+        sections: List[list] = [[], [], []]
+        try:
+            while self.cur.kind == "STR":
+                self.advance()
+            index = -1
+            while True:
+                if self.match("OP", ":"):
+                    index += 1
+                elif self.match("OP", "::"):
+                    index += 2
+                elif self.match("OP", ")"):
+                    return tuple(tuple(s) for s in sections)
+                elif index < 0 or index > 2:
+                    return None
+                elif index == 2:
+                    sections[2].append(str(self.expect("STR").value))
+                    self.match("OP", ",")
+                else:
+                    name = None
+                    if self.match("OP", "["):
+                        name = str(self.advance().value)
+                        self.expect("OP", "]")
+                    parts = [str(self.expect("STR").value)]
+                    while self.cur.kind == "STR":
+                        parts.append(str(self.advance().value))
+                    self.expect("OP", "(")
+                    sections[index].append((name, "".join(parts), self._parse_expr()))
+                    self.expect("OP", ")")
+                    self.match("OP", ",")
+        except CLiftParseError:
+            return None
+        finally:
+            self.pos, self.cur = saved
 
     def _parse_stmt(self) -> CStmt:
         self._skip_gnu_junk(keep_asm=True)

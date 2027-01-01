@@ -36,13 +36,22 @@ for file in "$@"; do
 		# headers cannot be included over the definitions: same ABI, other name.
 		# A file that only re-exports other files' symbols does need them.
 		if ! grep -q '^pub extern "C"' "$zc"; then
-			grep '^#include ' "$linux/$file.orig" | grep -v '<linux/export.h>' || true
+			grep -E '^#(include|undef) ' "$linux/$file.orig" | grep -v '<linux/export.h>' || true
 		else
 			echo '#pragma GCC diagnostic ignored "-Wmissing-prototypes"'
 		fi
 		echo "#include \"$gen\""
-		# From the original, so that EXPORT_SYMBOL_GPL stays GPL.
-		grep -E '^(EXPORT_SYMBOL|NOKPROBE_SYMBOL)' "$linux/$file.orig" || true
+		# From the original, so that EXPORT_SYMBOL_GPL stays GPL; only the
+		# symbols this configuration exports (some sit under #if).
+		exported=$(sed -n 's|^// export: ||p;s|^// EXPORT_SYMBOL[_A-Z]*(\(.*\))$|\1|p' "$zc")
+		grep -E '^(EXPORT_SYMBOL|NOKPROBE_SYMBOL)' "$linux/$file.orig" | while IFS= read -r line; do
+			symbol=${line#*\(}
+			symbol=${symbol%%\)*}
+			case $line in
+			NOKPROBE*) echo "$line" ;;
+			*) ! echo "$exported" | grep -qx "$symbol" || echo "$line" ;;
+			esac
+		done
 	} > "$linux/$file"
 	echo "ZC source: $zc"
 	echo "installed: $linux/$file (original in $file.orig)"

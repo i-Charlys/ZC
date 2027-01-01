@@ -4437,7 +4437,8 @@ class _C11Codegen:
                 if (wrap_sec is not None and self.backend != "compcert")
                 else ""
             )
-            lines.append(f"ZC_LIB_EXPORT {sec_kw}{ret_pub} {item.name}({p_str}) {{")
+            weak_kw = "__attribute__((__weak__)) " if any(a.name == "weak" for a in item.attrs) else ""
+            lines.append(f"ZC_LIB_EXPORT {weak_kw}{sec_kw}{ret_pub} {item.name}({p_str}) {{")
             if fn_needs_env:
                 lines.append("    ZcRtEnv zc_env;")
                 lines.append("    zc_rt_tls_enter(&zc_env);")
@@ -23516,6 +23517,39 @@ class _C11Codegen:
             v_val = self._emit_expr(expr.args[1])
             val_c = self._c_val_type(self.tc.type_of(expr.args[1]))
             self._emit_line(f"*(volatile {val_c} *)({p_val}) = {v_val};")
+            return "0u"
+
+        if bname in ("asm", "asm_volatile"):
+            def text(node: Any) -> str:
+                plain = getattr(node, "str_value", None)
+                return str(node.value) if plain is None else plain
+
+            outputs: List[str] = []
+            inputs: List[str] = []
+            clobbers: List[str] = []
+            for op in expr.args[1:]:
+                kind = op.callee.name
+                constraint = text(op.args[0])
+                if kind == "asm_clobber":
+                    clobbers.append(_c_string_literal(constraint))
+                    continue
+                label = ""
+                if constraint.startswith("["):
+                    sym, constraint = constraint[1:].split("]", 1)
+                    label = f"[{sym}] "
+                value = self._emit_expr(op.args[1])
+                ty = self.tc.type_of(op.args[1])
+                if kind != "asm_in":
+                    value = f"*({value})"
+                else:
+                    # The operand's width picks the register name, so keep it exact.
+                    value = f"({self._c_val_type(ty)})({value})"
+                target = outputs if constraint.startswith(("=", "+")) else inputs
+                target.append(f"{label}{_c_string_literal(constraint)} ({value})")
+            qualifier = " __volatile__" if bname == "asm_volatile" else ""
+            sections = [", ".join(outputs), ", ".join(inputs), ", ".join(clobbers)]
+            template = _c_string_literal(text(expr.args[0]))
+            self._emit_line(f"__asm__{qualifier}({template} : " + " : ".join(sections) + ");")
             return "0u"
 
         if bname == "ptr_add":

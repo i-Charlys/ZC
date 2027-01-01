@@ -433,6 +433,7 @@ _KNOWN_ZC_ATTRS: FrozenSet[str] = frozenset(
         "hot",
         "inline",
         "link_section",
+        "weak",
         "memo",
         "memo_ring",
         "must_use",
@@ -567,6 +568,12 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "raw_write",
         "volatile_read",
         "volatile_write",
+        "asm",
+        "asm_volatile",
+        "asm_out",
+        "asm_mem",
+        "asm_in",
+        "asm_clobber",
         "ptr_add",
         "sizeof",
         "magic_div_u32_buf",
@@ -2738,6 +2745,55 @@ class TypeChecker:
         self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], pty.elem))
         return self._record_expr(expr, UNIT_TY)
 
+    def _check_inline_asm(self, expr: Any, name: str) -> Type:
+        """`asm(template, operands...)`: GCC extended asm, passed through unchanged.
+
+        Whatever the instructions write goes through a pointer operand, so the
+        checker sees it the way it sees `raw_write`.
+        """
+        def fail(message: str, node: Any) -> None:
+            raise ZcError.single(code="E2001", message=message, span=node.span)
+
+        def text(node: Any, what: str) -> str:
+            if isinstance(node, BytesLitExpr) and node.from_plain_str:
+                return node.str_value
+            if isinstance(node, LitExpr) and node.kind == "str":
+                return str(node.value)
+            fail(f"{what} must be a string literal", node)
+
+        if not expr.args:
+            fail(f"`{name}` needs an instruction template", expr)
+        text(expr.args[0], f"the template of `{name}`")
+        section = 0  # GCC numbers operands outputs first, then inputs
+        for op in expr.args[1:]:
+            kind = op.callee.name if isinstance(op, CallExpr) and isinstance(op.callee, IdentExpr) else ""
+            arity = {"asm_out": 2, "asm_mem": 2, "asm_in": 2, "asm_clobber": 1}.get(kind)
+            if arity is None or len(op.args) != arity:
+                fail("expected asm_out(c, ptr), asm_mem(c, ptr), asm_in(c, value) or asm_clobber(name)", op)
+            constraint = text(op.args[0], f"the first argument of `{kind}`")
+            if kind == "asm_clobber":
+                section = 2
+                continue
+            code = constraint.split("]")[-1]
+            writes = code.startswith(("=", "+"))
+            if (kind == "asm_out" and not writes) or (kind == "asm_in" and writes):
+                fail(f"constraint `{constraint}` does not fit `{kind}`", op.args[0])
+            here = 0 if writes else 1
+            if here < section:
+                fail("operands must come in GCC order: outputs, inputs, clobbers", op)
+            section = here
+            ty = self._with_extern_arg(False, lambda: self._synth_expr(op.args[1]))
+            if kind != "asm_in":
+                if not isinstance(ty, PtrTy):
+                    fail(f"`{kind}` takes a pointer to the operand, found `{ty.pretty()}`", op.args[1])
+                if writes and ty.is_const:
+                    fail(f"cannot write through read-only pointer `{ty.pretty()}`", op.args[1])
+                ty = ty.elem
+            if not (isinstance(ty, PtrTy) or is_int_type(ty) or ty == BOOL_TY):
+                fail(f"asm operands are integers, `bool` or pointers, found `{ty.pretty()}`", op.args[1])
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name=name)
+        return self._record_expr(expr, UNIT_TY)
+
     def _collect_static(self, item: StaticDef, fn_names: Any) -> None:
         if item.name in self.statics or item.name in self.consts or item.name in fn_names:
             raise ZcError.single(
@@ -3324,6 +3380,13 @@ class TypeChecker:
             }
 
         self._validate_link_section_attrs(fdef.attrs, f"function `{fdef.name}`")
+        for attr in fdef.attrs:
+            if attr.name == "weak" and (attr.args or not (fdef.is_pub and fdef.extern_abi)):
+                raise ZcError.single(
+                    code="E5403",
+                    message=f'`#[weak]` takes no argument and belongs on a `pub extern "C" fn` (`{fdef.name}`)',
+                    span=attr.span,
+                )
         self._validate_sovereign_attrs(fdef, params, ret_ty)
         self._validate_holographic_attrs(fdef, params, ret_ty)
 
@@ -8598,6 +8661,16 @@ class TypeChecker:
                     )
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="abs")
                 return self._record_expr(expr, rty)
+
+            if name in ("asm", "asm_volatile"):
+                if self._raw_depth <= 0:
+                    raise ZcError.single(
+                        code="E2008",
+                        message=f"`{name}(...)` is only allowed inside a `raw {{ ... }}` block",
+                        span=expr.span,
+                        hint=f"wrap `{name}(...)` in `raw {{ ... }}`",
+                    )
+                return self._check_inline_asm(expr, name)
 
             if name in ("raw_read", "raw_write", "volatile_read", "volatile_write", "ptr_add"):
                 if self._raw_depth <= 0:

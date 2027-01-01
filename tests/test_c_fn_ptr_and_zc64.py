@@ -160,7 +160,7 @@ class TestNative64Zc(unittest.TestCase):
         self.assertIn(".text.fast", public.rsplit(".globl", 1)[0].rsplit(".size", 1)[-1])
 
     def test_linkage_attribute_is_not_dropped(self) -> None:
-        src = "void __attribute__((weak)) f(void) { }\n"
+        src = "void __attribute__((constructor)) f(void) { }\n"
         with self.assertRaises(ZC64Error):
             translate_unit(parse_c_source(src), source=src)
 
@@ -287,6 +287,59 @@ class TestNative64Zc(unittest.TestCase):
         )
         zc = translate_unit(parse_c_source(source), source=source)
         self.assertNotIn("unused_helper", zc)
+
+    def test_inline_asm_behaves_like_the_original(self) -> None:
+        source = (
+            "static inline unsigned long first_bit(unsigned long w) {\n"
+            '    asm("rep; bsf %1,%0" : "=r" (w) : "rm" (w)); return w; }\n'
+            "static inline void set_bit_(long nr, unsigned long *a) {\n"
+            '    asm volatile("btsq %1,%0" : : "m" (*(volatile long *)a), "Ir" (nr) : "memory"); }\n'
+            "unsigned long entry(unsigned long *bits, unsigned long w, long nr) {\n"
+            "    set_bit_(nr, bits); return first_bit(w) + bits[0]; }\n"
+        )
+        zc = translate_unit(parse_c_source(source), source=source)
+        self.assertIn('asm("rep; bsf %1,%0"', zc)
+        self.assertIn("asm_volatile(", zc)
+
+    def test_inline_asm_rules(self) -> None:
+        zc = str(Path(__file__).resolve().parents[1] / "bin" / "zc")
+        cases = {
+            "only allowed inside a `raw": 'fn f() { asm_volatile("nop") }',
+            "GCC order": 'fn f(x: u64) { y: u64 := 0u64\n raw { asm("nop", asm_in("r", x), asm_out("=r", as_ptr(y))) } }',
+            "read-only pointer": 'fn f(p: const *u64) { raw { asm("nop", asm_out("=r", p)) } }',
+        }
+        with tempfile.TemporaryDirectory() as tmp:
+            for message, code in cases.items():
+                source = Path(tmp) / "bad.zc"
+                source.write_text(code + "\n")
+                run = subprocess.run([zc, "--check-only", str(source)], capture_output=True, text=True)
+                self.assertNotEqual(run.returncode, 0, code)
+                self.assertIn(message, run.stdout + run.stderr)
+
+    def test_endless_loop_as_the_whole_body_still_checks(self) -> None:
+        source = "int f(int n) { for (;;) { if (n > 3) return n; n++; } }\n"
+        zc = str(Path(__file__).resolve().parents[1] / "bin" / "zc")
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "f.zc"
+            out.write_text(translate_unit(parse_c_source(source), source=source))
+            run = subprocess.run([zc, "--emit-lib", "--emit-c", str(Path(tmp) / "f.c"), str(out)], capture_output=True, text=True)
+        self.assertEqual(run.returncode, 0, run.stderr)
+
+    def test_weak_definition_stays_replaceable(self) -> None:
+        source = "__attribute__((__weak__)) int hook(int x);\n__attribute__((__weak__)) int hook(int x)\n{\n    return x + 1;\n}\n"
+        zc = translate_unit(parse_c_source(source), source=source)
+        self.assertIn("#[weak]", zc)
+        compiler = str(Path(__file__).resolve().parents[1] / "bin" / "zc")
+        with tempfile.TemporaryDirectory() as tmp:
+            out, gen = Path(tmp) / "w.zc", Path(tmp) / "w.c"
+            out.write_text(zc)
+            subprocess.run([compiler, "--emit-lib", "--emit-c", str(gen), str(out)], check=True, capture_output=True)
+            self.assertIn("__attribute__((__weak__)) int32_t hook(", gen.read_text())
+
+    def test_weak_function_used_by_its_own_file_is_refused(self) -> None:
+        source = "__attribute__((weak)) int hook(int x) { return x; }\nint f(int x) { return hook(x); }\n"
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(source), source=source)
 
     def test_mutable_global_needs_raw(self) -> None:
         with tempfile.TemporaryDirectory() as d:

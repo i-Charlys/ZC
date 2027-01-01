@@ -1398,6 +1398,10 @@ class CAsmStmt(CStmt):
     is_volatile: bool = False
     is_goto: bool = False
     raw_body: str = ""
+    # (symbolic name, constraint, expression); None when the operands did not parse.
+    outputs: Optional[Tuple[Tuple[Optional[str], str, CExpr], ...]] = None
+    inputs: Tuple[Tuple[Optional[str], str, CExpr], ...] = ()
+    clobbers: Tuple[str, ...] = ()
     span: CSpan = field(default_factory=CSpan)
 
 
