@@ -24,6 +24,10 @@ SHAPES = {
     "inclusive": ("n := 0\n for i in 0..=m { n += 1 }\n n", 1),
     "moved_before_loop": ("n := 0\n n = i64(m)\n for i in 0..m { n += 1 }\n n", 1),
     "reset_in_loop": ("n := 0\n for i in 0..m { n += 1\n if i == 2 { n = i64(m) } }\n n", 1),
+    "sum_of_index": ("n := 0\n for i in 0..10 { n += i }\n n + i64(m)", 1),
+    "sum_of_negative_index": ("n := 5\n for i in -9..10 { n += i }\n n", 0),
+    "sum_over_open_range": ("n := 0\n for i in 0..i64(m) { n += i }\n n", 1),
+    "sum_too_large": ("n := 0\n for i in 0..4294967296 { n += i }\n n", 1),
     "second_loop": ("n := 0\n for i in 0..m { n += 1 }\n for i in 0..m { n += 1 }\n n", 1),
 }
 

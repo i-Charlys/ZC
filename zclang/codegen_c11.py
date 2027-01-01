@@ -6132,11 +6132,12 @@ class _C11Codegen:
         return self._const_int_expr(e) if isinstance(inner, LitExpr) else None
 
     def _mark_bounded_counters(self, block: Block) -> None:
-        """Record the `n += 1` steps that cannot overflow, so they need no check.
+        """Record the `n += ...` steps that cannot overflow, so they need no check.
 
-        Shape: `n := K` then, as the next statement that names `n`, `for i in a..b` with
-        `K <= a`, whose body names `n` only in one `n += 1` (or `n += c ? 1 : 0`) outside
-        any nested loop. Then `n <= i` before the step, and `n + 1 <= b`.
+        Shape: `n := K` then, as the next statement that names `n`, `for i in a..b` whose
+        body names `n` only in one step outside any nested loop. Either `n += 1` (or
+        `n += c ? 1 : 0`) with `K <= a`: then `n <= i` before the step, and `n + 1 <= b`.
+        Or `n += i` with `a`, `b` written out and `|K| + (b - a) * max|i|` inside i64.
         """
         start_of: Dict[str, int] = {}
         for stmt in block.stmts:
@@ -6154,7 +6155,7 @@ class _C11Codegen:
 
     def _mark_counter_loop(self, loop: ForStmt, name: str, k: int) -> None:
         lo = self._literal_int(loop.start)
-        if loop.inclusive or loop.var == name or lo is None or k > lo:
+        if loop.inclusive or loop.var == name or lo is None:
             return
         ii = parse_int_prim_name(getattr(self.tc.type_of(loop.start), "name", ""))
         if ii is None or not (ii[0] or ii[1] < 64):
@@ -6165,7 +6166,14 @@ class _C11Codegen:
         if step is None:
             return
         v = step.value
-        if isinstance(v, TernaryExpr):
+        if isinstance(v, IdentExpr) and v.name == loop.var:
+            # A sum of the loop variable over a written range: bound it by count * largest term.
+            hi = self._literal_int(loop.end)
+            if hi is None or abs(k) + max(hi - lo, 0) * max(abs(lo), abs(hi - 1)) >= 1 << 63:
+                return
+        elif k > lo:
+            return
+        elif isinstance(v, TernaryExpr):
             arms = (self._literal_int(v.then_expr), self._literal_int(v.else_expr))
             if not all(a in (0, 1) for a in arms):
                 return
