@@ -83,6 +83,9 @@ typedef struct {
     uint64_t piece_rows; /* rows per piece */
     uint32_t pieces;     /* 1 unless the results come back piece by piece */
     uint64_t back;       /* rows already copied back: [lo, back) */
+    uint8_t blank;       /* warm-up: nothing copied in, nothing read back */
+    uint8_t trial;       /* results compared with the host's and dropped */
+    uint8_t same;        /* trial: every bit matched */
     ZcVkTimes times;
 } ZcVkJob;
 
@@ -158,6 +161,9 @@ typedef struct ZcVkKernel_ {
     ZcSplitGroup split[32]; /* what auto mode learned, per size of loop (power of two) */
     int warm; /* set up on the side: 0 not asked, 1 under way, 2 ready, -1 not usable */
     uint64_t warm_bytes[ZC_VK_MAX_ARGS]; /* buffer sizes to prepare */
+    uint32_t warm_push[ZC_VK_MAX_PUSH];  /* and the values and rows to warm up with */
+    int64_t warm_lo;
+    int64_t warm_hi;
 } ZcVkKernel;
 
 /* `zc_par_for_range` runs on one thread when asked for 0, so the count is explicit. */
@@ -192,6 +198,32 @@ static inline void zc_vk_copy_part(int64_t lo, int64_t hi, uint32_t worker, void
 static inline void zc_vk_copy(void *dst, const void *src, uint64_t bytes) {
     ZcVkCopy c = {(uint8_t *)dst, (const uint8_t *)src};
     zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_copy_part, &c);
+}
+
+typedef struct {
+    const uint8_t *device;
+    const uint8_t *host;
+    uint32_t differs;
+} ZcVkCompare;
+
+static inline void zc_vk_compare_part(int64_t lo, int64_t hi, uint32_t worker, void *ctx) {
+    (void)worker;
+    ZcVkCompare *c = (ZcVkCompare *)ctx;
+    uint8_t chunk[4096];
+    for (int64_t at = lo; at < hi; at += (int64_t)sizeof(chunk)) {
+        const size_t n = hi - at < (int64_t)sizeof(chunk) ? (size_t)(hi - at) : sizeof(chunk);
+        memcpy(chunk, c->device + at, n); /* read as the copy back would */
+        if (memcmp(chunk, c->host + at, n) != 0) {
+            __atomic_store_n(&c->differs, 1u, __ATOMIC_RELAXED);
+        }
+    }
+}
+
+/* 1 when the device's bytes are the host's. Nothing is written. */
+static inline int zc_vk_same(const void *device, const void *host, uint64_t bytes) {
+    ZcVkCompare c = {(const uint8_t *)device, (const uint8_t *)host, 0u};
+    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_compare_part, &c);
+    return c.differs == 0u;
 }
 
 static inline int zc_vk_trace(void) {
@@ -592,7 +624,9 @@ static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const 
          * so that rows which store nothing keep their old value. */
         uint64_t from = (uint64_t)((int64_t)mid + a->min_off);
         uint64_t to = (uint64_t)((int64_t)hi + a->max_off);
-        zc_vk_copy((uint8_t *)k->map[i] + from * 4u, (const uint8_t *)a->data + from * 4u, (to - from) * 4u);
+        if (!job->blank) {
+            zc_vk_copy((uint8_t *)k->map[i] + from * 4u, (const uint8_t *)a->data + from * 4u, (to - from) * 4u);
+        }
     }
     for (uint32_t c = 0; job->pieces > 1 && c < job->pieces; ++c) {
         if (zc_p_vkResetEvent(zc_vk.dev, zc_vk.piece[c]) != VK_SUCCESS) {
@@ -875,9 +909,15 @@ static inline void zc_vk_nap(void) {
 static inline void zc_vk_bring_back(ZcVkJob *job, uint64_t to) {
     const ZcVkKernel *k = job->kernel;
     for (uint32_t i = 0; i < k->nargs; ++i) {
-        if (job->args[i].written) {
-            zc_vk_copy((uint8_t *)job->args[i].data + job->back * 4u, (const uint8_t *)k->map[i] + job->back * 4u,
-                       (to - job->back) * 4u);
+        if (!job->args[i].written) {
+            continue;
+        }
+        uint8_t *host = (uint8_t *)job->args[i].data + job->back * 4u;
+        const uint8_t *device = (const uint8_t *)k->map[i] + job->back * 4u;
+        if (!job->trial) {
+            zc_vk_copy(host, device, (to - job->back) * 4u);
+        } else if (!zc_vk_same(device, host, (to - job->back) * 4u)) {
+            job->same = 0;
         }
     }
     job->back = to;
@@ -926,7 +966,7 @@ static inline int zc_vk_end(ZcVkJob *job) {
     job->times.trip_ns = waited ? finished - job->sent_ns : 0;
     job->times.elapsed_ns = finished - job->sent_ns;
     uint64_t stamp[2];
-    if (zc_vk.clock >= 0 && zc_vk.stamps != VK_NULL_HANDLE &&
+    if (!job->blank && zc_vk.clock >= 0 && zc_vk.stamps != VK_NULL_HANDLE &&
         zc_p_vkGetQueryPoolResults(zc_vk.dev, zc_vk.stamps, 0, 2, sizeof(stamp), stamp, sizeof(stamp[0]),
                                    VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         uint64_t dev = (uint64_t)((double)(stamp[1] - stamp[0]) * (double)zc_vk.props.limits.timestampPeriod);
@@ -1199,6 +1239,46 @@ static inline int zc_vk_warm(const ZcVkKernel *k) {
     return __atomic_load_n(&k->warm, __ATOMIC_ACQUIRE);
 }
 
+/* One send on zeroed buffers, results left on the device: the driver maps
+ * everything and the device leaves its idle clock before anything is timed. No
+ * index depends on the data, and the caller's arrays are not touched (they may
+ * be gone by now). */
+static inline void zc_vk_warm_up(ZcVkKernel *k) {
+    ZcVkArg blank[ZC_VK_MAX_ARGS];
+    for (uint32_t i = 0; i < k->nargs; ++i) {
+        const ZcVkArg none = {NULL, k->warm_bytes[i] / 4u, 0, 0, 0u};
+        blank[i] = none;
+    }
+    const int64_t local = (int64_t)k->local;
+    const int64_t lo = (k->warm_lo + local - 1) / local * local;
+    int64_t hi = k->warm_hi - lo > (INT64_C(1) << 24) ? lo + (INT64_C(1) << 24) : k->warm_hi;
+    if (hi <= lo) {
+        return;
+    }
+    const uint64_t groups = (uint64_t)(hi - lo + local - 1) / (uint64_t)local;
+    pthread_mutex_lock(&zc_vk.lock);
+    ZcVkJob job;
+    memset(&job, 0, sizeof(job));
+    job.kernel = k;
+    job.args = blank;
+    job.lo = job.back = (uint64_t)lo;
+    job.hi = (uint64_t)hi;
+    job.pieces = 1;
+    job.piece_rows = groups * k->local;
+    job.blank = 1;
+    const uint64_t t0 = zc_vk_now();
+    if (zc_vk.state == 1 &&
+        (uint64_t)lo / k->local + groups <= zc_vk.props.limits.maxComputeWorkGroupCount[0] &&
+        zc_vk_submit_locked(k, blank, k->warm_push, &job) == 0) {
+        if (zc_vk_end(&job) == 0 && zc_vk_trace()) { /* unlocks */
+            fprintf(stderr, "zc-vk: setup: warm-up %lld rows in %llu us\n", (long long)(hi - lo),
+                    (unsigned long long)((zc_vk_now() - t0) / 1000u));
+        }
+        return;
+    }
+    pthread_mutex_unlock(&zc_vk.lock);
+}
+
 static inline void *zc_vk_setup(void *p) {
     ZcVkKernel *k = (ZcVkKernel *)p;
     const int ok = zc_vk_prepare(k);
@@ -1207,19 +1287,31 @@ static inline void *zc_vk_setup(void *p) {
         for (uint32_t i = 0; i < k->nargs; ++i) {
             (void)zc_vk_buffer_locked(k, i, k->warm_bytes[i]); /* a failure shows up at the send */
         }
+        int sized = k->nargs <= zc_vk.props.limits.maxPerStageDescriptorStorageBuffers;
+        for (uint32_t i = 0; i < k->nargs; ++i) {
+            sized = sized && k->cap[i] >= k->warm_bytes[i] &&
+                    k->warm_bytes[i] <= zc_vk.props.limits.maxStorageBufferRange;
+        }
         pthread_mutex_unlock(&zc_vk.lock);
+        if (sized) {
+            zc_vk_warm_up(k);
+        }
     }
     __atomic_store_n(&k->warm, ok ? 2 : -1, __ATOMIC_RELEASE);
     return NULL;
 }
 
-static inline void zc_vk_start_setup(ZcVkKernel *k, const ZcVkArg *args) {
+static inline void zc_vk_start_setup(ZcVkKernel *k, const ZcVkArg *args, const uint32_t *push, int64_t lo,
+                                     int64_t hi) {
     pthread_mutex_lock(&zc_vk_setup_lock);
     if (zc_vk_warm(k) == 0) {
         static int registered;
         for (uint32_t i = 0; i < k->nargs; ++i) {
             k->warm_bytes[i] = args[i].count * 4u;
         }
+        memcpy(k->warm_push, push, k->push_words * 4u);
+        k->warm_lo = lo;
+        k->warm_hi = hi;
         __atomic_store_n(&k->warm, 1, __ATOMIC_RELEASE);
         if (!registered) {
             registered = atexit(zc_vk_finish_setup) == 0;
@@ -1244,7 +1336,7 @@ static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi) {
     ZcVkHand hands[ZC_PAR_MAX_THREADS];
     const uint32_t nthreads = zc_vk_threads();
     const uint32_t started = hi - lo > rows.bite ? zc_vk_hands(&rows, nthreads - 1u, threads, hands) : 0u;
-    zc_vk_start_setup(l->k, l->args);
+    zc_vk_start_setup(l->k, l->args, l->push, lo, hi);
     int64_t first = hi;
     for (;;) {
         pthread_mutex_lock(&rows.lock);
@@ -1299,7 +1391,7 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
     ZcVkLoop loop = {k, args, push, cpu_fn, ctx, (uint64_t)zc_vk_env("ZC_VK_CHUNK", 262144), {0}};
     if (why == NULL && share == ZC_VK_AUTO && zc_vk_warm(k) != 2) {
         if (zc_vk_env("ZC_VK_WAIT", 0) != 0) {
-            zc_vk_start_setup(k, args);
+            zc_vk_start_setup(k, args, push, lo, hi);
             why = zc_vk_warm(k) == 2 ? NULL : "no usable Vulkan device";
         } else if (zc_vk_warm(k) == -1) {
             why = "no usable Vulkan device";
@@ -1407,6 +1499,42 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
     *transfer_ns = t->copy_in_ns + t->copy_out_ns + zc_vk.launch_ns;
     return true;
 #endif
+}
+
+/* A trial send, for a scheduler to time the device on rows the CPU is also
+ * doing. The inputs are copied before this returns; the host arrays are never
+ * written. */
+static inline uint64_t zc_vk_dev_try_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
+    ZcVkDevice *d = (ZcVkDevice *)ctx;
+    const uint64_t ticket = zc_vk_dev_submit(ctx, group, first, count);
+    if (ticket != 0) {
+        d->job.trial = 1;
+        d->job.same = 1;
+        if (zc_vk_trace()) {
+            fprintf(stderr, "zc-vk: trial send: vulkan [%llu, %llu)\n", (unsigned long long)first,
+                    (unsigned long long)(first + count));
+        }
+    }
+    return ticket;
+}
+
+/* Wait, read the results as `collect` would and compare them with what the host
+ * holds, then drop them. `*same` is false on any differing bit. */
+static inline bool zc_vk_dev_try_collect(void *ctx, uint64_t ticket, bool *same) {
+    ZcVkDevice *d = (ZcVkDevice *)ctx;
+    *same = true;
+    if (ticket == 0 || ticket != d->open) {
+        return false;
+    }
+    d->open = 0;
+    if (zc_vk_end(&d->job) != 0) {
+        return false;
+    }
+    *same = d->job.same != 0;
+    if (!*same) {
+        fprintf(stderr, "zc-vk: the Vulkan device computed different results on a trial\n");
+    }
+    return true;
 }
 
 #ifdef ZC_VK_AVAILABLE
