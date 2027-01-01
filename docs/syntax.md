@@ -635,6 +635,10 @@ ZC replaces heap-allocated OOP object graphs with four flat, contextual primitiv
 
 A `for` over a state may delete or move rows: each row present when the loop starts, and still in that state when reached, is visited once. After removing the current row, do not use it again.
 
+A `sum` or `count` view without `group_by` reads its table again at `sync` once more than a small share of its rows have changed, which is then cheaper than one delta per row; the answer is the same. This is off when the table is forked, restored or patched.
+
+A view computes what a loop over the rows would. Its expressions may use the row's columns, constants, operators, `as`, `?:`, struct fields and array elements; sums, minima, maxima and keys are integers. A `join` filters each side on its own (`where a.hp > 0 and b.level > 1`) and counts pairs. Anything else is refused (`E5404`). Writing inside a column (`row.pos.x = v`, `row.path[i] = v`), `.restore(s)` and `.apply_patch(p)` make the next `sync` read the tables again. A patch applies to the rows it was diffed from and to nothing else: restore its base first, or apply the patches before it in order. Otherwise `apply_patch` stops the program before writing anything, even if the values happen to be the same.
+
 A `min` view without `group_by` is also an index: `for t in NextDue.upto(now) { ... }` visits only the rows whose value is `<= now` (unordered; call `.sync()` first).
 
 ```zc
@@ -683,7 +687,7 @@ results do not change.
   situation once; the loop then runs over one row per situation, and the next calls
   do not look at the rows at all. A row read from elsewhere is read through its
   situation; a row written on its own moves to a new one. Spawning, deleting, moving
-  state, snapshot, restore, diff and fork first write the values back to the rows,
+  state, `.snapshot()`, `.restore()`, `.diff()` and `.fork()` first write the values back to the rows,
   and a grouping that did not serve enough loops is not retried right away.
 * **Results cached** (a loop or recursion in the body, or about 64 operations). A
   static cache `columns read -> columns written` serves identical rows across calls,
@@ -692,8 +696,13 @@ results do not change.
   the world), prints, calls C, or leaves a row with `break`. Rows are not left
   untouched when a view follows the state, when two phases of one wave use the table,
   or when a `par` block also runs table loops.
-* When every row differs there is nothing to share, and programs with such loops run
-  about 5 to 10% slower than with `--no-situations`.
+* When every row differs there is nothing to share: the loop gives up after a sample and
+  tries again less and less often, and the cost stays within measurement noise. It can
+  still reach 10% when the extra code stops gcc from inlining a phase into its caller.
+* The values held aside are ordinary memory of the program: `fork()` copies them with
+  the rest and `exec` drops them with the rest. Whatever leaves the process (printing, a
+  C call, shared memory, `zc_reload`) gets the value of the row. Only a tool that reads
+  the table's memory from outside, such as a debugger, can see older values.
 * Both use static memory. `--tiny` and `--ram-budget` keep plain loops; the cache also
   needs GCC/Clang atomics.
 * `--dump-situations` says which loops qualify and why the others do not.

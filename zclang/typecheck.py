@@ -577,6 +577,13 @@ _PURE_EXTERNS = frozenset(
 ) | frozenset(("memcpy", "memmove", "memset", "memcmp", "strlen"))
 
 
+def view_where_terms(expr: Expr) -> List[Expr]:
+    """The `and` terms of a view's `where`."""
+    if isinstance(expr, BinExpr) and expr.op in ("and", "&&"):
+        return view_where_terms(expr.left) + view_where_terms(expr.right)
+    return [expr]
+
+
 def _extern_capability(name: str) -> Optional[str]:
     """Capability a call to the C function `name` needs, or None for pure ones."""
     if name in _PURE_EXTERNS:
@@ -4828,6 +4835,94 @@ class TypeChecker:
             )
         self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="raw_slice")
         return self._record_expr(expr, expected)
+
+    def _refuse_unused_view_clauses(self, item: IncrementalViewDef) -> None:
+        """Refuse a clause the view's generated code would not run, so none is dropped in silence."""
+        bad: List[Tuple[str, Optional[Expr]]] = [("select", item.select_expr)]
+        why = "is not implemented"
+        if item.query_kind != "from":
+            bad.append(("group_by", item.group_by_expr))
+            why = f"is not implemented for a `{item.query_kind}` view"
+            if item.query_kind == "fixpoint":
+                bad.append(("where", item.where_expr))
+            if item.agg_op not in (None, "count"):
+                bad.append((item.agg_op, item.agg_expr))
+        for clause, expr in bad:
+            if expr is not None:
+                raise ZcError.single(
+                    code="E5404",
+                    message=f"incremental view `{item.name}`: `{clause}` {why}",
+                    span=expr.span,
+                )
+        if item.agg_op == "count" and item.agg_expr is not None:
+            raise ZcError.single(
+                code="E5404",
+                message=f"incremental view `{item.name}`: `count()` counts rows and takes no argument",
+                span=item.agg_expr.span,
+            )
+        if item.agg_op in ("min", "max") and item.group_by_expr is not None:
+            raise ZcError.single(
+                code="E5404",
+                message=f"incremental view `{item.name}`: `{item.agg_op}` with `group_by` is not implemented",
+                span=item.group_by_expr.span,
+            )
+
+    def _check_view_expr(
+        self, item: IncrementalViewDef, expr: Expr, cols: FrozenSet[str], rows: Set[str]
+    ) -> Set[str]:
+        """A view re-reads one row on each write of it: its expressions may use that
+        row's columns and constants, and run nothing else. Returns the rows named."""
+        used: Set[str] = set()
+
+        def walk(e: Expr) -> None:
+            if id(e) in self.ident_ctors:
+                ctor = self.ident_ctors[id(e)]
+                if not ctor.is_option:
+                    return
+            elif isinstance(e, LitExpr) and e.kind in ("int", "byte", "bool", "float"):
+                return
+            elif isinstance(e, IdentExpr):
+                if e.name in cols or e.name in self.consts:
+                    return
+            elif isinstance(e, FieldExpr):
+                if isinstance(e.target, IdentExpr) and e.target.name in rows:
+                    used.add(e.target.name)
+                    return
+                if isinstance(self.expr_types.get(id(e.target)), StructTy):
+                    walk(e.target)
+                    return
+            elif isinstance(e, IndexExpr):
+                if isinstance(self.expr_types.get(id(e.target)), FixedArrayTy):
+                    walk(e.target)
+                    walk(e.index)
+                    return
+            elif isinstance(e, UnaryExpr):
+                walk(e.operand)
+                return
+            elif isinstance(e, BinExpr):
+                walk(e.left)
+                walk(e.right)
+                return
+            elif isinstance(e, ChainedCmpExpr):
+                for operand in e.operands:
+                    walk(operand)
+                return
+            elif isinstance(e, CastExpr):
+                walk(e.expr)
+                return
+            elif isinstance(e, TernaryExpr):
+                walk(e.cond)
+                walk(e.then_expr)
+                walk(e.else_expr)
+                return
+            raise ZcError.single(
+                code="E5404",
+                message=f"incremental view `{item.name}`: a view expression may only use the row's columns, constants, operators, `as`, `?:`, struct fields and array elements",
+                span=e.span,
+            )
+
+        walk(expr)
+        return used
 
     def _check_expr(self, expr: Expr, expected: Type) -> Type:
         if is_error_type(expected):
@@ -11822,6 +11917,8 @@ class TypeChecker:
             grp_ty: Optional[Type] = None
             agg_val_ty: Optional[Type] = I64_TY
 
+            self._refuse_unused_view_clauses(item)
+
             if item.query_kind == "fixpoint":
                 if item.via_source is None:
                     raise ZcError.single(
@@ -11915,12 +12012,14 @@ class TypeChecker:
                     self._bind(r_alias, RowViewTy(jt.name, js.name), is_mut=False, mult=Mult.MANY, span=item.join_source.span, initialized=True)
                     if item.where_expr is not None:
                         self._check_expr(item.where_expr, BOOL_TY)
-                    if item.group_by_expr is not None:
-                        grp_ty = self._synth_expr(item.group_by_expr)
-                        if isinstance(item.group_by_expr, FieldExpr):
-                            grp_col = item.group_by_expr.field
-                    if item.agg_expr is not None:
-                        agg_val_ty = self._synth_expr(item.agg_expr)
+                        for term in view_where_terms(item.where_expr):
+                            used = self._check_view_expr(item, term, frozenset(), {l_alias, r_alias})
+                            if len(used) > 1:
+                                raise ZcError.single(
+                                    code="E5404",
+                                    message=f"incremental view `{item.name}`: a `join` filters each side on its own; this term reads both `{l_alias}` and `{r_alias}`",
+                                    span=term.span,
+                                )
                 finally:
                     self._pop_scope()
 
@@ -11953,6 +12052,23 @@ class TypeChecker:
                         agg_val_ty = self._synth_expr(item.agg_expr)
                     else:
                         agg_val_ty = I64_TY
+                    cols = frozenset(ci.name for ci in src_s.columns)
+                    rows = {item.source_alias} if item.source_alias is not None else set()
+                    for part in (item.where_expr, item.group_by_expr, item.agg_expr):
+                        if part is not None:
+                            self._check_view_expr(item, part, cols, rows)
+                    # A view adds its values and keys in an `i64`.
+                    for what, part, ty in (
+                        ("`group_by` key", item.group_by_expr, grp_ty),
+                        (f"`{item.agg_op}` value", item.agg_expr, agg_val_ty),
+                    ):
+                        if part is None or ty is None or is_int_type(ty) or (what.startswith("`group") and ty == BOOL_TY):
+                            continue
+                        raise ZcError.single(
+                            code="E5404",
+                            message=f"incremental view `{item.name}`: the {what} must be an integer, not `{ty.pretty()}`",
+                            span=part.span,
+                        )
                 finally:
                     self._pop_scope()
 

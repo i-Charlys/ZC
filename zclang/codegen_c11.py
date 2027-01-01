@@ -83,7 +83,7 @@ from zclang.ast import (
     WhileStmt,
     WildcardPat,
 )
-from zclang.column_plan import plan_loop as plan_columns, sole_writer_is_setter
+from zclang.column_plan import plan_loop as plan_columns, sole_writer_is_setter, takes_diffs
 from zclang.errors import SourceSpan, ZcError
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
@@ -94,6 +94,7 @@ from zclang.storage_coloring import (
     VarStorageDecision,
 )
 from zclang.typecheck import (
+    view_where_terms,
     _EXPLICIT_CAST_BUILTINS,
     _SIMD_LOAD_BUILTINS,
     _SIMD_PURE_BUILTINS,
@@ -842,15 +843,17 @@ class _C11Codegen:
                 break
         self._trap_assumes = trap_assumes
         # Per-situation loops (`zclang/situations.py`): the analyzer, and the loop being emitted.
+        analyzer = SituationAnalyzer(
+            {
+                f.name: f
+                for f in prog.items
+                if isinstance(f, FnDef) and f.extern_abi is None and f.impl_target is None
+            },
+            set(tc.consts),
+        )
+        self._purity = analyzer  # column loops may call what it finds pure
         self._situations = (
-            SituationAnalyzer(
-                {
-                    f.name: f
-                    for f in prog.items
-                    if isinstance(f, FnDef) and f.extern_abi is None and f.impl_target is None
-                },
-                set(tc.consts),
-            )
+            analyzer
             if situations
             else None
         )
@@ -882,6 +885,9 @@ class _C11Codegen:
         self._column_bounds_ok = self.uses_zc20_tables and sole_writer_is_setter(prog)
         self._column_ubs: Set[Tuple[str, int]] = set()
         self._direct_cols: Dict[Tuple[str, str], str] = {}
+        # (row, column) -> (pointer, mark each row as it is written)
+        self._direct_stores: Dict[Tuple[str, str], Tuple[str, bool]] = {}
+        self._takes_diffs = self.uses_zc20_tables and takes_diffs(prog)
         # Tables no situation holds for as long as the loop being emitted runs.
         self._raw_tables: Set[str] = set()
         self._col_bounded_idx: Set[int] = set()
@@ -3014,6 +3020,13 @@ class _C11Codegen:
             return f"FN_{ps}_R_{self._type_key(ty.return_type)}"
         return "UNK"
 
+    def _as_column(self, ty: Type, value: str) -> str:
+        """`value` converted to a column's C type. An array or a struct is a struct
+        in C, and ISO C has no cast from a struct to its own type."""
+        if isinstance(ty, (FixedArrayTy, StructTy)):
+            return f"({value})"
+        return f"({self._c_val_type(ty)})({value})"
+
     def _c_val_type(self, ty: Type) -> str:
         """C11 value type (replaces `unit`/`void` with `uint8_t` for fields/vars)."""
         if is_unit_or_void(ty):
@@ -3348,6 +3361,7 @@ class _C11Codegen:
             f"    bool is_scalar;\n"
             f"    uint32_t elem_size;\n"
             f"    ZcSpscChan *spsc;\n"
+            f"    ZcSpscSlotChan *fast;\n"
             f"    ZcMpscWfChan *mpsc;\n"
             f"    ZcPingPongPool *pool;\n"
             f"}} {cname};"
@@ -7884,6 +7898,49 @@ class _C11Codegen:
                 return vb.c_name
         return self._emit_expr(expr)
 
+    def _emit_slot_pipe(
+        self,
+        c_name: str,
+        ch_ty_c: str,
+        elem_c: str,
+        cap_const: Optional[int],
+        cap_expr: str,
+        use_static: bool,
+        pp_var: str,
+    ) -> None:
+        """A scalar SPSC pipe: each value sits beside its own mark (`ZcSpscSlotChan`)."""
+        obj = self._fresh_tmp("spsc")
+        size = None
+        if cap_const is not None:
+            slots = cap_const * (4 if cap_const <= 1024 else 1)  # ZC_SPSC_SLOT_STRIDE
+            size = slots * 16
+        if size is not None and (size < _STATIC_BUF_THRESHOLD or use_static):
+            buf = self._fresh_tmp("spsc_slots")
+            st_kw = "static " if (size >= _STATIC_BUF_THRESHOLD and use_static) else ""
+            self._emit_line(f"{st_kw}_Alignas(ZC_CACHELINE_ALIGN) ZcSpscSlot {buf}[{slots}u];")
+        else:
+            cur = self._fresh_tmp("spsc_cur")
+            buf = self._fresh_tmp("spsc_ptr")
+            bytes_c = (
+                f"(uint64_t){cap_expr} * ZC_SPSC_SLOT_STRIDE({cap_expr}) * (uint64_t)sizeof(ZcSpscSlot)"
+                " + (uint64_t)ZC_CACHELINE_ALIGN"
+            )
+            self._emit_line(f"ZcDpsCursor {cur} = {{0}};")
+            self._emit_line(
+                f"zc_rt_assert(zc_rstack_alloc_cursor(zc_env->rs, zc_env->cur_region, (uint32_t)zc_rt_align32_u64({bytes_c}), &{cur}) == ZC_RD_OK, \"spsc slots cur\");"
+            )
+            self._emit_line(
+                f"ZcSpscSlot *{buf} = (ZcSpscSlot *)(void *)((((uintptr_t)(zc_env->rs->buf + zc_env->rs->frames[{cur}.region].base_off + {cur}.start_off) + ZC_CACHELINE_ALIGN - 1u) & ~(uintptr_t)(ZC_CACHELINE_ALIGN - 1u)));"
+            )
+            self._cleanup_stack[-1].append(_ScopeCleanup(kind="chan_cursor", c_expr=cur))
+        st_kw = "static " if use_static else ""
+        self._emit_line(f"{st_kw}ZcSpscSlotChan {obj};")
+        self._emit_line(f"zc_rt_assert(zc_spsc_slot_init(&{obj}, {buf}, {cap_expr}) == ZC_CONC_OK, \"spsc_init\");")
+        self._emit_line(
+            f"{ch_ty_c} {c_name} = {{ .is_mpsc = false, .is_scalar = true, "
+            f".elem_size = (uint32_t)sizeof({elem_c}), .spsc = NULL, .fast = &{obj}, .mpsc = NULL, .pool = {pp_var} }};"
+        )
+
     def _emit_chan_let(
         self,
         bind: IdentBind,
@@ -7995,7 +8052,9 @@ class _C11Codegen:
                 self._cleanup_stack[-1].append(_ScopeCleanup(kind="chan_cursor", c_expr=pp_obj_cur))
                 pp_var = pp_obj_ptr
 
-        if not is_mpsc:
+        if not is_mpsc and is_scalar_fast:
+            self._emit_slot_pipe(c_name, ch_ty_c, elem_c, pow2_cap_const, pow2_cap_expr, use_static_chan, pp_var)
+        elif not is_mpsc:
             spsc_obj = self._fresh_tmp("spsc")
             if pow2_cap_const is not None and (pow2_cap_const * 8 < _STATIC_BUF_THRESHOLD or use_static_chan):
                 slots_buf = self._fresh_tmp("spsc_slots")
@@ -15133,20 +15192,23 @@ class _C11Codegen:
             return False
         return False
 
-    def _emit_lvalue(self, target: Expr) -> str:
+    def _emit_lvalue(self, target: Expr, *, read: bool = False) -> str:
+        """`target` as a C lvalue. Pass `read=True` when nothing is written through it:
+        a column of a row is otherwise marked as changed."""
         if isinstance(target, IdentExpr):
             vb = self._lookup_var(target.name)
             assert vb is not None
             return f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
         if isinstance(target, FieldExpr):
             rty = self.tc.type_of(target.target)
-            if isinstance(rty, RowViewTy) and isinstance(self.tc.type_of(target), FixedArrayTy):
+            if isinstance(rty, RowViewTy) and isinstance(self.tc.type_of(target), (FixedArrayTy, StructTy)):
                 rv = self._emit_expr(target.target)
                 cid = self._table_col_ids[(rty.table_name, rty.state_name, target.field)]
                 tm = _mangle_ident(rty.table_name)
-                return f"(*zc_tbl_{tm}_ref_col_{cid}(({rv}).tbl, ({rv}).state, ({rv}).dense_idx))"
+                how = "at" if read else "ref"
+                return f"(*zc_tbl_{tm}_{how}_col_{cid}(({rv}).tbl, ({rv}).state, ({rv}).dense_idx))"
             if isinstance(target.target, (IdentExpr, FieldExpr, IndexExpr)):
-                base = self._emit_lvalue(target.target)
+                base = self._emit_lvalue(target.target, read=read)
             else:
                 base = self._emit_expr(target.target)
             return f"({base}).{_mangle_ident(target.field)}"
@@ -15164,9 +15226,9 @@ class _C11Codegen:
                     assert vb is not None
                     data_expr = vb.c_name if vb.is_fixed_array_ptr else f"{vb.c_name}.data"
                 elif self._is_cimport_raw_array_field(target.target):
-                    data_expr = f"({self._emit_lvalue(target.target)})"
+                    data_expr = f"({self._emit_lvalue(target.target, read=read)})"
                 else:
-                    data_expr = f"({self._emit_lvalue(target.target)}).data"
+                    data_expr = f"({self._emit_lvalue(target.target, read=read)}).data"
                 return f"({data_expr})[(size_t)({idx_val})]"
         raise ZcError.single(
             code="E6001",
@@ -16073,7 +16135,7 @@ class _C11Codegen:
                     is_cimport_raw = True
                 elif self._is_direct_addressable_lvalue(expr.target):
                     # Zero-copy direct addressing on nested fixed arrays & struct fields
-                    data_expr = f"({self._emit_lvalue(expr.target)}).data"
+                    data_expr = f"({self._emit_lvalue(expr.target, read=True)}).data"
                 else:
                     tval = self._emit_expr(expr.target)
                     ttmp = self._fresh_tmp("fat")
@@ -17431,7 +17493,7 @@ class _C11Codegen:
                     )
                 elif self._param_is_const_ref(ct.name, p):
                     if self._is_direct_addressable_lvalue(a):
-                        emit_args.append(f"&({self._emit_lvalue(a)})")
+                        emit_args.append(f"&({self._emit_lvalue(a, read=True)})")
                     else:
                         cr_tmp = self._fresh_tmp("cref")
                         cr_val = self._emit_expr(a)
@@ -17543,7 +17605,7 @@ class _C11Codegen:
             elif self._is_cimport_raw_array_field(arr_expr):
                 data_expr = f"({self._emit_lvalue(arr_expr)})"
             elif self._is_direct_addressable_lvalue(arr_expr):
-                data_expr = f"({self._emit_lvalue(arr_expr)}).data"
+                data_expr = f"({self._emit_lvalue(arr_expr, read=True)}).data"
             else:
                 tval = self._emit_expr(arr_expr)
                 ttmp = self._fresh_tmp("fat")
@@ -18930,10 +18992,10 @@ class _C11Codegen:
                 self._emit_line(f"uint64_t {wtmp} = 0u; memcpy(&{wtmp}, &{vtmp}, sizeof({vtmp}));")
                 if not ch_vb.is_chan_mpsc:
                     if bname == "send":
-                        self._emit_line(f"zc_rt_spsc_send_u64(({ch_ref})->spsc, {wtmp});")
+                        self._emit_line(f"zc_rt_slot_send_u64(({ch_ref})->fast, {wtmp});")
                         return "0u"
                     ok = self._fresh_tmp("ok")
-                    self._emit_line(f"bool {ok} = zc_rt_spsc_try_send_u64(({ch_ref})->spsc, {wtmp});")
+                    self._emit_line(f"bool {ok} = zc_rt_slot_try_send_u64(({ch_ref})->fast, {wtmp});")
                     return ok
                 else:
                     assert pid_expr is not None
@@ -18983,12 +19045,12 @@ class _C11Codegen:
                 wtmp = self._fresh_tmp("rw")
                 if not ch_vb.is_chan_mpsc:
                     if bname == "recv":
-                        self._emit_line(f"uint64_t {wtmp} = zc_rt_spsc_recv_u64(({ch_ref})->spsc);")
+                        self._emit_line(f"uint64_t {wtmp} = zc_rt_slot_recv_u64(({ch_ref})->fast);")
                         self._emit_line(f"{elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
                         self._emit_line(f"{out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
                     else:
                         self._emit_line(f"uint64_t {wtmp} = 0u;")
-                        self._emit_line(f"if (zc_rt_spsc_try_recv_u64(({ch_ref})->spsc, &{wtmp})) {{")
+                        self._emit_line(f"if (zc_rt_slot_try_recv_u64(({ch_ref})->fast, &{wtmp})) {{")
                         self._emit_line(f"    {elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
                         self._emit_line(f"    {out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
                         self._emit_line("}")
@@ -19851,6 +19913,12 @@ class _C11Codegen:
             "} ZcParCgPool;",
             "static ZcParCgPool g_zc_par_cg_pool;",
             "static pthread_once_t g_zc_par_once = PTHREAD_ONCE_INIT;",
+            "/* `fork` copies the pool but none of its threads: the child starts its own. */",
+            "static ZC_RT_UNUSED void zc_par_pool_forked(void) {",
+            "    static const pthread_once_t fresh = PTHREAD_ONCE_INIT;",
+            "    memset(&g_zc_par_cg_pool, 0, sizeof(g_zc_par_cg_pool));",
+            "    memcpy(&g_zc_par_once, &fresh, sizeof(g_zc_par_once));",
+            "}",
             "static ZC_RT_UNUSED inline void zc_par_run_dynamic_tiles(ZcParCgPool *p, uint32_t tid) {",
             "    uint32_t ntiles = p->num_tiles;",
             "    uint64_t q = p->dyn_total / (uint64_t)ntiles;",
@@ -19908,6 +19976,8 @@ class _C11Codegen:
             "}",
             "static ZC_RT_UNUSED void zc_par_pool_init_once(void) {",
             "    ZcParCgPool *p = &g_zc_par_cg_pool;",
+            "    static bool hooked;  /* a child inherits the hook with the rest */",
+            "    if (!hooked) { hooked = pthread_atfork(NULL, NULL, zc_par_pool_forked) == 0; }",
             "    atomic_init(&p->gen, 0u);",
             "    atomic_init(&p->done_count, 0u);",
             "    atomic_init(&p->busy, 0u);",
@@ -22254,69 +22324,128 @@ class _C11Codegen:
             poff = self._zc20_align_up(poff, 8) + 256
             self._table_patch_bytes[tname] = poff
 
-    def _emit_dbsp_row_expr_c(
+    def _emit_view_row_fn(
         self,
-        expr: Expr,
+        defs: List[str],
+        name: str,
+        exprs: Sequence[Expr],
         tname: str,
         sname: str,
         alias: Optional[str],
-        tbl_c: str,
-        st_id: int,
-        di_c: str,
+        role: str,
     ) -> str:
-        """Render a DBSP `where`/`group_by`/`agg` expression reading columns from `(tbl_c, st_id, di_c)`."""
-        tinfo = self.tc.tables[tname]
-        sinfo = tinfo.state_map[sname]
+        """Define `name(row)` for a view's `where` (every expr), `key` or `value` (one),
+        lowered like any other code: a view computes what a loop over the rows would.
+        Returns the call, with `tbl` and `di` as the row."""
+        sinfo = self.tc.tables[tname].state_map[sname]
         tm = _mangle_ident(tname)
+        idents: Set[str] = set()
+        rows: Set[str] = set()
+        for expr in exprs:
+            for node in _walk_nodes(expr):
+                if isinstance(node, FieldExpr) and isinstance(node.target, IdentExpr):
+                    if node.target.name in (alias, tname):
+                        rows.add(node.target.name)
+                        continue
+                if isinstance(node, IdentExpr):
+                    idents.add(node.name)
+        saved = (
+            self._scopes, self._stmts, self._indent, self._cleanup_stack, self._c_names_in_fn,
+            self._guard_state, self._hoisted_arrays, self._hoisted_soa_fields,
+            self._loop_var_ranges, self._mutated_c_names_stack, self._loop_frames,
+            self._block_frames, self._last_line_directive, self._cur_fn,
+        )
+        self._scopes, self._stmts, self._indent, self._cleanup_stack = [{}], [], 1, [[]]
+        self._c_names_in_fn = set()
+        self._guard_state = _GuardState()
+        self._hoisted_arrays, self._hoisted_soa_fields, self._loop_var_ranges = {}, {}, {}
+        self._mutated_c_names_stack, self._loop_frames, self._block_frames = [], [], []
+        self._last_line_directive, self._cur_fn = None, None
+        try:
+            params = ["const ZcStateTable *tbl", "uint32_t di"]
+            args = ["tbl", "di"]
+            for col in sinfo.columns:
+                if col.name not in idents:
+                    continue
+                c_name = self._fresh_c_var(col.name)
+                params.append(f"{self._c_val_type(col.ty)} {c_name}")
+                cid = self._table_col_ids[(tname, sname, col.name)]
+                args.append(f"zc_tbl_{tm}_get_col_{cid}(tbl, {sinfo.state_id}u, di)")
+                self._bind_var(_VarBinding(zc_name=col.name, c_name=c_name, ty=col.ty, mult=Mult.MANY, storage=None))
+            for row in sorted(rows):
+                c_name = self._fresh_c_var(row)
+                self._emit_line(f"ZcRowView {c_name} = {{ (ZcStateTable *)(uintptr_t)tbl, {sinfo.state_id}u, di }};")
+                self._bind_var(
+                    _VarBinding(zc_name=row, c_name=c_name, ty=RowViewTy(tname, sname, False), mult=Mult.MANY, storage=None)
+                )
+            if role == "where":
+                ret = "bool"
+                for expr in exprs:
+                    cond = self._emit_expr(expr)
+                    self._emit_line(f"if (!({cond})) {{ return false; }}")
+                self._emit_line("return true;")
+            else:
+                ret = "int64_t"
+                value = self._emit_expr(exprs[0])
+                ty = self.tc.type_of(exprs[0])
+                if role == "value" and isinstance(ty, PrimTy) and ty.name in ("u64", "usize"):
+                    self._emit_line(
+                        f"zc_rt_assert((uint64_t)({value}) <= (uint64_t)INT64_MAX, \"view value does not fit i64\");"
+                    )
+                self._emit_line(f"return (int64_t)({value});")
+            defs.append(f"static inline ZC_MAYBE_UNUSED {ret} {name}({', '.join(params)}) {{")
+            defs.append("    (void)tbl; (void)di;")
+            defs.extend(self._stmts)
+            defs.append("}")
+        finally:
+            (
+                self._scopes, self._stmts, self._indent, self._cleanup_stack, self._c_names_in_fn,
+                self._guard_state, self._hoisted_arrays, self._hoisted_soa_fields,
+                self._loop_var_ranges, self._mutated_c_names_stack, self._loop_frames,
+                self._block_frames, self._last_line_directive, self._cur_fn,
+            ) = saved
+        return f"{name}({', '.join(args)})"
 
-        def _rec(e: Expr) -> str:
-            if isinstance(e, LitExpr):
-                if e.kind == "bool":
-                    return "true" if e.value else "false"
-                if e.kind == "int":
-                    return f"INT64_C({e.value})"
-                if e.kind == "float":
-                    return f"{e.value}"
-                return "0"
-            if isinstance(e, IdentExpr):
-                if e.name in sinfo.col_map:
-                    cid = self._table_col_ids[(tname, sname, e.name)]
-                    return f"zc_tbl_{tm}_get_col_{cid}({tbl_c}, {st_id}u, {di_c})"
-                if e.name in self.tc.consts and self.tc.consts[e.name].const_int is not None:
-                    return f"INT64_C({self.tc.consts[e.name].const_int})"
-                return "0"
-            if isinstance(e, FieldExpr):
-                if isinstance(e.target, IdentExpr) and (
-                    alias is not None and e.target.name == alias or e.target.name == tname
-                ):
-                    cid = self._table_col_ids[(tname, sname, e.field)]
-                    return f"zc_tbl_{tm}_get_col_{cid}({tbl_c}, {st_id}u, {di_c})"
-                return "0"
-            if isinstance(e, UnaryExpr):
-                sub = _rec(e.operand)
-                if e.op == "!":
-                    return f"(!({sub}))"
-                return f"({e.op}({sub}))"
-            if isinstance(e, BinExpr):
-                l = _rec(e.left)
-                r = _rec(e.right)
-                op_map = {"and": "&&", "or": "||"}
-                cop = op_map.get(e.op, e.op)
-                return f"(({l}) {cop} ({r}))"
-            if isinstance(e, ChainedCmpExpr):
-                parts: List[str] = []
-                vals = [_rec(opd) for opd in e.operands]
-                for i, op in enumerate(e.ops):
-                    parts.append(f"(({vals[i]}) {op} ({vals[i + 1]}))")
-                return "(" + " && ".join(parts) + ")"
-            if isinstance(e, CastExpr):
-                cty = self._c_val_type(self.tc.type_of(e))
-                return f"(({cty})({_rec(e.expr)}))"
-            if isinstance(e, TernaryExpr):
-                return f"(({_rec(e.cond)}) ? ({_rec(e.then_expr)}) : ({_rec(e.else_expr)}))"
-            return "0"
+    def _view_tables(self, tname: str) -> List[Any]:
+        """The views fed by rows of `tname`."""
+        return [
+            v for v in self.tc.incremental_views.values()
+            if tname in (v.source_table, v.join_table, v.via_table)
+        ]
 
-        return _rec(expr)
+    def _view_reads(self, view: Any, col: str) -> bool:
+        """False when writing column `col` cannot change what `view` holds."""
+        if view.query_kind == "fixpoint":
+            return True  # it reads columns it does not name
+        names: Set[str] = {c for c in (view.on_left_col, view.on_right_col) if c}
+        for node in _walk_nodes(view.ast_node):
+            if isinstance(node, IdentExpr):
+                names.add(node.name)
+            elif isinstance(node, FieldExpr):
+                names.add(node.field)
+        return col in names
+
+    def _view_due_lines(self, tname: str, views: Sequence[Any]) -> List[str]:
+        """Mark `views` to be rebuilt by their next `sync`, when `tbl` is `tname` itself."""
+        if not views:
+            return []
+        marks = " ".join(f"zc_view_{_mangle_ident(v.name)}_due = true;" for v in views)
+        return [f"    if (tbl == &zc_tbl_{_mangle_ident(tname)}) {{ {marks} }}"]
+
+    def _emit_view_rebuild(self, defs: List[str], vm: str, feeds: Sequence[Tuple[str, str]], also: str = "") -> None:
+        """`rebuild`: start the view over from the rows now in its tables. Needed when
+        they changed without telling it row by row."""
+        defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_rebuild(void) {{")
+        defs.append(f"    zc_view_{vm}_init();")
+        defs.append(f"    zc_view_{vm}_due = false;{also}")
+        for tname, sname in dict.fromkeys(feeds):
+            tm = _mangle_ident(tname)
+            st_id = self.tc.tables[tname].state_map[sname].state_id
+            defs.append(f"    for (uint32_t di = 0u; di < zc_tbl_{tm}.states[{st_id}u].count; ++di) {{")
+            defs.append(f"        uint32_t slot = zc_table_dense_handle(&zc_tbl_{tm}, {st_id}u, di).slot;")
+            defs.append(f"        zc_view_{vm}_on_{tm}_{_mangle_ident(sname)}(&zc_tbl_{tm}, di, slot, 1);")
+            defs.append("    }")
+        defs.append("}")
 
     def _emit_zc20_definitions(self) -> None:
         defs = self._zc20_defs
@@ -22340,6 +22469,9 @@ class _C11Codegen:
         subs_map: Dict[Tuple[str, str], Tuple[str, ...]] = (
             self._dbsp_report.subscribers if self._dbsp_report is not None else {}
         )
+
+        for vname in self.tc.incremental_views:
+            defs.append(f"static ZC_MAYBE_UNUSED bool zc_view_{_mangle_ident(vname)}_due = false;")
 
         # Forward declarations of table notify helpers so views & tables can reference each other cleanly
         for tname, tinfo in self.tc.tables.items():
@@ -22376,7 +22508,7 @@ class _C11Codegen:
                 defs.append(f"    {c_ty} v;")
                 defs.append("    memset(&v, 0, sizeof(v));")
                 defs.append(
-                    f"    (void)zc_table_get_dense_col(tbl, st, {cid}u, di, &v);"
+                    f"    (void)zc_table_get_dense_sized(tbl, st, {cid}u, di, &v, sizeof(v));"
                 )
                 defs.append("    return v;")
                 defs.append("}")
@@ -22395,13 +22527,13 @@ class _C11Codegen:
                     )
                     defs.append(f"    {c_ty} v;")
                     defs.append("    memset(&v, 0, sizeof(v));")
-                    defs.append(f"    (void)zc_table_get_dense_raw(tbl, st, {cid}u, di, &v);")
+                    defs.append(f"    (void)zc_table_get_raw_sized(tbl, st, {cid}u, di, &v, sizeof(v));")
                     defs.append("    return v;")
                     defs.append("}")
                     defs.append(
                         f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_raw_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
                     )
-                    defs.append(f"    (void)zc_table_set_dense_raw(tbl, st, {cid}u, di, &v);")
+                    defs.append(f"    (void)zc_table_set_raw_sized(tbl, st, {cid}u, di, &v, sizeof(v));")
                     defs.append("}")
                 tracked = (tname, cid) in self._column_ubs
                 if tracked:
@@ -22409,22 +22541,36 @@ class _C11Codegen:
                     # only move, restore or patch values that came through here.
                     defs.append(f"static {c_ty} zc_tbl_{tm}_ub_{cid};")
                 defs.append(
+                    f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_store_col_{cid}(uint8_t *col, uint32_t di, {c_ty} v) {{"
+                )
+                if tracked:
+                    defs.append(f"    if (v > zc_tbl_{tm}_ub_{cid}) {{ zc_tbl_{tm}_ub_{cid} = v; }}")
+                defs.append("    memcpy(col + (size_t)di * sizeof(v), &v, sizeof(v));")
+                defs.append("}")
+                defs.append(
                     f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
                 )
                 if tracked:
                     defs.append(f"    if (v > zc_tbl_{tm}_ub_{cid}) {{ zc_tbl_{tm}_ub_{cid} = v; }}")
                 defs.append(
-                    f"    (void)zc_table_set_dense_col(tbl, st, {cid}u, di, &v);"
+                    f"    (void)zc_table_set_dense_sized(tbl, st, {cid}u, di, &v, sizeof(v));"
                 )
                 defs.append("}")
-                if isinstance(cty, FixedArrayTy):
-                    # Element access to an array column, without copying the array.
+                if isinstance(cty, (FixedArrayTy, StructTy)):
+                    # Element or field access in a column, without copying the value.
                     # The caller may write through it: mark first, or a diff misses it.
                     defs.append(
                         f"static inline ZC_MAYBE_UNUSED {c_ty} *zc_tbl_{tm}_ref_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
                     )
                     defs.append(f"    zc_table_mark_dirty(tbl, st, {cid}u, di);")
+                    defs.extend(self._view_due_lines(tname, [v for v in self._view_tables(tname) if self._view_reads(v, _cname)]))
                     defs.append(f"    return ({c_ty} *)(void *)(zc_table_col_bytes_ptr(tbl, st, {cid}u) + (size_t)di * sizeof({c_ty}));")
+                    defs.append("}")
+                    # The same, to read only: nothing is marked as changed.
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED const {c_ty} *zc_tbl_{tm}_at_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                    )
+                    defs.append(f"    return (const {c_ty} *)(const void *)(zc_table_col_bytes_cptr(tbl, st, {cid}u) + (size_t)di * sizeof({c_ty}));")
                     defs.append("}")
             defs.append("")
 
@@ -22455,6 +22601,7 @@ class _C11Codegen:
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED void zc_tbl_{tm}_restore(ZcStateTable *tbl, const ZcTableSnapshot *snap) {{")
             defs.append("    zc_rt_assert(zc_table_restore(tbl, snap) == ZC_TABLE_OK, \"table restore\");")
+            defs.extend(self._view_due_lines(tname, self._view_tables(tname)))
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED ZcTablePatch *zc_tbl_{tm}_diff(const ZcStateTable *tbl, const ZcTableSnapshot *base) {{")
             defs.append(f"    uint32_t idx = zc_tbl_{tm}_patch_next++ & 7u;")
@@ -22467,7 +22614,10 @@ class _C11Codegen:
             defs.append(f"    return &zc_tbl_{tm}_patches[idx];")
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED void zc_tbl_{tm}_apply_patch(ZcStateTable *tbl, const ZcTablePatch *patch) {{")
-            defs.append("    zc_rt_assert(zc_table_apply_patch(tbl, patch) == ZC_TABLE_OK, \"apply patch\");")
+            defs.append("    int rc = zc_table_apply_patch(tbl, patch);")
+            defs.append("    zc_rt_assert(rc != ZC_TABLE_ERR_WRONG_BASE, \"apply_patch: these are not the rows the patch was diffed from; restore its base first\");")
+            defs.append("    zc_rt_assert(rc == ZC_TABLE_OK, \"apply patch\");")
+            defs.extend(self._view_due_lines(tname, self._view_tables(tname)))
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED ZcStateTable *zc_tbl_{tm}_fork(const ZcStateTable *src) {{")
             defs.append(f"    uint32_t idx = zc_tbl_{tm}_fork_next++ & 3u;")
@@ -22543,6 +22693,8 @@ class _C11Codegen:
         src_s = src_t.state_map[vinfo.source_state]
         cap = max(64, _next_pow2(src_t.capacity * 2))
         pend_cap = max(256, src_t.capacity * 8)
+        if vp.algebraic_class == "linear" and vdef.group_by_expr is None:
+            cap = 64  # one group, whatever the table holds
 
         if vp.algebraic_class == "linear":
             defs.append(f"/* DBSP Linear View `{vp.view_name}`: {vp.formula} */")
@@ -22558,27 +22710,36 @@ class _C11Codegen:
             defs.append("}")
             tm = _mangle_ident(vinfo.source_table)
             sm = _mangle_ident(vinfo.source_state)
+            # One total over one table: past a few changed rows, reading them all
+            # again is cheaper than one delta each, so `sync` does that instead.
+            rescan = vdef.group_by_expr is None and not self._table_rewinds(vinfo.source_table)
+            if rescan:
+                defs.append(f"static bool zc_view_{vm}_stale = false;")
+            row = (vinfo.source_table, vinfo.source_state, vinfo.source_alias)
+            cond_c = gk_c = val_c = ""
+            if vdef.where_expr is not None:
+                cond_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_where", view_where_terms(vdef.where_expr), *row, "where")
+            gk_c = "INT64_C(0)"
+            if vdef.group_by_expr is not None:
+                gk_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_key", [vdef.group_by_expr], *row, "key")
+            val_c = "INT64_C(1)"
+            if vinfo.agg_op == "sum" and vdef.agg_expr is not None:
+                val_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_value", [vdef.agg_expr], *row, "value")
             defs.append(
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm}_{sm}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
             defs.append("    (void)slot;")
-            if vdef.where_expr is not None:
-                cond_c = self._emit_dbsp_row_expr_c(
-                    vdef.where_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            if rescan:
+                defs.append(f"    if (zc_view_{vm}_stale) {{ return; }}")
+                defs.append(
+                    f"    if (ZC_RT_UNLIKELY(zc_view_{vm}_pending_len >= 64u + tbl->states[{src_s.state_id}u].count / 16u) && tbl == &zc_tbl_{tm}) {{"
                 )
-                defs.append(f"    if (!({cond_c})) {{ return; }}")
-            if vdef.group_by_expr is not None:
-                gk_c = self._emit_dbsp_row_expr_c(
-                    vdef.group_by_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-                )
-            else:
-                gk_c = "INT64_C(0)"
-            if vinfo.agg_op == "sum" and vdef.agg_expr is not None:
-                val_c = self._emit_dbsp_row_expr_c(
-                    vdef.agg_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-                )
-            else:
-                val_c = "INT64_C(1)"
+                defs.append(f"        zc_view_{vm}_stale = true;")
+                defs.append("        return;")
+                defs.append("    }")
+            if cond_c:
+                defs.append(f"    if (!{cond_c}) {{ return; }}")
             self._dbsp_room(defs, f"zc_view_{vm}_pending", pend_cap, 16, "dbsp pending overflow")
             defs.append(f"    ZcDbspGroupDelta *d = &zc_view_{vm}_pending[zc_view_{vm}_pending_len++];")
             defs.append(f"    d->group_key = (uint64_t)(int64_t)({gk_c});")
@@ -22586,7 +22747,36 @@ class _C11Codegen:
             defs.append("    d->weight = weight;")
             defs.append("    d->pad = 0u;")
             defs.append("}")
+            self._emit_view_rebuild(
+                defs, vm, [(vinfo.source_table, vinfo.source_state)], f" zc_view_{vm}_stale = false;" if rescan else ""
+            )
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
+            if rescan:
+                defs.append(f"    if (zc_view_{vm}_stale) {{")
+                defs.append(f"        const ZcStateTable *tbl = &zc_tbl_{tm};")
+                defs.append("        int64_t sum = 0;")
+                defs.append("        int64_t rows = 0;")
+                # Straight from the columns: the checked getter costs several times more.
+                body = []
+                if cond_c:
+                    body.append(f"            if (!{cond_c}) {{ continue; }}")
+                body.append(f"            zc_rt_assert(zc_dbsp_add_i64_checked(sum, (int64_t)({val_c}), &sum), \"dbsp sum overflow\");")
+                for cid in range(len(self._table_unified_cols[vinfo.source_table])):
+                    call = f"zc_tbl_{tm}_get_col_{cid}(tbl, {src_s.state_id}u, di)"
+                    if any(call in line for line in body):
+                        defs.append(f"        const uint8_t *c{cid} = zc_table_col_bytes_cptr(tbl, {src_s.state_id}u, {cid}u);")
+                        body = [line.replace(call, f"zc_tbl_{tm}_load_col_{cid}(c{cid}, di)") for line in body]
+                defs.append(f"        for (uint32_t di = 0u; di < tbl->states[{src_s.state_id}u].count; ++di) {{")
+                defs.extend(body)
+                defs.append("            ++rows;")
+                defs.append("        }")
+                defs.append(f"        zc_dbsp_group_sum_set_only(&zc_view_{vm}_gs, UINT64_C(0), sum, rows);")
+                defs.append(f"        zc_view_{vm}_last_delta = (uint32_t)rows;")
+                defs.append(f"        zc_view_{vm}_pending_len = 0u;")
+                defs.append(f"        zc_view_{vm}_stale = false;")
+                defs.append("        return;")
+                defs.append("    }")
             defs.append(f"    uint32_t n = zc_view_{vm}_pending_len;")
             defs.append(f"    zc_rt_assert(zc_dbsp_group_sum_step(&zc_view_{vm}_gs, zc_view_{vm}_pending, n) == ZC_DBSP_OK, \"dbsp gs step\");")
             defs.append(f"    zc_view_{vm}_last_delta = n;")
@@ -22626,18 +22816,18 @@ class _C11Codegen:
             defs.append("}")
             tm = _mangle_ident(vinfo.source_table)
             sm = _mangle_ident(vinfo.source_state)
+            row = (vinfo.source_table, vinfo.source_state, vinfo.source_alias)
+            cond_c = ""
+            if vdef.where_expr is not None:
+                cond_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_where", view_where_terms(vdef.where_expr), *row, "where")
+            assert vdef.agg_expr is not None
+            val_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_value", [vdef.agg_expr], *row, "value")
             defs.append(
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm}_{sm}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
-            if vdef.where_expr is not None:
-                cond_c = self._emit_dbsp_row_expr_c(
-                    vdef.where_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-                )
-                defs.append(f"    if (!({cond_c})) {{ return; }}")
-            assert vdef.agg_expr is not None
-            val_c = self._emit_dbsp_row_expr_c(
-                vdef.agg_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-            )
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            if cond_c:
+                defs.append(f"    if (!{cond_c}) {{ return; }}")
             self._dbsp_room(defs, f"zc_view_{vm}_pending", pend_cap, 16, "dbsp pending overflow")
             defs.append(f"    ZcDbspGroupDelta *d = &zc_view_{vm}_pending[zc_view_{vm}_pending_len++];")
             defs.append("    d->group_key = (uint64_t)slot;")
@@ -22645,7 +22835,9 @@ class _C11Codegen:
             defs.append("    d->weight = weight;")
             defs.append("    d->pad = 0u;")
             defs.append("}")
+            self._emit_view_rebuild(defs, vm, [(vinfo.source_table, vinfo.source_state)])
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
             defs.append(f"    uint32_t n = zc_view_{vm}_pending_len;")
             defs.append("    for (uint32_t i = 0u; i < n; ++i) {")
             defs.append(f"        ZcDbspGroupDelta *d = &zc_view_{vm}_pending[i];")
@@ -22730,27 +22922,47 @@ class _C11Codegen:
             cid_b = self._table_col_ids[(vinfo.join_table, vinfo.join_state, vinfo.on_right_col)]
             same_src = (vinfo.source_table == vinfo.join_table and vinfo.source_state == vinfo.join_state)
 
+            # Each term of `where` reads one side: it filters that side's rows.
+            alias_a = vinfo.source_alias or vinfo.source_table
+            alias_b = vinfo.join_alias or vinfo.join_table
+            terms_a: List[Expr] = []
+            terms_b: List[Expr] = []
+            for term in view_where_terms(vdef.where_expr) if vdef.where_expr is not None else []:
+                reads_b = any(isinstance(n, IdentExpr) and n.name == alias_b for n in _walk_nodes(term))
+                (terms_b if reads_b else terms_a).append(term)
+            keep_a = keep_b = "true"
+            if terms_a:
+                keep_a = self._emit_view_row_fn(defs, f"zc_view_{vm}_where_a", terms_a, vinfo.source_table, vinfo.source_state, alias_a, "where")
+            if terms_b:
+                keep_b = self._emit_view_row_fn(defs, f"zc_view_{vm}_where_b", terms_b, vinfo.join_table, vinfo.join_state, alias_b, "where")
+
             defs.append(
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_a}_{sm_a}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            defs.append(f"    if ({keep_a}) {{")
             defs.append(
                 f"    int64_t jk_a = (int64_t)zc_tbl_{tm_a}_get_col_{cid_a}(tbl, {src_s.state_id}u, di);"
             )
             self._dbsp_room(defs, f"zc_view_{vm}_pend_a", pend_a_cap, 16, "join pend_a overflow")
             defs.append(f"    ZcDbspJoinTuple *ta = &zc_view_{vm}_pend_a[zc_view_{vm}_pend_a_len++];")
             defs.append("    ta->join_key = (uint64_t)jk_a; ta->row_id = (uint64_t)slot; ta->weight = weight;")
+            defs.append("    }")
             if same_src:
+                defs.append(f"    if ({keep_b}) {{")
                 defs.append(
                     f"    int64_t jk_b = (int64_t)zc_tbl_{tm_b}_get_col_{cid_b}(tbl, {js.state_id}u, di);"
                 )
                 self._dbsp_room(defs, f"zc_view_{vm}_pend_b", pend_b_cap, 16, "join pend_b overflow")
                 defs.append(f"    ZcDbspJoinTuple *tb = &zc_view_{vm}_pend_b[zc_view_{vm}_pend_b_len++];")
                 defs.append("    tb->join_key = (uint64_t)jk_b; tb->row_id = (uint64_t)slot; tb->weight = weight;")
+                defs.append("    }")
             defs.append("}")
             if not same_src:
                 defs.append(
                     f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_b}_{sm_b}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
                 )
+                defs.append(f"    if (zc_view_{vm}_due || !{keep_b}) {{ return; }}")
                 defs.append(
                     f"    int64_t jk_b = (int64_t)zc_tbl_{tm_b}_get_col_{cid_b}(tbl, {js.state_id}u, di);"
                 )
@@ -22759,7 +22971,10 @@ class _C11Codegen:
                 defs.append("    tb->join_key = (uint64_t)jk_b; tb->row_id = (uint64_t)slot; tb->weight = weight;")
                 defs.append("}")
 
+            feeds = [(vinfo.source_table, vinfo.source_state), (vinfo.join_table, vinfo.join_state)]
+            self._emit_view_rebuild(defs, vm, feeds)
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
             defs.append(f"    uint32_t na = zc_view_{vm}_pend_a_len;")
             defs.append(f"    uint32_t nb = zc_view_{vm}_pend_b_len;")
             defs.append(
@@ -22840,7 +23055,10 @@ class _C11Codegen:
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_s}_{sm_s}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
             defs.append("    (void)slot;")
-            defs.append(f"    uint32_t nd = (uint32_t)zc_tbl_{tm_s}_get_col_{seed_cid}(tbl, {src_s.state_id}u, di);")
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            defs.append(f"    int64_t nd_wide = (int64_t)zc_tbl_{tm_s}_get_col_{seed_cid}(tbl, {src_s.state_id}u, di);")
+            defs.append(f"    zc_rt_assert(nd_wide >= 0 && nd_wide < INT64_C({num_nodes}), \"reach node id out of range\");")
+            defs.append("    uint32_t nd = (uint32_t)nd_wide;")
             self._dbsp_room(defs, f"zc_view_{vm}_pend_roots", p_r_cap, 4, "reach roots overflow")
             defs.append(f"    zc_view_{vm}_pend_roots[zc_view_{vm}_pend_roots_len].node = nd;")
             defs.append(f"    zc_view_{vm}_pend_roots[zc_view_{vm}_pend_roots_len].weight = weight;")
@@ -22855,8 +23073,12 @@ class _C11Codegen:
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_e}_{sm_e}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
             defs.append("    (void)slot;")
-            defs.append(f"    uint32_t u = (uint32_t)zc_tbl_{tm_e}_get_col_{e0_cid}(tbl, {vs.state_id}u, di);")
-            defs.append(f"    uint32_t v = (uint32_t)zc_tbl_{tm_e}_get_col_{e1_cid}(tbl, {vs.state_id}u, di);")
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            defs.append(f"    int64_t u_wide = (int64_t)zc_tbl_{tm_e}_get_col_{e0_cid}(tbl, {vs.state_id}u, di);")
+            defs.append(f"    int64_t v_wide = (int64_t)zc_tbl_{tm_e}_get_col_{e1_cid}(tbl, {vs.state_id}u, di);")
+            defs.append(f"    zc_rt_assert(u_wide >= 0 && u_wide < INT64_C({num_nodes}) && v_wide >= 0 && v_wide < INT64_C({num_nodes}), \"reach node id out of range\");")
+            defs.append("    uint32_t u = (uint32_t)u_wide;")
+            defs.append("    uint32_t v = (uint32_t)v_wide;")
             self._dbsp_room(defs, f"zc_view_{vm}_pend_edges", p_e_cap, 8, "reach edges overflow")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].src = u;")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].dst = v;")
@@ -22864,7 +23086,10 @@ class _C11Codegen:
             defs.append(f"    zc_view_{vm}_pend_edges_len++;")
             defs.append("}")
 
+            feeds = [(vinfo.source_table, vinfo.source_state), (vinfo.via_table, vinfo.via_state)]
+            self._emit_view_rebuild(defs, vm, feeds)
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
             defs.append(f"    zc_zset_clear(&zc_view_{vm}_delta_z);")
             defs.append(f"    for (uint32_t i = 0u; i < zc_view_{vm}_pend_roots_len; ++i) {{")
             defs.append(f"        uint32_t nd = zc_view_{vm}_pend_roots[i].node;")
@@ -22904,6 +23129,58 @@ class _C11Codegen:
             defs.append("}")
             defs.append("")
 
+    # Call kinds that run no code able to reach a table behind the caller.
+    _PLAIN_CALLS = frozenset({
+        "builtin", "ctor", "struct_ctor", "flags_ctor", "flags_method", "option_some", "result_ok",
+        "result_err", "row_method", "view_method", "wire_encode", "wire_size", "wire_validate",
+    })
+
+    def _leaves_columns(self, node: object, table: str, seen: Set[str]) -> bool:
+        """After running `node`, are the cells of `table` still where a loop left them?
+
+        No if it can run a phase (rows may then be held by situation), move or
+        replace rows, or take a snapshot (dirty marks are cleared). Unknown calls say no.
+        """
+        if isinstance(node, (list, tuple)):
+            return all(self._leaves_columns(n, table, seen) for n in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return True
+        if isinstance(node, (RawBlockExpr, ClosureExpr, ParForStmt, ParReduceExpr, ParallelExpr)):
+            return False
+        named: Optional[str] = None  # a function this node runs, or hands to something that may
+        if isinstance(node, CallExpr):
+            ct = self.tc.call_targets.get(id(node))
+            if ct is None:
+                if not (isinstance(node.callee, IdentExpr) and self._purity.is_pure(node.callee.name)):
+                    return False
+            elif ct.kind == "fn":
+                named = ct.name
+                if named not in self.tc.fns:
+                    return False
+            elif ct.kind == "extern":
+                if self._exported_fns:
+                    return False  # C may call back into the program
+            elif ct.kind == "table_method":
+                op = ct.name.split(":")[0]
+                if ct.enum_name == table and op not in ("count", "get", "is_valid", "spawn"):
+                    return False
+            elif ct.kind == "method":
+                if not ct.name.startswith("swizzle"):
+                    return False
+            elif ct.kind not in self._PLAIN_CALLS:
+                return False
+        elif isinstance(node, IdentExpr) and node.name in self.tc.fns:
+            named = node.name
+        if named is not None and named not in seen:
+            if named.startswith(PHASE_FN_PREFIX):
+                return False
+            seen.add(named)
+            if not self._leaves_columns(self.tc.fns[named].ast_node.body, table, seen):
+                return False
+        return all(
+            self._leaves_columns(getattr(node, f.name), table, seen) for f in fields(node) if f.name != "span"
+        )
+
     def _may_remove_rows(self, node: object, seen: Set[str]) -> bool:
         """Can running `node` take a row out of a table state? Unknown calls say yes."""
         if isinstance(node, (list, tuple)):
@@ -22936,6 +23213,14 @@ class _C11Codegen:
                 granted = {arg.value for arg in attrs["caps"].args}
                 return sum(bit for cap, bit in (("net", 1), ("fs", 2), ("ffi", 4)) if cap in granted)
         return None
+
+    def _table_rewinds(self, tname: str) -> bool:
+        """Can rows of `tname` change without the views being told row by row, or
+        can a second instance of it tell them about rows of its own?"""
+        return any(
+            ct.kind == "table_method" and ct.enum_name == tname and ct.name in ("fork", "restore", "apply_patch")
+            for ct in self.tc.call_targets.values()
+        )
 
     def _views_may_read(self, tname: str, sname: str, col: str) -> bool:
         """False when no incremental view can change if `col` of `tname.sname` is written."""
@@ -23065,7 +23350,15 @@ class _C11Codegen:
         entry = self._guard_state.copy()
         fe = self.tc.for_each_info[id(stmt)]
         tm = _mangle_ident(fe.table_name)
-        plan = plan_columns(stmt, self.tc, self._column_bounds_ok and self._cert_sink is None)
+        plan = plan_columns(
+            stmt,
+            self.tc,
+            self._column_bounds_ok and self._cert_sink is None,
+            lambda n: self._lookup_var(n) is None and self._purity.is_pure(n),
+            lambda call: self._leaves_columns(call, fe.table_name, set()),
+        )
+        if plan is not None and self._may_remove_rows(stmt.body, set()):
+            plan = None
         tinfo = self.tc.tables[fe.table_name]
         sinfo = tinfo.state_map[fe.state_name]
         share, cache, lazy = self._plan_situations(stmt, fe, tinfo, sinfo)
@@ -23077,18 +23370,44 @@ class _C11Codegen:
         follow = (
             not (cache or lazy)
             and plan is not None
-            and bool(plan.direct)
             and self._may_be_left_lazy(fe, tinfo)
         )
+        # Columns this loop writes in place. A view is told of each write, and a loop
+        # up to a key visits a few rows only: both keep the setters.
+        stores: Tuple[str, ...] = ()
+        if plan is not None and fe.upto_view is None:
+            stores = tuple(
+                c for c in plan.stores if not self._views_may_read(fe.table_name, fe.state_name, c)
+            )
 
         def _loop(bounded: Set[int]) -> None:
             outer_direct = dict(self._direct_cols)
+            outer_stores = dict(self._direct_stores)
             outer_bounded = set(self._col_bounded_idx)
             if plan is not None:
                 sid = self.tc.tables[fe.table_name].state_map[fe.state_name].state_id
                 tbl_tmp = self._fresh_tmp("coltbl")
-                self._emit_line(f"const ZcStateTable *{tbl_tmp} = {self._emit_expr(stmt.iterable)};")
+                const = "" if stores else "const "
+                self._emit_line(f"{const}ZcStateTable *{tbl_tmp} = {self._emit_expr(stmt.iterable)};")
+                for col in stores:
+                    cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                    ptr = self._fresh_tmp("out")
+                    self._emit_line(f"uint8_t *{ptr} = zc_table_col_bytes_ptr({tbl_tmp}, {sid}u, {cid}u);")
+                    self._emit_line(f"(void){ptr};")
+                    # Marked here, once for all rows, unless a diff would then have to
+                    # look at rows that a condition left alone.
+                    each = self._takes_diffs and col not in plan.every_row
+                    if not each:
+                        self._emit_line(
+                            f"zc_table_mark_dirty_range({tbl_tmp}, {sid}u, {cid}u, {tbl_tmp}->states[{sid}u].count);"
+                        )
+                    self._direct_stores[(stmt.var, col)] = (ptr, each)
                 for col in plan.direct:
+                    # One pointer per column: the C compiler then sees that a
+                    # read and a write of it are the same cells.
+                    if (stmt.var, col) in self._direct_stores and col in stores:
+                        self._direct_cols[(stmt.var, col)] = self._direct_stores[(stmt.var, col)][0]
+                        continue
                     cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
                     ptr = self._fresh_tmp("col")
                     self._emit_line(
@@ -23099,6 +23418,7 @@ class _C11Codegen:
             self._col_bounded_idx |= bounded
             self._emit_for_each_stmt(stmt, start=start)
             self._direct_cols = outer_direct
+            self._direct_stores = outer_stores
             self._col_bounded_idx = outer_bounded
             self._guard_state = entry.copy()
 
@@ -23549,13 +23869,17 @@ class _C11Codegen:
         c_ty = self._c_val_type(col_ty)
         rhs_val = self._emit_expr(stmt.value)
         new_tmp = self._fresh_tmp("colv")
+        row_name = target.target.name if isinstance(target.target, IdentExpr) else None
         if stmt.op is None:
-            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({rhs_val});")
+            self._emit_line(f"{c_ty} {new_tmp} = {self._as_column(col_ty, rhs_val)};")
         else:
             old_tmp = self._fresh_tmp("oldv")
-            self._emit_line(
-                f"{c_ty} {old_tmp} = zc_tbl_{tm}_{raw}get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx);"
-            )
+            loaded = self._direct_cols.get((row_name, target.field))
+            if loaded is not None:
+                old_val = f"zc_tbl_{tm}_load_col_{cid}({loaded}, {rv_tmp}.dense_idx)"
+            else:
+                old_val = f"zc_tbl_{tm}_{raw}get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx)"
+            self._emit_line(f"{c_ty} {old_tmp} = {old_val};")
             # Through the same emitter as any `a op b`, so a column is checked like a local:
             # signed overflow, `MIN / -1` and division by zero trap.
             proved = self._is_proved_no_signed_overflow(stmt.op, target, stmt.value, col_ty)
@@ -23566,7 +23890,14 @@ class _C11Codegen:
         if seen_by_a_view:
             self._emit_line(f"uint32_t {slot_tmp} = zc_table_dense_handle({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx).slot;")
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, -1);")
-        self._emit_line(f"zc_tbl_{tm}_{raw}set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
+        store = self._direct_stores.get((row_name, target.field))
+        if store is not None:
+            ptr, each = store
+            self._emit_line(f"zc_tbl_{tm}_store_col_{cid}({ptr}, {rv_tmp}.dense_idx, {new_tmp});")
+            if each:
+                self._emit_line(f"zc_table_mark_dirty({rv_tmp}.tbl, {rv_tmp}.state, {cid}u, {rv_tmp}.dense_idx);")
+        else:
+            self._emit_line(f"zc_tbl_{tm}_{raw}set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
         if seen_by_a_view:
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, 1);")
         if self._situation_writes is not None and rv_val == self._situation_writes[0]:
@@ -23626,9 +23957,8 @@ class _C11Codegen:
             self._emit_line(f"uint32_t {di_tmp} = zc_table_get_dense_idx({tbl_tmp}, {h_tmp});")
             for ci, aval in zip(sinfo.columns, arg_vals):
                 cid = self._table_col_ids[(tname, sname, ci.name)]
-                c_ty = self._c_val_type(ci.ty)
                 self._emit_line(
-                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, ({c_ty})({aval}));"
+                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, {self._as_column(ci.ty, aval)});"
                 )
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({tbl_tmp}, {di_tmp}, {h_tmp}.slot, 1);")
             return h_tmp
@@ -23698,7 +24028,7 @@ class _C11Codegen:
                 value = self._emit_expr(arg)
                 v_tmp = self._fresh_tmp("mv")
                 c_ty = self._c_val_type(dst_s.col_map[cname].ty)
-                self._emit_line(f"{c_ty} {v_tmp} = ({c_ty})({value});")
+                self._emit_line(f"{c_ty} {v_tmp} = {self._as_column(dst_s.col_map[cname].ty, value)};")
                 extra_vals.append(v_tmp)
             self._emit_line(
                 f"zc_rt_assert(zc_table_is_valid({tbl_tmp}, {h_tmp}) && zc_table_get_state({tbl_tmp}, {h_tmp}) == (int32_t){src_s.state_id}u, \"move_state invalid source state\");"
