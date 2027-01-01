@@ -42,6 +42,7 @@ from zclang.ast import (
     ExprStmt,
     FieldExpr,
     FnDef,
+    ForEachStmt,
     ForStmt,
     IdentBind,
     IdentExpr,
@@ -82,6 +83,7 @@ from zclang.ast import (
     WhileStmt,
 )
 from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
+from zclang.index_walk import find_index_walk
 from zclang.qtt_regions import QttRegionReport
 from zclang.phase_cycle import PHASE_FN_PREFIX, with_phase_fns
 from zclang.typesys import (
@@ -1139,6 +1141,7 @@ class FnAaraCertificate:
     lp_matrix_int: Optional[Dict[str, Any]]
     max_depth_cert: Optional[str] = None
     decoupled_rankings: Tuple[Dict[str, Any], ...] = ()
+    walk_slices: Tuple[str, ...] = ()  # recursion bounded at run time by these lengths
 
     def to_json_dict(self) -> Dict[str, Any]:
         out: Dict[str, Any] = {
@@ -1449,6 +1452,7 @@ class _FnAnalysisData:
     diff_variant_desc: Optional[str] = None
     max_depth_cert: Optional[str] = None
     decoupled_rankings: Tuple[Dict[str, Any], ...] = ()
+    walk_slices: Tuple[str, ...] = ()
 
 
 def _format_expr_short(expr: Expr) -> str:
@@ -1742,7 +1746,9 @@ class _AaraVerifier:
         tc: TypeCheckResult,
         qr: QttRegionReport,
         elided_let_ids: Optional[Set[int]] = None,
+        static_memory_asked: bool = False,
     ) -> None:
+        self.static_memory_asked = static_memory_asked
         self.prog = prog
         self.tc = tc
         self.qr = qr
@@ -2133,7 +2139,29 @@ class _AaraVerifier:
                     max_net = nv
             self.fn_return_net_bytes[fdef.name] = max_net
 
-        return self._build_and_solve_lp(fdef, data)
+        try:
+            return self._build_and_solve_lp(fdef, data)
+        except ZcError:
+            # No argument decreases. A walk over a slice is still bounded by its length.
+            if not data.rec_calls or not self._walk_allowed(fdef):
+                raise
+            data.walk_slices = find_index_walk(self.tc, self.fn_defs, fdef)
+            if not data.walk_slices:
+                raise
+            return self._build_and_solve_lp(fdef, data)
+
+    def _walk_allowed(self, fdef: FnDef) -> bool:
+        """A walk's depth is known only at run time: not for shaders, and not in a
+        program that asks for a static bound on its stack or memory."""
+        if self.static_memory_asked:
+            return False
+        for item in (*self.prog.items, *self.fn_defs.values()):
+            for attr in getattr(item, "attrs", ()):
+                if attr.name == "ram_budget":
+                    return False
+                if attr.name == "aara" and any(arg.key == "budget" for arg in attr.args):
+                    return False
+        return not any(a.name == "gpu_kernel" for a in fdef.attrs)
 
     # ------------------------------------------------------------------
     # LP Construction, Simplex Solving & Certificate Verification
@@ -2474,6 +2502,7 @@ class _AaraVerifier:
             lp_matrix_int=lp_matrix_int,
             max_depth_cert=data.max_depth_cert,
             decoupled_rankings=data.decoupled_rankings,
+            walk_slices=data.walk_slices,
         )
 
     @staticmethod
@@ -2647,6 +2676,20 @@ class _AaraVerifier:
         add_poly_dominance: Any,
     ) -> None:
         p_idx = data.size_param_idx
+
+        if data.walk_slices:
+            # One frame per level, at most one level per slice element (`zclang/index_walk.py`).
+            bound = " | ".join(f"{name}.len" for name in data.walk_slices)
+            data.diff_variant_desc = bound
+            data.max_depth_cert = f"O({bound}) [index walk]"
+            frame = _FRAME_CALL_BYTES
+            for rc in data.rec_calls:
+                frame += rc.frame_overhead.const_val() or 0
+            row = [0] * num_cols
+            if deg > 0:
+                row[1] = 1
+            add_row(row, frame)
+            return
 
         # Check linear difference variant `(hi - lo)` first when pairwise param guard `lo < hi` is present
         diff_res = self._try_linear_diff_variant(fdef, data)
@@ -3152,9 +3195,9 @@ def _repeat_state(tc: Any, stmt: WhileStmt) -> Optional[Tuple[IdentExpr, ...]]:
             inner = set(local)
             return _walk(node.stmts, inner) and _walk(node.tail_expr, inner)
         if isinstance(node, LetStmt):
-            if not isinstance(node.binding, IdentBind) or not _walk(node.init, local):
+            if not isinstance(node.bind, IdentBind) or not _walk(node.init, local):
                 return False
-            local.add(node.binding.name)
+            local.add(node.bind.name)
             return True
         if isinstance(node, ForStmt):
             return _walk((node.start, node.end), local) and _walk(node.body, local | {node.var})
@@ -3212,6 +3255,86 @@ def _written_by_calls(tc: Any, node: Any) -> Set[str]:
 
     _walk(node)
     return out
+
+
+def _remainder_descent(tc: Any, stmt: WhileStmt) -> bool:
+    """True iff every pass sets some variable `v` to a remainder by `v`, as in
+    Euclid's `t := a % b; a = b; b = t`.
+
+    `|x % v| < |v|` for every signed or unsigned `v` (and `v == 0` traps), so the
+    magnitude of `v` strictly falls on each pass and the loop ends, whatever its
+    condition. The assignment must be the only write to `v`, a statement of the
+    loop body itself, with no `continue` able to skip it.
+    """
+    if stmt.cond_inits:
+        return False
+    written = _written_by_calls(tc, (stmt.cond, stmt.body))
+    writes: Dict[str, int] = {}
+    borrowed: Set[str] = set()
+
+    def _scan(node: Any) -> None:
+        if isinstance(node, (tuple, list)):
+            for c in node:
+                _scan(c)
+            return
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return
+        if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr):
+            writes[node.target.name] = writes.get(node.target.name, 0) + 1
+        elif isinstance(node, IfExpr):
+            for ci in node.cond_inits:
+                if not ci.is_decl:
+                    writes[ci.name] = writes.get(ci.name, 0) + 1
+        elif isinstance(node, WhileStmt):
+            for ci in node.cond_inits:
+                if not ci.is_decl:
+                    writes[ci.name] = writes.get(ci.name, 0) + 1
+        elif isinstance(node, UnaryExpr) and node.op in ("&", "&mut") and isinstance(node.operand, IdentExpr):
+            borrowed.add(node.operand.name)
+        for f in fields(node):
+            _scan(getattr(node, f.name))
+
+    _scan(stmt.body)
+
+    def _skips(node: Any, inner_loop: bool) -> bool:
+        """True iff `node` holds a `continue` that may target this loop."""
+        if isinstance(node, (tuple, list)):
+            return any(_skips(c, inner_loop) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, ContinueStmt):
+            return not inner_loop or node.label is not None
+        inner = inner_loop or isinstance(node, (WhileStmt, ForStmt, ForEachStmt, ParForStmt))
+        return any(_skips(getattr(node, f.name), inner) for f in fields(node))
+
+    def _remainder_by(e: Expr, v: str) -> bool:
+        return (
+            isinstance(e, BinExpr)
+            and e.op == "%"
+            and isinstance(e.right, IdentExpr)
+            and e.right.name == v
+        )
+
+    lets: Dict[str, Expr] = {}
+    stmts = stmt.body.stmts
+    for i, st in enumerate(stmts):
+        if _skips(st, False):
+            return False
+        if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind):
+            lets[st.bind.name] = st.init
+        if not isinstance(st, AssignStmt) or st.op not in (None, "=") or not isinstance(st.target, IdentExpr):
+            continue
+        v = st.target.name
+        ty = tc.type_of(st.target)
+        if writes.get(v) != 1 or v in written or v in borrowed or ty is None or not is_int_type(ty):
+            continue
+        value = st.value
+        if isinstance(value, IdentExpr) and value.name in lets and not writes.get(value.name):
+            value = lets[value.name]
+        # `v` is written nowhere else, so a `let` above still holds a remainder by it.
+        if _remainder_by(value, v) and tc.type_of(value) == ty:
+            return True
+    return False
 
 
 def _grown_counters(cond: Expr, body: Block) -> Tuple[Expr, ...]:
@@ -4820,6 +4943,13 @@ class _FnBodyWalker:
             ):
                 if not any(a.name == "may_not_end" for a in stmt.attrs):
                     self._warn_unproved_end(stmt)
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+            if (
+                zero_net_body
+                and stmt.decreases is None
+                and not self._runs_on_gpu()
+                and _remainder_descent(self.tc, stmt)
+            ):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if zero_net_body and stmt.decreases is None and self._can_infer_decreases(stmt):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
@@ -7468,10 +7598,13 @@ def verify_aara_bounds(
     tc: TypeCheckResult,
     qr: QttRegionReport,
     elided_let_ids: Optional[Set[int]] = None,
+    static_memory_asked: bool = False,
 ) -> AaraCertificateReport:
     """Pass 4 entrypoint: verify static AARA `{1, n, H, B, C(n,k)}` stack/region bounds."""
     prog = with_phase_fns(prog, tc)
-    verifier = _AaraVerifier(prog, tc, qr, elided_let_ids=elided_let_ids)
+    verifier = _AaraVerifier(
+        prog, tc, qr, elided_let_ids=elided_let_ids, static_memory_asked=static_memory_asked
+    )
     try:
         return verifier.verify_all()
     except ZcError as exc:
