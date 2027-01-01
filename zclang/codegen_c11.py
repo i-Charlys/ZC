@@ -83,7 +83,7 @@ from zclang.ast import (
     WhileStmt,
     WildcardPat,
 )
-from zclang.column_plan import plan_loop as plan_columns, sole_writer_is_setter
+from zclang.column_plan import plan_loop as plan_columns, sole_writer_is_setter, takes_diffs
 from zclang.errors import SourceSpan, ZcError
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
@@ -822,15 +822,17 @@ class _C11Codegen:
                 break
         self._trap_assumes = trap_assumes
         # Per-situation loops (`zclang/situations.py`): the analyzer, and the loop being emitted.
+        analyzer = SituationAnalyzer(
+            {
+                f.name: f
+                for f in prog.items
+                if isinstance(f, FnDef) and f.extern_abi is None and f.impl_target is None
+            },
+            set(tc.consts),
+        )
+        self._purity = analyzer  # column loops may call what it finds pure
         self._situations = (
-            SituationAnalyzer(
-                {
-                    f.name: f
-                    for f in prog.items
-                    if isinstance(f, FnDef) and f.extern_abi is None and f.impl_target is None
-                },
-                set(tc.consts),
-            )
+            analyzer
             if situations
             else None
         )
@@ -862,6 +864,9 @@ class _C11Codegen:
         self._column_bounds_ok = self.uses_zc20_tables and sole_writer_is_setter(prog)
         self._column_ubs: Set[Tuple[str, int]] = set()
         self._direct_cols: Dict[Tuple[str, str], str] = {}
+        # (row, column) -> (pointer, mark each row as it is written)
+        self._direct_stores: Dict[Tuple[str, str], Tuple[str, bool]] = {}
+        self._takes_diffs = self.uses_zc20_tables and takes_diffs(prog)
         # Tables no situation holds for as long as the loop being emitted runs.
         self._raw_tables: Set[str] = set()
         self._col_bounded_idx: Set[int] = set()
@@ -21802,7 +21807,7 @@ class _C11Codegen:
                 defs.append(f"    {c_ty} v;")
                 defs.append("    memset(&v, 0, sizeof(v));")
                 defs.append(
-                    f"    (void)zc_table_get_dense_col(tbl, st, {cid}u, di, &v);"
+                    f"    (void)zc_table_get_dense_sized(tbl, st, {cid}u, di, &v, sizeof(v));"
                 )
                 defs.append("    return v;")
                 defs.append("}")
@@ -21821,13 +21826,13 @@ class _C11Codegen:
                     )
                     defs.append(f"    {c_ty} v;")
                     defs.append("    memset(&v, 0, sizeof(v));")
-                    defs.append(f"    (void)zc_table_get_dense_raw(tbl, st, {cid}u, di, &v);")
+                    defs.append(f"    (void)zc_table_get_raw_sized(tbl, st, {cid}u, di, &v, sizeof(v));")
                     defs.append("    return v;")
                     defs.append("}")
                     defs.append(
                         f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_raw_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
                     )
-                    defs.append(f"    (void)zc_table_set_dense_raw(tbl, st, {cid}u, di, &v);")
+                    defs.append(f"    (void)zc_table_set_raw_sized(tbl, st, {cid}u, di, &v, sizeof(v));")
                     defs.append("}")
                 tracked = (tname, cid) in self._column_ubs
                 if tracked:
@@ -21835,12 +21840,19 @@ class _C11Codegen:
                     # only move, restore or patch values that came through here.
                     defs.append(f"static {c_ty} zc_tbl_{tm}_ub_{cid};")
                 defs.append(
+                    f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_store_col_{cid}(uint8_t *col, uint32_t di, {c_ty} v) {{"
+                )
+                if tracked:
+                    defs.append(f"    if (v > zc_tbl_{tm}_ub_{cid}) {{ zc_tbl_{tm}_ub_{cid} = v; }}")
+                defs.append("    memcpy(col + (size_t)di * sizeof(v), &v, sizeof(v));")
+                defs.append("}")
+                defs.append(
                     f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
                 )
                 if tracked:
                     defs.append(f"    if (v > zc_tbl_{tm}_ub_{cid}) {{ zc_tbl_{tm}_ub_{cid} = v; }}")
                 defs.append(
-                    f"    (void)zc_table_set_dense_col(tbl, st, {cid}u, di, &v);"
+                    f"    (void)zc_table_set_dense_sized(tbl, st, {cid}u, di, &v, sizeof(v));"
                 )
                 defs.append("}")
                 if isinstance(cty, FixedArrayTy):
@@ -22489,7 +22501,12 @@ class _C11Codegen:
         entry = self._guard_state.copy()
         fe = self.tc.for_each_info[id(stmt)]
         tm = _mangle_ident(fe.table_name)
-        plan = plan_columns(stmt, self.tc, self._column_bounds_ok and self._cert_sink is None)
+        plan = plan_columns(
+            stmt,
+            self.tc,
+            self._column_bounds_ok and self._cert_sink is None,
+            lambda n: self._lookup_var(n) is None and self._purity.is_pure(n),
+        )
         tinfo = self.tc.tables[fe.table_name]
         sinfo = tinfo.state_map[fe.state_name]
         share, cache, lazy = self._plan_situations(stmt, fe, tinfo, sinfo)
@@ -22501,18 +22518,44 @@ class _C11Codegen:
         follow = (
             not (cache or lazy)
             and plan is not None
-            and bool(plan.direct)
             and self._may_be_left_lazy(fe, tinfo)
         )
+        # Columns this loop writes in place. A view is told of each write, and a loop
+        # up to a key visits a few rows only: both keep the setters.
+        stores: Tuple[str, ...] = ()
+        if plan is not None and fe.upto_view is None:
+            stores = tuple(
+                c for c in plan.stores if not self._views_may_read(fe.table_name, fe.state_name, c)
+            )
 
         def _loop(bounded: Set[int]) -> None:
             outer_direct = dict(self._direct_cols)
+            outer_stores = dict(self._direct_stores)
             outer_bounded = set(self._col_bounded_idx)
             if plan is not None:
                 sid = self.tc.tables[fe.table_name].state_map[fe.state_name].state_id
                 tbl_tmp = self._fresh_tmp("coltbl")
-                self._emit_line(f"const ZcStateTable *{tbl_tmp} = {self._emit_expr(stmt.iterable)};")
+                const = "" if stores else "const "
+                self._emit_line(f"{const}ZcStateTable *{tbl_tmp} = {self._emit_expr(stmt.iterable)};")
+                for col in stores:
+                    cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                    ptr = self._fresh_tmp("out")
+                    self._emit_line(f"uint8_t *{ptr} = zc_table_col_bytes_ptr({tbl_tmp}, {sid}u, {cid}u);")
+                    self._emit_line(f"(void){ptr};")
+                    # Marked here, once for all rows, unless a diff would then have to
+                    # look at rows that a condition left alone.
+                    each = self._takes_diffs and col not in plan.every_row
+                    if not each:
+                        self._emit_line(
+                            f"zc_table_mark_dirty_range({tbl_tmp}, {sid}u, {cid}u, {tbl_tmp}->states[{sid}u].count);"
+                        )
+                    self._direct_stores[(stmt.var, col)] = (ptr, each)
                 for col in plan.direct:
+                    # One pointer per column: the C compiler then sees that a
+                    # read and a write of it are the same cells.
+                    if (stmt.var, col) in self._direct_stores and col in stores:
+                        self._direct_cols[(stmt.var, col)] = self._direct_stores[(stmt.var, col)][0]
+                        continue
                     cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
                     ptr = self._fresh_tmp("col")
                     self._emit_line(
@@ -22523,6 +22566,7 @@ class _C11Codegen:
             self._col_bounded_idx |= bounded
             self._emit_for_each_stmt(stmt, start=start)
             self._direct_cols = outer_direct
+            self._direct_stores = outer_stores
             self._col_bounded_idx = outer_bounded
             self._guard_state = entry.copy()
 
@@ -22973,13 +23017,17 @@ class _C11Codegen:
         c_ty = self._c_val_type(col_ty)
         rhs_val = self._emit_expr(stmt.value)
         new_tmp = self._fresh_tmp("colv")
+        row_name = target.target.name if isinstance(target.target, IdentExpr) else None
         if stmt.op is None:
             self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({rhs_val});")
         else:
             old_tmp = self._fresh_tmp("oldv")
-            self._emit_line(
-                f"{c_ty} {old_tmp} = zc_tbl_{tm}_{raw}get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx);"
-            )
+            loaded = self._direct_cols.get((row_name, target.field))
+            if loaded is not None:
+                old_val = f"zc_tbl_{tm}_load_col_{cid}({loaded}, {rv_tmp}.dense_idx)"
+            else:
+                old_val = f"zc_tbl_{tm}_{raw}get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx)"
+            self._emit_line(f"{c_ty} {old_tmp} = {old_val};")
             # Through the same emitter as any `a op b`, so a column is checked like a local:
             # signed overflow, `MIN / -1` and division by zero trap.
             proved = self._is_proved_no_signed_overflow(stmt.op, target, stmt.value, col_ty)
@@ -22990,7 +23038,14 @@ class _C11Codegen:
         if seen_by_a_view:
             self._emit_line(f"uint32_t {slot_tmp} = zc_table_dense_handle({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx).slot;")
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, -1);")
-        self._emit_line(f"zc_tbl_{tm}_{raw}set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
+        store = self._direct_stores.get((row_name, target.field))
+        if store is not None:
+            ptr, each = store
+            self._emit_line(f"zc_tbl_{tm}_store_col_{cid}({ptr}, {rv_tmp}.dense_idx, {new_tmp});")
+            if each:
+                self._emit_line(f"zc_table_mark_dirty({rv_tmp}.tbl, {rv_tmp}.state, {cid}u, {rv_tmp}.dense_idx);")
+        else:
+            self._emit_line(f"zc_tbl_{tm}_{raw}set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
         if seen_by_a_view:
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, 1);")
         if self._situation_writes is not None and rv_val == self._situation_writes[0]:
@@ -23050,9 +23105,11 @@ class _C11Codegen:
             self._emit_line(f"uint32_t {di_tmp} = zc_table_get_dense_idx({tbl_tmp}, {h_tmp});")
             for ci, aval in zip(sinfo.columns, arg_vals):
                 cid = self._table_col_ids[(tname, sname, ci.name)]
-                c_ty = self._c_val_type(ci.ty)
+                # An array is a struct in C: ISO C has no cast to its own type.
+                if not isinstance(ci.ty, FixedArrayTy):
+                    aval = f"({self._c_val_type(ci.ty)})({aval})"
                 self._emit_line(
-                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, ({c_ty})({aval}));"
+                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, {aval});"
                 )
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({tbl_tmp}, {di_tmp}, {h_tmp}.slot, 1);")
             return h_tmp

@@ -495,6 +495,33 @@ static inline void zc_table_mark_dirty(
     }
 }
 
+/* Mark rows `0..n` of a column at once: what a loop that writes it directly does
+ * when it ends. Marking a row that kept its value costs a diff one comparison. */
+static inline void zc_table_mark_dirty_range(
+    ZcStateTable *tbl,
+    uint32_t state,
+    uint32_t col,
+    uint32_t n
+) {
+    uint64_t *words;
+    uint32_t w;
+    uint32_t added = 0u;
+
+    if (tbl == NULL || state >= tbl->num_states || col >= tbl->num_cols || n > tbl->max_rows) {
+        return;
+    }
+    words = zc_table_dirty_bits_ptr(tbl, state, col);
+    for (w = 0u; w < (n + 63u) / 64u; ++w) {
+        uint64_t want = (w < n / 64u) ? UINT64_MAX : (UINT64_C(1) << (n & 63u)) - UINT64_C(1);
+        uint64_t fresh = want & ~words[w];
+        words[w] |= want;
+        for (; fresh != 0u; fresh &= fresh - UINT64_C(1)) {
+            ++added;
+        }
+    }
+    tbl->states[state].dirty_count[col] += added;
+}
+
 static inline void zc_table_unmark_dirty(
     ZcStateTable *tbl,
     uint32_t state,
@@ -941,31 +968,45 @@ static inline int zc_table_get_col(
 }
 
 /* Dense access for code that knows `tbl` holds no situations. */
-static inline int zc_table_set_dense_raw(
-    ZcStateTable *tbl, uint32_t state, uint32_t col, uint32_t dense_idx, const void *val_ptr
+static inline int zc_table_set_raw_sized(
+    ZcStateTable *tbl, uint32_t state, uint32_t col, uint32_t dense_idx, const void *val_ptr, size_t esz
 ) {
-    size_t esz;
     if (tbl == NULL || val_ptr == NULL || state >= tbl->num_states ||
         col >= tbl->num_cols || dense_idx >= tbl->states[state].count) {
         return ZC_TABLE_ERR_ARG;
     }
-    esz = (size_t)tbl->cols[col].elem_size;
     memcpy(tbl->arena_base + tbl->states[state].col_data_off[col] + (size_t)dense_idx * esz, val_ptr, esz);
     zc_table_mark_dirty(tbl, state, col, dense_idx);
+    return ZC_TABLE_OK;
+}
+
+static inline int zc_table_set_dense_raw(
+    ZcStateTable *tbl, uint32_t state, uint32_t col, uint32_t dense_idx, const void *val_ptr
+) {
+    if (tbl == NULL || col >= tbl->num_cols) {
+        return ZC_TABLE_ERR_ARG;
+    }
+    return zc_table_set_raw_sized(tbl, state, col, dense_idx, val_ptr, (size_t)tbl->cols[col].elem_size);
+}
+
+static inline int zc_table_get_raw_sized(
+    const ZcStateTable *tbl, uint32_t state, uint32_t col, uint32_t dense_idx, void *out_val_ptr, size_t esz
+) {
+    if (tbl == NULL || out_val_ptr == NULL || state >= tbl->num_states ||
+        col >= tbl->num_cols || dense_idx >= tbl->states[state].count) {
+        return ZC_TABLE_ERR_ARG;
+    }
+    memcpy(out_val_ptr, tbl->arena_base + tbl->states[state].col_data_off[col] + (size_t)dense_idx * esz, esz);
     return ZC_TABLE_OK;
 }
 
 static inline int zc_table_get_dense_raw(
     const ZcStateTable *tbl, uint32_t state, uint32_t col, uint32_t dense_idx, void *out_val_ptr
 ) {
-    size_t esz;
-    if (tbl == NULL || out_val_ptr == NULL || state >= tbl->num_states ||
-        col >= tbl->num_cols || dense_idx >= tbl->states[state].count) {
+    if (tbl == NULL || col >= tbl->num_cols) {
         return ZC_TABLE_ERR_ARG;
     }
-    esz = (size_t)tbl->cols[col].elem_size;
-    memcpy(out_val_ptr, tbl->arena_base + tbl->states[state].col_data_off[col] + (size_t)dense_idx * esz, esz);
-    return ZC_TABLE_OK;
+    return zc_table_get_raw_sized(tbl, state, col, dense_idx, out_val_ptr, (size_t)tbl->cols[col].elem_size);
 }
 
 #ifdef ZC_TABLE_LAZY
@@ -1004,19 +1045,20 @@ static inline bool zc_table_lazy_split(
 }
 #endif
 
-static inline int zc_table_set_dense_col(
+/* `esz` is the column's element size. Generated accessors know it when they are
+ * compiled, and a cell is then a store and not a call to memcpy. */
+static inline int zc_table_set_dense_sized(
     ZcStateTable *tbl,
     uint32_t state,
     uint32_t col,
     uint32_t dense_idx,
-    const void *val_ptr
+    const void *val_ptr,
+    size_t esz
 ) {
-    size_t esz;
     if (tbl == NULL || val_ptr == NULL || state >= tbl->num_states ||
         col >= tbl->num_cols || dense_idx >= tbl->states[state].count) {
         return ZC_TABLE_ERR_ARG;
     }
-    esz = (size_t)tbl->cols[col].elem_size;
 #ifdef ZC_TABLE_LAZY
     if (zc_table_is_lazy(tbl, state, col) && zc_table_lazy_split(tbl, col, dense_idx, val_ptr)) {
         return ZC_TABLE_OK;
@@ -1027,19 +1069,31 @@ static inline int zc_table_set_dense_col(
     return ZC_TABLE_OK;
 }
 
-static inline int zc_table_get_dense_col(
+static inline int zc_table_set_dense_col(
+    ZcStateTable *tbl,
+    uint32_t state,
+    uint32_t col,
+    uint32_t dense_idx,
+    const void *val_ptr
+) {
+    if (tbl == NULL || col >= tbl->num_cols) {
+        return ZC_TABLE_ERR_ARG;
+    }
+    return zc_table_set_dense_sized(tbl, state, col, dense_idx, val_ptr, (size_t)tbl->cols[col].elem_size);
+}
+
+static inline int zc_table_get_dense_sized(
     const ZcStateTable *tbl,
     uint32_t state,
     uint32_t col,
     uint32_t dense_idx,
-    void *out_val_ptr
+    void *out_val_ptr,
+    size_t esz
 ) {
-    size_t esz;
     if (tbl == NULL || out_val_ptr == NULL || state >= tbl->num_states ||
         col >= tbl->num_cols || dense_idx >= tbl->states[state].count) {
         return ZC_TABLE_ERR_ARG;
     }
-    esz = (size_t)tbl->cols[col].elem_size;
 #ifdef ZC_TABLE_LAZY
     if (zc_table_is_lazy(tbl, state, col)) {
         const ZcTableLazy *lz = tbl->lazy;
@@ -1050,6 +1104,19 @@ static inline int zc_table_get_dense_col(
 #endif
     memcpy(out_val_ptr, tbl->arena_base + tbl->states[state].col_data_off[col] + (size_t)dense_idx * esz, esz);
     return ZC_TABLE_OK;
+}
+
+static inline int zc_table_get_dense_col(
+    const ZcStateTable *tbl,
+    uint32_t state,
+    uint32_t col,
+    uint32_t dense_idx,
+    void *out_val_ptr
+) {
+    if (tbl == NULL || col >= tbl->num_cols) {
+        return ZC_TABLE_ERR_ARG;
+    }
+    return zc_table_get_dense_sized(tbl, state, col, dense_idx, out_val_ptr, (size_t)tbl->cols[col].elem_size);
 }
 
 static inline int zc_table_set_i64(
