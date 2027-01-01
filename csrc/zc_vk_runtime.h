@@ -24,14 +24,15 @@
  *   ZC_VK_SHARE=both    the CPU takes rows from the front and Vulkan from the back,
  *                       each as fast as it goes, until they meet
  *   ZC_VK_SHARE=0..100  a fixed percent of the rows for Vulkan, or `vary`: another
- *                       way at each loop, so that rows change sides
+ *                       way at each loop, so that rows change sides. 100 waits for
+ *                       the device from the first loop, to time the card alone
  *   ZC_VK_MIN=rows      smallest run worth sending (default 65536)
  *   ZC_VK_WAIT=1        auto mode waits for the device to be set up (for tests)
  *   ZC_VK_DEVICE=N      physical device number (default: best non-CPU, else first)
  *   ZC_VK_THREADS=N     CPU threads for the rows and the copies (default: all cores)
  *   ZC_VK_BUDGET=turns  longest single send, in inner-loop turns (default 2^28):
  *                       longer work is cut so that the driver does not reset
- * *   ZC_VK_CHUNK=rows    results come back in pieces of about this many rows while
+ *   ZC_VK_CHUNK=rows    results come back in pieces of about this many rows while
  *                       the device computes the next ones (default 262144, 0 off)
  *   ZC_VK_TRACE=1       print on stderr which side ran which rows
  */
@@ -217,27 +218,11 @@ static inline void zc_vk_copy_part(int64_t lo, int64_t hi, uint32_t worker, void
     memcpy(c->dst + lo, c->src + lo, (size_t)(hi - lo));
 }
 
-/* The rows run on the shared thread pool while copies are under way, so copies
- * have a pool of their own. Both keep their threads from call to call. */
-#if defined(ZC_PAR_USE_PERSISTENT_POOL)
-static ZcParPool zc_vk_copy_pool = {.mtx = PTHREAD_MUTEX_INITIALIZER, .cv = PTHREAD_COND_INITIALIZER};
-
-__attribute__((destructor, unused)) static void zc_vk_copy_pool_stop(void) {
-    zc_par_pool_stop_workers(&zc_vk_copy_pool);
-}
-#else
-static ZcParPool zc_vk_copy_pool;
-#endif
-
-static inline void zc_vk_side_for(uint64_t bytes, ZcParRangeFn fn, void *ctx) {
-    zc_par_pool_for_range(&zc_vk_copy_pool, 0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), fn, ctx);
-}
-
 /* Copies are shared between the cores: reading device memory can be very slow
  * per core (about 250 MB/s on an Apple M1). Small ones stay on this thread. */
 static inline void zc_vk_copy(void *dst, const void *src, uint64_t bytes) {
     ZcVkCopy c = {(uint8_t *)dst, (const uint8_t *)src};
-    zc_vk_side_for(bytes, zc_vk_copy_part, &c);
+    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_copy_part, &c);
 }
 
 typedef struct {
@@ -262,7 +247,7 @@ static inline void zc_vk_compare_part(int64_t lo, int64_t hi, uint32_t worker, v
 /* 1 when the device's bytes are the host's. Nothing is written. */
 static inline int zc_vk_same(const void *device, const void *host, uint64_t bytes) {
     ZcVkCompare c = {(const uint8_t *)device, (const uint8_t *)host, 0u};
-    zc_vk_side_for(bytes, zc_vk_compare_part, &c);
+    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_compare_part, &c);
     return c.differs == 0u;
 }
 
@@ -387,26 +372,38 @@ static inline void zc_vk_hand(ZcVkRows *r, uint32_t id) {
 
 typedef struct {
     ZcVkRows *rows;
-    void (*lead)(ZcVkRows *rows, void *arg); /* what the calling thread does first */
-    void *arg;
-} ZcVkTeam;
+    uint32_t id;
+} ZcVkHand;
 
-static inline void zc_vk_team_part(int64_t lo, int64_t hi, uint32_t worker, void *ctx) {
-    (void)worker;
-    const ZcVkTeam *t = (const ZcVkTeam *)ctx;
-    for (int64_t id = lo; id < hi; ++id) {
-        if (id == 0 && t->lead != NULL) {
-            t->lead(t->rows, t->arg);
-        }
-        zc_vk_hand(t->rows, (uint32_t)id);
-    }
+static inline void *zc_vk_cpu_hand(void *arg) {
+    const ZcVkHand *h = (const ZcVkHand *)arg;
+    zc_vk_hand(h->rows, h->id);
+    return NULL;
 }
 
-/* Run the queue on `n` threads that stay from one call to the next, the calling
- * thread among them, then close it. */
+/* Run the queue on `n` threads, the calling thread among them, which does `lead`
+ * first; then close it. The threads are new each time: the scheduler places a
+ * new thread on an idle core, and none is left spinning on one afterwards. On an
+ * i7-12700K, threads kept from call to call made the CPU alone 11% slower. */
 static inline void zc_vk_team(ZcVkRows *rows, uint32_t n, void (*lead)(ZcVkRows *rows, void *arg), void *arg) {
-    ZcVkTeam t = {rows, lead, arg};
-    zc_par_for_range(0, (int64_t)(n > 0 ? n : 1u), 1, n > 0 ? n : 1u, zc_vk_team_part, &t);
+    pthread_t threads[ZC_PAR_MAX_THREADS];
+    ZcVkHand hands[ZC_PAR_MAX_THREADS];
+    uint32_t started = 0;
+    while (started + 1 < n && started + 1 < ZC_PAR_MAX_THREADS) {
+        hands[started].rows = rows;
+        hands[started].id = started + 1;
+        if (pthread_create(&threads[started], NULL, zc_vk_cpu_hand, &hands[started]) != 0) {
+            break;
+        }
+        started += 1;
+    }
+    if (lead != NULL) {
+        lead(rows, arg);
+    }
+    zc_vk_hand(rows, 0u);
+    for (uint32_t i = 0; i < started; ++i) {
+        pthread_join(threads[i], NULL);
+    }
     pthread_mutex_destroy(&rows->lock);
 }
 #endif /* ZC_VK_AVAILABLE */
@@ -1551,7 +1548,7 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
     }
     ZcVkLoop loop = {k, args, push, cpu_fn, ctx, (uint64_t)zc_vk_env("ZC_VK_CHUNK", 262144), {0}};
     if (why == NULL && zc_vk_warm(k) != 2) {
-        if (zc_vk_env("ZC_VK_WAIT", 0) != 0) {
+        if (zc_vk_env("ZC_VK_WAIT", 0) != 0 || share == 100) { /* 100: the card alone */
             zc_vk_start_setup(k, args, push, lo, hi);
             why = zc_vk_warm(k) == 2 ? NULL : "no usable Vulkan device";
         } else if (zc_vk_warm(k) == -1) {
@@ -1633,6 +1630,16 @@ static inline uint64_t zc_vk_dev_submit(void *ctx, uint32_t group, uint64_t firs
     return d->open;
 }
 
+#ifdef ZC_VK_AVAILABLE
+/* Note how long the run under way took, for the patience of the next one. */
+static inline void zc_vk_learn_time(const ZcVkJob *job) {
+    if (zc_vk_look()) {
+        job->kernel->seen_rows = job->hi - job->lo;
+        job->kernel->seen_ns = __atomic_load_n(&zc_vk.seen_ns, __ATOMIC_ACQUIRE) - job->sent_ns;
+    }
+}
+#endif
+
 /* Whether the run is over. A late one is raced: the CPU computes the same rows
  * until either side has them all, so that no call takes much longer than the
  * CPU alone would. Both compute the same bits, whoever ends first. */
@@ -1695,10 +1702,8 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
         *compute_ns = 0;
         return true;
     }
-    if (zc_vk_look() && d->cpu_upto == 0u) {
-        d->job.kernel->seen_rows = d->job.hi - d->job.lo;
-        d->job.kernel->seen_ns = __atomic_load_n(&zc_vk.seen_ns, __ATOMIC_ACQUIRE) - d->job.sent_ns;
-    }
+    /* Also after a race the device beat: else the CPU would race every run. */
+    zc_vk_learn_time(&d->job);
 #endif
     if (zc_vk_end(&d->job) != 0) {
         /* Rows the CPU already did must not be run again by the caller. */
@@ -1766,6 +1771,7 @@ static inline bool zc_vk_dev_try_collect(void *ctx, uint64_t ticket, bool *same)
         zc_vk_abandon();
         return false;
     }
+    zc_vk_learn_time(&d->job);
 #endif
     if (zc_vk_end(&d->job) != 0) {
         return false;
