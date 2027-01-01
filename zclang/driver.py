@@ -803,7 +803,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
                 message="requested CompCert compiler `ccomp` not found in PATH",
             )
         return path
-    for cand in ("gcc", "clang", "cc", "clang-cl", "cl"):
+    for cand in ("clang", "gcc", "cc", "clang-cl", "cl"):
         path = shutil.which(cand)
         if path is not None:
             return path
@@ -819,6 +819,7 @@ def resolve_cc_kind_and_prefix(
     backend: str = "auto",
     target: Optional[str] = None,
     resolve_in_path: bool = True,
+    sanitize: str = "none",
 ) -> Tuple[str, List[str], str]:
     """Resolve `(cc_kind, cc_argv_prefix, effective_backend)` for `gcc`, `clang`, `clang-cl`, `cl`, `zig cc`, or `ccomp`."""
     cc_norm = " ".join(cc.strip().split())
@@ -902,7 +903,10 @@ def resolve_cc_kind_and_prefix(
         return "zig", ["zig", "cc"], "c11"
 
     if resolve_in_path:
-        for cand in ("gcc", "clang", "cc"):
+        # clang gives the faster binary on most programs. Sanitizer builds stay on gcc,
+        # which ships their runtimes; a clang package often installs without them.
+        order = ("clang", "gcc", "cc") if sanitize == "none" else ("gcc", "clang", "cc")
+        for cand in order:
             auto_bin = shutil.which(cand)
             if auto_bin is not None:
                 stem = Path(auto_bin).stem.lower()
@@ -1443,7 +1447,7 @@ def build_cc_compile_flags(
 ) -> Tuple[str, List[str], str, List[str]]:
     """Build `(cc_kind, cc_prefix, eff_backend, compile_flags)` for GCC, Clang, `clang-cl`, `cl`, `zig cc`, or CompCert."""
     cc_kind, cc_prefix, eff_backend = resolve_cc_kind_and_prefix(
-        cc, backend=backend, target=target, resolve_in_path=resolve_in_path
+        cc, backend=backend, target=target, resolve_in_path=resolve_in_path, sanitize=sanitize
     )
     eff_csrc = csrc_dir if csrc_dir is not None else _repo_csrc_dir()
     eff_target = target.strip() if target is not None and target.strip() else None
