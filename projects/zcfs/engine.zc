@@ -13,7 +13,7 @@
 // Memory: one reserved range of nearly 4 GiB (std/span), laid out in fixed regions
 // below. Nothing is allocated, moved or rehashed; only the pages written cost RAM.
 //
-// shortcut: mounting needs root (no fusermount helper), one request at a time,
+// shortcut: one request at a time,
 // 256 file names, 32768 blocks a file (about 2 GiB), a line over 32 MiB is cut,
 // SHA-256 on one thread (ZC refuses C calls in `par for`; rules run in forks).
 
@@ -32,7 +32,6 @@ extern "C" {
     fn unlink(path: cstr) -> i32
     fn rename(a: cstr, b: cstr) -> i32
     fn truncate(path: cstr, size: i64) -> i32
-    fn mount(src: cstr, dst: cstr, kind: cstr, flags: u64, data: const *void) -> i32
     fn statx(dirfd: i32, path: const *u8, flags: i32, mask: u32, buf: *void) -> i32
     fn utimensat(dirfd: i32, path: const *u8, times: *void, flags: i32) -> i32
     fn getdents64(fd: i32, buf: *void, n: u64) -> i64
@@ -1592,14 +1591,7 @@ fn report(m: u8[]) {
     _ := close(fd)
 }
 
-// zcfsd STORE IDENTITY MOUNTPOINT CACHE_MB
-fn mount_at(m: u8[], target: u64, options: u64) -> i32 {
-    raw {
-        mount(c"zcfs", raw_cstr(as_ptr(m[target..target + 4096u64])), c"fuse.zcfs", 6u64,
-            as_ptr(m[options..options + 256u64]))
-    }
-}
-
+// zcfsd STORE IDENTITY FD CACHE_MB, where FD is the mounted /dev/fuse (zcfs.py).
 fn run(m: u8[]) -> i32 {
     arg: u8[4096] := [..0]
     if args_count() != 5 => return 2
@@ -1631,25 +1623,15 @@ fn run(m: u8[]) -> i32 {
         power = mulmod(power, r)
     }
 
-    fuse := open(as_ptr("/dev/fuse\x00"), 2, 0u32)
-    if fuse < 0 => return 1
-    where: u8[4096] := [..0]
-    wlen := switch arg_copy(3, where) {
+    number: u8[16] := [..0]
+    digits := switch arg_copy(3, number) {
         Ok(x) => u64(x)
         Err(_) => 0u64
     }
-    if wlen == 0u64 or wlen >= 4095u64 => return 2
-    options := PATHS + 4096u64
-    w := copy(m, options, "fd=")
-    w = decimal(m, w, u64(fuse))
-    w = copy(m, w, ",rootmode=40000,user_id=0,group_id=0,default_permissions")
-    m[w] = 0u8
-    // MS_NOSUID | MS_NODEV
-    target := PATHS + 2u64 * 4096u64
-    for k in 0u64..wlen { m[target + k] = where[k] }
-    m[target + wlen] = 0u8
-    rc := mount_at(m, target, options)
-    if rc != 0 => return 1
+    if digits == 0u64 or digits > 9u64 => return 2
+    fd := 0u64
+    for j in 0u64..digits { fd = fd * 10u64 + u64(number[j] -% '0') }
+    fuse := i32(fd)
 
     for _request in 0u64..0xFFFFFFFFFFFFu64 {
         got := read(fuse, as_ptr(m[MSG_IN..MSG_IN + MSG_LIMIT]), MSG_LIMIT)

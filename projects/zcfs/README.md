@@ -1,7 +1,7 @@
 # zcfs: a file is a rule over another file
 
 ```bash
-sudo apt install fuse3 libssl-dev      # as root: the daemon mounts by itself
+sudo apt install fuse3 libssl-dev      # no root needed to mount
 mkdir -p /tmp/mnt
 projects/zcfs/zcfs.py projects/zcfs/rules.zc /tmp/store /tmp/mnt &
 cp access.log /tmp/mnt/in/
@@ -19,7 +19,9 @@ a changed input redoes only the changed blocks and a changed rule redoes all.
 
 The daemon is ZC too (`engine.zc`): it speaks the FUSE kernel protocol on
 `/dev/fuse`, and `zcfs.py` builds it with the rules into one program, so there is
-no callback and no C file of its own. It calls Linux and OpenSSL's SHA-256. All
+no callback and no C file of its own. The mount is made by `fusermount3`, which
+hands the descriptor back over a socket, and `zcfs.py` unmounts if the program
+is stopped or dies. It calls Linux and OpenSSL's SHA-256. All
 its state lives in one reserved range of virtual memory (`std/span`) cut into
 fixed regions: nothing is allocated, moved or rehashed.
 
@@ -71,8 +73,7 @@ cache is named by SHA-256, not by it.
 - Write through `in/`. A change made straight in `store/in` is noticed by the
   file's size and dates, which is not a proof.
 - A rule that traps (overflow, index out of range) ends the mount.
-- One request at a time. Linux only. Mounting needs root (the daemon calls
-  `mount` itself, without the `fusermount3` helper).
+- One request at a time. Linux only.
 - 8 rules, 256 file names, about 2 GiB a file; a line over 32 MiB is cut.
 - The block hashes are made on one thread: ZC refuses C calls in `par for`.
 - Only the user who mounted it can reach the files; the cache is `0700`.

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""zcfs RULES.zc STORE MOUNTPOINT: a directory where a file is a ZC rule (as root).
+"""zcfs RULES.zc STORE MOUNTPOINT: a directory where a file is a ZC rule (no root needed).
 
 MOUNTPOINT/in/NAME is an ordinary file, kept in STORE/in.
 MOUNTPOINT/RULE/NAME is what RULE makes of it, computed when read.
@@ -17,6 +17,8 @@ its answer depends on its arguments only, so it may be reused.
 import hashlib
 import os
 import re
+import signal
+import socket
 import subprocess
 import sys
 from pathlib import Path
@@ -118,6 +120,45 @@ def build(rules_zc: Path, build_dir: Path):
     return daemon
 
 
+def mount(mountpoint: Path) -> int:
+    """Have the setuid helper `fusermount3` mount, and hand back the /dev/fuse
+    descriptor it sends over a socket: no root needed."""
+    ours, theirs = socket.socketpair()
+    helper = subprocess.Popen(
+        ["fusermount3", "-o", "fsname=zcfs,subtype=zcfs,default_permissions,nosuid,nodev", "--", str(mountpoint)],
+        env={**os.environ, "_FUSE_COMMFD": str(theirs.fileno())},
+        pass_fds=(theirs.fileno(),),
+    )
+    theirs.close()
+    _, fds, _, _ = socket.recv_fds(ours, 1, 1)
+    ours.close()
+    if helper.wait() != 0 or not fds:
+        sys.exit("zcfs: fusermount3 could not mount " + str(mountpoint))
+    return fds[0]
+
+
+def unmount(mountpoint: Path):
+    subprocess.run(["fusermount3", "-u", "-z", "--", str(mountpoint)], stderr=subprocess.DEVNULL)
+
+
+def serve(command: list, mountpoint: Path) -> int:
+    """Run the daemon on a fresh mount; never leave a dead mount behind."""
+    fd = mount(mountpoint)
+    daemon = subprocess.Popen(command[:3] + [str(fd)] + command[3:], pass_fds=(fd,))
+    os.close(fd)  # only the daemon holds it: if it dies, callers get an error
+
+    def stop(signum, _frame):
+        unmount(mountpoint)
+        daemon.terminate()
+
+    signal.signal(signal.SIGINT, stop)
+    signal.signal(signal.SIGTERM, stop)
+    status = daemon.wait()
+    if status != 0:
+        unmount(mountpoint)
+    return 1 if status else 0
+
+
 def main(argv):
     if len(argv) != 4:
         sys.exit(__doc__)
@@ -129,7 +170,8 @@ def main(argv):
     for d in (store / "in", store / "cache" / identity, mountpoint):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(store / "cache", 0o700)
-    os.execv(daemon, [str(daemon), str(store), identity, str(mountpoint), os.environ.get("ZCFS_CACHE_MB", "4096")])
+    command = [str(daemon), str(store), identity, os.environ.get("ZCFS_CACHE_MB", "4096")]
+    sys.exit(serve(command, mountpoint))
 
 
 if __name__ == "__main__":
