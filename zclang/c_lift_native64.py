@@ -86,6 +86,7 @@ from zclang.c_lift_flat import (
     prune_dead_static_inlines_with_stats,
 )
 from zclang.c_lift_parser import parse_c_file, parse_c_source
+from zclang.c_lift_zc64 import translate_unit
 
 _DIRECTIVE_RE = re.compile(
     r"\b(EXPORT_SYMBOL_NS_GPL|EXPORT_SYMBOL_NS|EXPORT_SYMBOL_GPL|EXPORT_SYMBOL|NOKPROBE_SYMBOL)\s*\(\s*([^)]*?)\s*\)\s*;"
@@ -112,25 +113,6 @@ _PRIM_C_TYPE: Dict[str, str] = {
     "isize": "long",
     "f32": "float",
     "f64": "double",
-}
-
-_PRIM_ZC_TYPE: Dict[str, str] = {
-    "void": "void",
-    "bool": "bool",
-    "i8": "i8",
-    "u8": "u8",
-    "i16": "i16",
-    "u16": "u16",
-    "i32": "i32",
-    "u32": "u32",
-    "i64": "i64",
-    "u64": "u64",
-    "i128": "i128",
-    "u128": "u128",
-    "usize": "u64",
-    "isize": "i64",
-    "f32": "f32",
-    "f64": "f64",
 }
 
 _BINOP_PREC: Dict[str, int] = {
@@ -1486,197 +1468,14 @@ class Native64CEmitter:
         )
 
 
-def _format_zc_native64_type(ty: CType) -> str:
-    """Format a CType in ZC native64 representation (64-bit native pointers `*T` / `const *T`)."""
-    if ty.kind == "fn_ptr":
-        ret_t = _format_zc_native64_type(ty.ret) if ty.ret is not None else "void"
-        params = ", ".join(_format_zc_native64_type(p) for p in ty.params)
-        return f"fn({params}) -> {ret_t}"
-    if ty.ptr_depth > 0:
-        base = _PRIM_ZC_TYPE.get(ty.kind, ty.name or "u8")
-        if ty.kind == "void":
-            base = "u8"
-        if ty.is_const:
-            return f"const {'*' * ty.ptr_depth}{base}"
-        return f"{'*' * ty.ptr_depth}{base}"
-    if ty.array_dims:
-        base = _PRIM_ZC_TYPE.get(ty.kind, ty.name or "u8")
-        dims = "".join(f"[{d if d is not None else 0}]" for d in ty.array_dims)
-        return f"{base}{dims}"
-    return _PRIM_ZC_TYPE.get(ty.kind, ty.name or "i64")
-
-
-class Native64ZCEmitter:
-    """Emit real native64 ZC module source (fail-closed: raises NotImplementedError on unsupported AST)."""
-
-    def __init__(self, unit: CLiftUnit, *, source: str = "") -> None:
-        self.unit = unit
-        self.source = source
-        self.source_lines = source.splitlines() if source else []
-        self._defines, self.directives = _extract_kernel_directives(source)
-
-    def _emit_zc_block(self, block: CBlock, indent: int) -> List[str]:
-        pad = "    " * indent
-        lines = [f"{pad}{{"]
-        for st in block.stmts:
-            lines.extend(self._emit_zc_stmt(st, indent + 1))
-        lines.append(f"{pad}}}")
-        return lines
-
-    def _emit_zc_stmt(self, st: CStmt, indent: int) -> List[str]:
-        pad = "    " * indent
-        if isinstance(st, CEmptyStmt):
-            return []
-        if isinstance(st, CBlock):
-            return self._emit_zc_block(st, indent)
-        if isinstance(st, CVarDecl):
-            ty_s = _format_zc_native64_type(st.type)
-            if st.init is not None:
-                return [f"{pad}{st.name}: {ty_s} := {self._emit_zc_expr(st.init)}"]
-            raise NotImplementedError(
-                f"native64 ZC emitter: uninitialized local variable `{st.name}` in {self.unit.filename}"
-            )
-        if isinstance(st, CExprStmt):
-            return [f"{pad}{self._emit_zc_expr(st.expr)}"]
-        if isinstance(st, CReturn):
-            if st.value is None:
-                return [f"{pad}return"]
-            return [f"{pad}return {self._emit_zc_expr(st.value)}"]
-        if isinstance(st, CBreak):
-            return [f"{pad}stop"]
-        if isinstance(st, CContinue):
-            return [f"{pad}next"]
-        if isinstance(st, CIf):
-            out = [f"{pad}if {self._emit_zc_expr(st.cond)} {{"]
-            if isinstance(st.then_branch, CBlock):
-                for sub in st.then_branch.stmts:
-                    out.extend(self._emit_zc_stmt(sub, indent + 1))
-            else:
-                out.extend(self._emit_zc_stmt(st.then_branch, indent + 1))
-            if st.else_branch is None:
-                out.append(f"{pad}}}")
-            elif isinstance(st.else_branch, CIf):
-                sub_lines = self._emit_zc_stmt(st.else_branch, indent)
-                sub_lines[0] = f"{pad}}} else " + sub_lines[0].lstrip()
-                out.extend(sub_lines)
-            elif isinstance(st.else_branch, CBlock):
-                out.append(f"{pad}}} else {{")
-                for sub in st.else_branch.stmts:
-                    out.extend(self._emit_zc_stmt(sub, indent + 1))
-                out.append(f"{pad}}}")
-            else:
-                out.append(f"{pad}}} else {{")
-                out.extend(self._emit_zc_stmt(st.else_branch, indent + 1))
-                out.append(f"{pad}}}")
-            return out
-        if isinstance(st, CWhile):
-            out = [f"{pad}while {self._emit_zc_expr(st.cond)} {{"]
-            if isinstance(st.body, CBlock):
-                for sub in st.body.stmts:
-                    out.extend(self._emit_zc_stmt(sub, indent + 1))
-            else:
-                out.extend(self._emit_zc_stmt(st.body, indent + 1))
-            out.append(f"{pad}}}")
-            return out
-        raise NotImplementedError(
-            f"native64 ZC emitter: unsupported statement AST node {type(st).__name__} in {self.unit.filename}"
-        )
-
-    def _emit_zc_expr(self, expr: CExpr) -> str:
-        if isinstance(expr, CIntLit):
-            return expr.raw if expr.raw else str(expr.value)
-        if isinstance(expr, CStrLit):
-            if expr.raw:
-                if len(expr.raw) >= 2 and expr.raw[0] == '"' and expr.raw[-1] == '"':
-                    return expr.raw
-                return f'"{expr.raw}"'
-            return f'"{_escape_c_string(expr.value)}"'
-        if isinstance(expr, CCharLit):
-            return expr.raw if expr.raw else str(expr.value)
-        if isinstance(expr, CIdent):
-            return expr.name
-        if isinstance(expr, CUnaryOp):
-            inner = self._emit_zc_expr(expr.operand)
-            if expr.is_postfix:
-                return f"({inner}{expr.op})"
-            return f"({expr.op}{inner})"
-        if isinstance(expr, CBinOp):
-            return f"({self._emit_zc_expr(expr.left)} {expr.op} {self._emit_zc_expr(expr.right)})"
-        if isinstance(expr, CAssign):
-            return f"{self._emit_zc_expr(expr.target)} {expr.op} {self._emit_zc_expr(expr.value)}"
-        if isinstance(expr, CCall):
-            callee = self._emit_zc_expr(expr.callee)
-            args = ", ".join(self._emit_zc_expr(a) for a in expr.args)
-            return f"{callee}({args})"
-        if isinstance(expr, CIndex):
-            return f"{self._emit_zc_expr(expr.base)}[{self._emit_zc_expr(expr.index)}]"
-        if isinstance(expr, CMember):
-            op = "->" if expr.is_arrow else "."
-            return f"{self._emit_zc_expr(expr.base)}{op}{expr.field}"
-        if isinstance(expr, CCast):
-            ty_s = _format_zc_native64_type(expr.target_type)
-            return f"({self._emit_zc_expr(expr.expr)} as {ty_s})"
-        if isinstance(expr, CTernary):
-            return f"if {self._emit_zc_expr(expr.cond)} {{ {self._emit_zc_expr(expr.then_expr)} }} else {{ {self._emit_zc_expr(expr.else_expr)} }}"
-        raise NotImplementedError(
-            f"native64 ZC emitter: unsupported expression AST node {type(expr).__name__} in {self.unit.filename}"
-        )
-
-    def emit(self) -> str:
-        lines: List[str] = []
-        lines.append("// Generated by zclang.c_lift_native64 (--abi=native64)")
-        lines.append("// ABI: native 64-bit pointers (*T), unprefixed C symbols, no private arena param")
-        lines.append("")
-
-        dir_by_sym: Dict[str, List[str]] = {}
-        for macro_name, arg in self.directives:
-            sym = arg.split(",", 1)[0].strip()
-            dir_by_sym.setdefault(sym, []).append(f"{macro_name}({arg})")
-
-        for sd in self.unit.structs:
-            if sd.is_forward or not sd.name:
-                continue
-            lines.append(f"struct {sd.name} {{")
-            for f in sd.fields:
-                if f.bitfield_width is not None:
-                    raise NotImplementedError(
-                        f"native64 ZC emitter: bitfield `{sd.name}.{f.name}` is not supported in ZC emission"
-                    )
-                fname = f.name or "_pad"
-                lines.append(f"    {fname}: {_format_zc_native64_type(f.type)},")
-            lines.append("}")
-            lines.append("")
-
-        for fn in self.unit.functions:
-            if fn.body is None:
-                continue
-            sec = _validate_link_section(getattr(fn, "link_section", "") or "", self.unit.filename)
-            if sec:
-                lines.append(f'#[link_section("{sec}")]')
-            for d in dir_by_sym.get(fn.name, ()):
-                lines.append(f"// {d}")
-            params = ", ".join(f"{p.name}: {_format_zc_native64_type(p.type)}" for p in fn.params)
-            if fn.is_variadic:
-                params = f"{params}, ..." if params else "..."
-            ret = _format_zc_native64_type(fn.ret_type)
-            vis = "" if fn.is_static else "pub "
-            lines.append(f"{vis}fn {fn.name}({params}) -> {ret} {{")
-            for st in fn.body.stmts:
-                lines.extend(self._emit_zc_stmt(st, 1))
-            lines.append("}")
-            lines.append("")
-
-        return "\n".join(lines).rstrip() + "\n"
-
-
 def emit_native64_c(unit: CLiftUnit, *, source: str = "") -> str:
     """Emit GNU C11 with native 64-bit ABI from a `CLiftUnit`."""
     return Native64CEmitter(unit, source=source).emit()
 
 
 def emit_native64_zc(unit: CLiftUnit, *, source: str = "") -> str:
-    """Emit native64 ZC module source from a `CLiftUnit`."""
-    return Native64ZCEmitter(unit, source=source).emit()
+    """Emit compilable ZC with the same C ABI (see `zclang.c_lift_zc64`)."""
+    return translate_unit(unit)
 
 
 def lift_c_native64_unit(

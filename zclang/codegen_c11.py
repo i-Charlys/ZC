@@ -3107,6 +3107,8 @@ class _C11Codegen:
                 return "ZcDynVal"
         if isinstance(ty, OpaqueTy):
             return f"ZcOpaque_{_mangle_ident(ty.name)}"
+        if isinstance(ty, PtrTy) and isinstance(ty.elem, FnTy):
+            return self._c_fn_ptr_typedef(ty.elem)
         if isinstance(ty, PtrTy):
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
@@ -3416,6 +3418,18 @@ class _C11Codegen:
         self._type_defs.append(
             f"typedef struct {{\n    bool is_ok;\n    union {{\n        {ok_c} ok;\n        {err_c} err;\n    }} u;\n}} {cname};"
         )
+
+    def _c_fn_ptr_typedef(self, ty: FnTy) -> str:
+        """`*fn(A) -> R` is one machine word, unlike the closure struct used for `fn(A) -> R`."""
+        key = "C" + self._type_key(ty)
+        cname = f"Zc_{key}"
+        if key not in self._registered_type_keys:
+            self._registered_type_keys.add(key)
+            self._type_names[key] = cname
+            ret_c = self._c_type(ty.return_type)
+            p_str = ", ".join(self._c_val_type(p) for p in ty.params) or "void"
+            self._type_defs.append(f"typedef {ret_c} (*{cname})({p_str});")
+        return cname
 
     def _register_fn_type(self, ty: FnTy, key: str) -> None:
         self._registered_type_keys.add(key)
@@ -4168,6 +4182,8 @@ class _C11Codegen:
                     return f"{ty.name} *"
                 return ty.name
             return f"ZcOpaque_{_mangle_ident(ty.name)}"
+        if isinstance(ty, PtrTy) and isinstance(ty.elem, FnTy):
+            return self._c_fn_ptr_typedef(ty.elem)
         if isinstance(ty, PtrTy):
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
@@ -22789,6 +22805,18 @@ class _C11Codegen:
                 self._emit_line(f"zc_env->cur_region = {saved_reg};")
             for cm in post_call_commits:
                 cm()
+            return tmp
+
+        ct = self.tc.call_targets.get(id(expr))
+        if ct is not None and ct.kind == "cfnptr":
+            target = self._emit_expr(expr.callee)
+            args = ", ".join(self._emit_expr(a) for a in expr.args)
+            ret_ty = self.tc.type_of(expr)
+            if is_unit_or_void(ret_ty):
+                self._emit_line(f"({target})({args});")
+                return "0u"
+            tmp = self._fresh_tmp("cfncall")
+            self._emit_line(f"{self._c_type(ret_ty)} {tmp} = ({target})({args});")
             return tmp
 
         # Closure / local callable invocation

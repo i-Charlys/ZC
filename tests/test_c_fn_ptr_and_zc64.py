@@ -1,0 +1,172 @@
+#!/usr/bin/env python3
+"""C function pointers `*fn(...)` and the `--abi=native64 --format zc` translator."""
+
+from __future__ import annotations
+
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO_ROOT))
+
+from zclang.c_lift import CLiftError, lift_c_unit  # noqa: E402
+from zclang.c_lift_parser import parse_c_source  # noqa: E402
+from zclang.c_lift_zc64 import ZC64Error, translate_unit  # noqa: E402
+
+CC = shutil.which("gcc") or shutil.which("cc")
+
+# A library function with a callback and no caller of its own, plus the C
+# constructs of lib/sort.c: sentinels, a local struct, do-while, for, comma.
+LIB_C = r"""
+typedef unsigned long size_t;
+typedef int (*cmp_t)(const void *, const void *);
+typedef void (*visit_t)(void *, int);
+struct ops { cmp_t cmp; visit_t visit; };
+
+static int do_cmp(const void *a, const void *b, const void *priv)
+{
+    return ((const struct ops *)priv)->cmp(a, b);
+}
+
+static void swap_bytes(void *a, void *b, size_t n)
+{
+    do {
+        char t = ((char *)a)[--n];
+        ((char *)a)[n] = ((char *)b)[n];
+        ((char *)b)[n] = t;
+    } while (n);
+}
+
+void isort(void *base, size_t num, size_t size, cmp_t cmp, visit_t visit)
+{
+    struct ops o = { .cmp = cmp, .visit = visit };
+    size_t i, j;
+    for (i = 1; i < num; i++) {
+        for (j = i; j > 0; j--) {
+            if (do_cmp(base + (j - 1) * size, base + j * size, &o) <= 0)
+                break;
+            swap_bytes(base + (j - 1) * size, base + j * size, size);
+        }
+    }
+    if (visit == (visit_t)0)
+        return;
+    for (i = 0, j = 0; i < num; i++, j += 2) {
+        if (i & 1)
+            continue;
+        visit(base + i * size, (int)(j > 4 ? j : i));
+    }
+}
+"""
+
+MAIN_C = r"""
+#include <stdint.h>
+#include <stdio.h>
+void isort(void *, unsigned long, unsigned long,
+           int (*)(const void *, const void *), void (*)(void *, int));
+static long log_sum;
+static int cmp_int(const void *a, const void *b) { return *(const int *)a - *(const int *)b; }
+static void visit(void *p, int i) { log_sum = log_sum * 31 + *(int *)p * 7 + i; }
+int main(void)
+{
+    for (int n = 0; n < 40; ++n) {
+        int a[40];
+        for (int i = 0; i < n; ++i)
+            a[i] = (i * 7919 + n) % 101 - 50;
+        isort(a, n, sizeof(int), cmp_int, n % 3 ? visit : 0);
+        for (int i = 0; i < n; ++i)
+            printf("%d ", a[i]);
+        printf("| %ld\n", log_sum);
+    }
+    return 0;
+}
+"""
+
+
+def _zc(args: list[str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        [sys.executable, str(REPO_ROOT / "bin" / "zc"), *args],
+        capture_output=True, text=True, timeout=120,
+    )
+
+
+def _compile_zc(source: str, work: Path) -> subprocess.CompletedProcess[str]:
+    (work / "m.zc").write_text(source, encoding="utf-8")
+    return _zc(["--emit-lib", "--emit-c", str(work / "m.c"), str(work / "m.zc")])
+
+
+class TestCFunctionPointers(unittest.TestCase):
+    def test_call_outside_raw_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            res = _compile_zc(
+                "pub fn f(g: *fn(u64) -> u64) -> u64 {\n    return g(1u64)\n}\n", Path(d))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("E2008", res.stdout + res.stderr)
+
+    def test_pointer_to_integer_outside_raw_is_rejected(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            res = _compile_zc("pub fn f(p: *u8) -> u64 {\n    return p as u64\n}\n", Path(d))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("E2008", res.stdout + res.stderr)
+
+    def test_deterministic_function_cannot_call_through_a_pointer(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            res = _compile_zc(
+                "#[deterministic]\n"
+                "pub fn f(g: *fn(u64) -> u64) -> u64 {\n    raw {\n        return g(1u64)\n    }\n}\n",
+                Path(d))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("E5301", res.stdout + res.stderr)
+
+    def test_closures_cannot_cross_extern_c(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            res = _compile_zc(
+                'pub extern "C" fn f(g: fn(u64) -> u64) -> u64 {\n    return g(1u64)\n}\n', Path(d))
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("E2005", res.stdout + res.stderr)
+
+
+class TestNative64Zc(unittest.TestCase):
+    def test_every_defined_function_is_emitted(self) -> None:
+        zc = translate_unit(parse_c_source(LIB_C))
+        for name in ("do_cmp", "swap_bytes", "isort"):
+            self.assertIn(f"fn {name}(", zc)
+
+    def test_unsupported_construct_fails_loudly(self) -> None:
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source("int g; int f(void) { return g; }"))
+
+    def test_flat_lifter_refuses_to_drop_an_external_higher_order_function(self) -> None:
+        src = "void each(void *base, void (*fn)(void *)) { fn(base); }\n"
+        with self.assertRaises(CLiftError):
+            lift_c_unit(parse_c_source(src))
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_translation_behaves_like_the_original(self) -> None:
+        zc = translate_unit(parse_c_source(LIB_C))
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(zc, work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "orig.c").write_text(LIB_C.replace(
+                "typedef unsigned long size_t;", "#include <stddef.h>"), encoding="utf-8")
+            (work / "main.c").write_text(MAIN_C, encoding="utf-8")
+            out = []
+            for lib in ("orig.c", "m.c"):
+                exe = work / lib.replace(".c", "")
+                build = subprocess.run(
+                    [CC, "-std=gnu11", "-O1", f"-I{REPO_ROOT / 'csrc'}", "-o", str(exe),
+                     str(work / "main.c"), str(work / lib), "-lpthread", "-lm"],
+                    capture_output=True, text=True, timeout=120,
+                )
+                self.assertEqual(build.returncode, 0, build.stderr)
+                out.append(subprocess.run([str(exe)], capture_output=True, text=True,
+                                          timeout=60, check=True).stdout)
+        self.assertEqual(out[0], out[1])
+
+
+if __name__ == "__main__":
+    unittest.main()

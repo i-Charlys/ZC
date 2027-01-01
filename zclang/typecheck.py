@@ -6029,6 +6029,18 @@ class TypeChecker:
                         span=expr.span,
                     )
                 return self._record_expr(expr, dst_ty)
+            ptr_and_addr = (
+                isinstance(src_ty, PtrTy) and dst_ty == PrimTy("u64")
+            ) or (isinstance(dst_ty, PtrTy) and src_ty == PrimTy("u64"))
+            if ptr_and_addr:
+                if self._raw_depth <= 0:
+                    raise ZcError.single(
+                        code="E2008",
+                        message=f"cast from `{src_ty.pretty()}` to `{dst_ty.pretty()}` is only allowed inside a `raw {{ ... }}` block",
+                        span=expr.span,
+                        hint="wrap pointer casts inside `raw { ... }`",
+                    )
+                return self._record_expr(expr, dst_ty)
             if src_ty == dst_ty and is_scalar(src_ty):
                 return self._record_expr(expr, dst_ty)
             raise ZcError.single(
@@ -7493,6 +7505,9 @@ class TypeChecker:
                     return self._record_expr(expr, ERROR_TY)
                 if is_error_type(b.ty):
                     return self._record_expr(expr, ERROR_TY)
+                if isinstance(b.ty, PtrTy) and isinstance(b.ty.elem, FnTy):
+                    self._record_expr(callee, b.ty)
+                    return self._check_c_fn_ptr_call(expr, callee.name, b.ty.elem)
                 if not isinstance(b.ty, FnTy):
                     raise ZcError.single(
                         code="E2001",
@@ -8710,6 +8725,8 @@ class TypeChecker:
         callee_ty = self._with_extern_arg(False, lambda: self._synth_expr(callee))
         if is_error_type(callee_ty):
             return self._record_expr(expr, ERROR_TY)
+        if isinstance(callee_ty, PtrTy) and isinstance(callee_ty.elem, FnTy):
+            return self._check_c_fn_ptr_call(expr, "<fn pointer>", callee_ty.elem)
         if not isinstance(callee_ty, FnTy):
             raise ZcError.single(
                 code="E2001",
@@ -8720,6 +8737,19 @@ class TypeChecker:
         self._check_callable_mut_slice_exclusivity("<closure>", callee_ty, expr.args)
         self.call_targets[id(expr)] = CallTargetInfo(kind="closure", name="<closure>")
         return self._record_expr(expr, callee_ty.return_type)
+
+    def _check_c_fn_ptr_call(self, expr: CallExpr, name: str, fn_ty: FnTy) -> Type:
+        """Call through a C function pointer. The target is unknown, so it is `raw` only."""
+        if self._raw_depth <= 0:
+            raise ZcError.single(
+                code="E2008",
+                message=f"calling the C function pointer `{name}` is only allowed inside a `raw {{ ... }}` block",
+                span=expr.span,
+                hint="wrap the call in `raw { ... }`",
+            )
+        self._check_fn_call_args(name, fn_ty, expr.args, expr.span, is_extern=True)
+        self.call_targets[id(expr)] = CallTargetInfo(kind="cfnptr", name=name)
+        return self._record_expr(expr, fn_ty.return_type)
 
     @staticmethod
     def _shift_guard_affine(

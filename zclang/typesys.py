@@ -2035,6 +2035,15 @@ def resolve_type_expr(
     )
 
 
+def _c_fn_ptr_error(fn_ty, check, enums, structs) -> Optional[str]:
+    """`*fn(A, B) -> R` is a plain C function pointer: every part of it must be C-ABI."""
+    for p in fn_ty.params:
+        err = check(p, enums, structs, is_return=False)
+        if err is not None:
+            return err
+    return check(fn_ty.return_type, enums, structs, is_return=True)
+
+
 def is_ffi_allowed_type(
     ty: Type,
     enums: Mapping[str, EnumDefInfo],
@@ -2074,6 +2083,8 @@ def is_ffi_allowed_type(
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
             return None
+        if isinstance(ty.elem, FnTy):
+            return _c_fn_ptr_error(ty.elem, is_ffi_allowed_type, enums, structs)
         return f"pointer type `{ty.pretty()}` is not supported across `extern \"C\"`"
 
     if isinstance(ty, StructTy) and ty.name in structs:
@@ -2148,6 +2159,8 @@ def is_exported_c_abi_type(
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
             return is_exported_c_abi_type(ty.elem, enums, structs, is_return=False, _seen=_seen)
+        if isinstance(ty.elem, FnTy):
+            return _c_fn_ptr_error(ty.elem, is_exported_c_abi_type, enums, structs)
         return f"pointer type `{ty.pretty()}` is not supported in `pub extern \"C\" fn`"
 
     if isinstance(ty, SliceTy):

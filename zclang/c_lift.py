@@ -3848,6 +3848,19 @@ class CLifter:
                 continue
             fn = self.funcs_by_name[fn_name]
             if fn_name in self.ho_funcs:
+                # Only specializations are emitted. An external function with no
+                # caller here would vanish from the module: refuse instead.
+                if not fn.is_static and not self.ho_specs.get(fn_name):
+                    exc = CLiftError(
+                        f"`{fn_name}` takes a function pointer and `void *` and has no caller with a "
+                        "concrete callback in this file; lift it with "
+                        "`python3 -m zclang.c_lift_native64 --format zc`",
+                        filename=self.unit.filename,
+                    )
+                    if not self.allow_raw:
+                        raise exc
+                    self._raw_fallback_fns.append((fn_name, str(exc)))
+                    raw_stubs.append(f"    // raw fallback: {exc}\n    fn {_safe_ident(fn_name)}() -> i64")
                 for spec in self.ho_specs.get(fn_name, []):
                     try:
                         fn_blocks.append(self._emit_ho_specialization(fn, spec))

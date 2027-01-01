@@ -1,0 +1,36 @@
+/* The part of the ZC runtime that translated kernel files need (built with -nostdinc). */
+#ifndef ZCLANG_RT_H
+#define ZCLANG_RT_H
+#include <linux/string.h>
+
+#ifndef UINT64_C
+#define INT64_C(c) c##LL
+#define UINT32_C(c) c##U
+#define UINT64_C(c) c##ULL
+#endif
+
+typedef struct ZcRegionStack { unsigned char *base; size_t cap; size_t used; } ZcRegionStack;
+
+#define ZC_RT_LIKELY(x) __builtin_expect(!!(x), 1)
+#define ZC_RT_UNLIKELY(x) __builtin_expect(!!(x), 0)
+#define ZC_RT_UNUSED __attribute__((__unused__))
+
+static inline void zc_rt_trap(const char *msg, unsigned int line, unsigned int col)
+{
+	(void)msg; (void)line; (void)col;
+	__builtin_trap();
+}
+
+static inline long long zc_rt_sext_i64(unsigned long long v, unsigned int bits)
+{
+	unsigned long long sign, mask;
+
+	if (bits == 0u)
+		return 0;
+	if (bits >= 64u)
+		return (long long)v;
+	sign = 1ULL << (bits - 1u);
+	mask = (sign << 1u) - 1ULL;
+	return (long long)(((v & mask) ^ sign) - sign);
+}
+#endif
