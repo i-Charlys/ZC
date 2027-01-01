@@ -23,6 +23,7 @@
 
 #define W_RING 65536u
 #define W_SAMPLE 64
+#define W_GATHER 256u
 
 typedef struct { uint32_t src, val; uint64_t t; } w_msg;
 
@@ -39,7 +40,7 @@ static inline uint64_t w_now(void) {
     return (uint64_t)t.tv_sec * 1000000000u + (uint64_t)t.tv_nsec;
 }
 
-static uint32_t w_spin, w_batch;
+static uint32_t w_spin, w_batch, w_quiet;
 
 static inline void w_relax(void) {
 #if defined(__x86_64__)
@@ -92,6 +93,7 @@ static inline void w_open(void) {
     w_interval = (uint64_t)w_env("W_INTERVAL", 0);
     w_spin = (uint32_t)w_env("W_SPIN", 1000);
     w_batch = (uint32_t)w_env("W_BATCH", 1); /* values worth waiting (a moment) for */
+    w_quiet = (uint32_t)w_env("W_QUIET", 0); /* or: keep waiting while more keep coming */
     w_total = (uint64_t)w_sources * w_each;
     w_order = malloc(w_total * sizeof *w_order);
     w_lat = malloc((w_total / W_SAMPLE + 2) * sizeof *w_lat);
@@ -119,6 +121,14 @@ static inline int64_t w_take(void) {
             continue;
         }
         if (head != w_from) {
+            /* Gather while values keep arriving; a pause in the flow ends the batch,
+             * so a lone value is not held back. */
+            while (w_quiet && head - w_from < W_GATHER) {
+                for (uint32_t q = 0; q < w_quiet; q++) w_relax();
+                uint32_t again = atomic_load_explicit(&w_head, memory_order_acquire);
+                if (again == head) break;
+                head = again;
+            }
             w_to = head;
             w_batches++;
             return (int64_t)(head - w_from);
