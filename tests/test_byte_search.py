@@ -12,8 +12,8 @@ from pathlib import Path
 
 ZC = Path(__file__).resolve().parent.parent / "bin" / "zc"
 EXE = "p.exe" if sys.platform == "win32" else "p"  # binary name
-# MinGW ships no libasan.
-BUILDS = [[]] if sys.platform == "win32" else [[], ["--sanitize", "ubasan"]]
+# Unoptimised too: the C compiler then warns about more. MinGW ships no libasan.
+BUILDS = [[], ["--opt", "O0"]] + ([] if sys.platform == "win32" else [["--sanitize", "ubasan"]])
 
 PROGRAM = """fn find(s: const u8[], at: i64, rounds: i64) -> i64 {{
     p := at
@@ -33,6 +33,8 @@ fn main() -> i32 {{
 }}
 """
 NEWLINE = "s[p] == ':'"
+FIVE = "s[p] == '\"' && s[p + 1] == 'v' && s[p + 2] == '\"' && s[p + 3] == ':' && s[p + 4] == '2'"
+TWO = "s[p] == '2' && s[p + 1] == '3'"
 KEY = "s[p] == '\"' && s[p + 1] == 'v' && s[p + 2] == '\"' && s[p + 3] == ':'"
 # (condition, start, rounds, answer; None when the loop reads past the end)
 CASES = [
@@ -45,6 +47,8 @@ CASES = [
     (NEWLINE, 12, 16, None),
     (NEWLINE, -1, 16, None),
     (KEY, 0, 8, 2),
+    (FIVE, 0, 9, 7),  # longer than one four-byte load
+    (TWO, 0, 14, 11),
     (KEY, 3, 10, 7),
     (KEY, 8, 5, 13),
     (KEY, 12, 8, None),  # `ab` at the end: the search leaves the slice

@@ -1674,9 +1674,18 @@ static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p
         const uint8_t *hit = (const uint8_t *)memchr(base, pat[0], (size_t)n);
         return hit == NULL ? (int64_t)n : (int64_t)(hit - base);
     }
+    /* The first bytes in one load, and a counted loop that clang unrolls:
+     * with `memcmp` on the whole pattern it does neither. */
+    size_t head = m < 4u ? (size_t)m : 4u;
+    uint32_t want = 0;
+    memcpy(&want, pat, head);
     uint64_t k = 0;
-    while (k < n && memcmp(base + k, pat, (size_t)m) != 0)
-        k++;
+    for (; k < n; k++) {
+        uint32_t got = 0;
+        memcpy(&got, base + k, head);
+        if (got == want && memcmp(base + k + head, pat + head, (size_t)m - head) == 0)
+            break;
+    }
     return (int64_t)k;
 }
 
