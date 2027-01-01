@@ -5438,7 +5438,7 @@ class _C11Codegen:
         if trmc_step is not None and step_tmp is not None:
             op, _ = trmc_step
             acc_var = tce["acc_var"]
-            self._emit_line(f"{acc_var} = ({ret_c})({acc_var} {op} {step_tmp});")
+            self._emit_line(f"{acc_var} = {self._emit_bin_c_expr(op, acc_var, step_tmp, self._cur_ret_type)};")
 
         for p_c_name, ntmp in updates:
             self._emit_line(f"{p_c_name} = {ntmp};")
@@ -5511,7 +5511,9 @@ class _C11Codegen:
         ret_tmp = self._fresh_tmp("ret")
         self._emit_line(f"{ret_c} {ret_tmp} = {val};")
         if tce["mode"] == "trmc":
-            self._emit_line(f"{ret_tmp} = ({ret_c})({tce['acc_var']} {tce['op']} {ret_tmp});")
+            self._emit_line(
+                f"{ret_tmp} = {self._emit_bin_c_expr(tce['op'], tce['acc_var'], ret_tmp, ret_ty)};"
+            )
         self._emit_all_cleanups_to_fn_root()
         self._emit_line(f"return {ret_tmp};")
 
@@ -6391,7 +6393,9 @@ class _C11Codegen:
                 ret_tmp = self._fresh_tmp("ret")
                 self._emit_line(f"{ret_c} {ret_tmp} = {val};")
                 if tce is not None and tce["mode"] == "trmc":
-                    self._emit_line(f"{ret_tmp} = ({ret_c})({tce['acc_var']} {tce['op']} {ret_tmp});")
+                    self._emit_line(
+                        f"{ret_tmp} = {self._emit_bin_c_expr(tce['op'], tce['acc_var'], ret_tmp, ret_ty)};"
+                    )
                 if self._cur_fn is not None:
                     self._emit_fn_ensures_contracts(self._cur_fn, ret_tmp, ret_ty)
                 if self._type_contains_vararray(ret_ty) and not isinstance(ret_ty, VarArrayTy):

@@ -128,6 +128,28 @@ fn main() -> i64 {
                 )
 
 
+def test_recursion_turned_into_a_loop_still_traps() -> None:
+    """`return x + f(..)` becomes a loop with an accumulator: the accumulator is checked too."""
+    code = """
+fn sum(n: i32) -> i32 {
+    if n <= 0i32 { return 0i32 }
+    return 2000000000i32 + sum(n - 1i32)
+}
+fn product(n: i32) -> i32 {
+    if n <= 0i32 { return 1i32 }
+    return 100000i32 * product(n - 1i32)
+}
+fn main() -> i64 { i64(CALL) }
+"""
+    for cc in ("gcc", "clang"):
+        for opt in ("O0", "O3"):
+            for call in ("sum(2i32)", "product(2i32)"):
+                res = _run_zc(code.replace("CALL", call), cc, opt)
+                assert res.returncode != 0 and "overflow" in res.stderr, (
+                    f"{call} ({cc} -{opt}) should trap (rc={res.returncode}): {res.stderr}"
+                )
+
+
 def test_wrapping_ops_wrap_cleanly() -> None:
     code = """
 fn main() -> i64 {
@@ -150,7 +172,8 @@ fn main() -> i64 {
 
 
 if __name__ == "__main__":
-    for fn in [test_signed_overflow_traps_across_cc_and_opt, test_i64_add_sub_boundaries, test_wrapping_ops_wrap_cleanly]:
+    for fn in [test_signed_overflow_traps_across_cc_and_opt, test_i64_add_sub_boundaries,
+               test_recursion_turned_into_a_loop_still_traps, test_wrapping_ops_wrap_cleanly]:
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 3/3 PASSED")
+    print("ALL 4/4 PASSED")
