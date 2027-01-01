@@ -19,7 +19,7 @@ from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
 import math
 import re
-from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     ArrayFillExpr,
@@ -1562,6 +1562,116 @@ def _parse_aara_attrs(
     return deg, size_param, budget
 
 
+_FUEL_STACK_LIMIT_BYTES = 8 * 1024 * 1024  # the default main thread stack
+
+
+def _nodes(node: Any) -> Iterator[Any]:
+    """Every AST node below `node`, itself included."""
+    stack = [node]
+    while stack:
+        n = stack.pop()
+        if isinstance(n, (list, tuple)):
+            stack.extend(n)
+        elif is_dataclass(n) and not isinstance(n, (type, SourceSpan)):
+            yield n
+            stack.extend(getattr(n, f.name) for f in fields(n) if f.name != "span")
+
+
+def _fuel_depth(prog: Program, tc: TypeCheckResult, fn_defs: Dict[str, FnDef], scc: Set[str]) -> Optional[int]:
+    """The largest fuel the group can be entered with, if fuel bounds its depth, else None.
+
+    Every member names an unsigned parameter in `#[aara(n = p)]` that it never rebinds,
+    returns on `p == 0` before it can call the group, and passes `p - 1` on every call
+    into the group. Everyone else passes a literal, and nobody takes a member as a value.
+    """
+    fuel: Dict[str, Tuple[str, int]] = {}
+    for name in scc:
+        fdef, info = fn_defs[name], tc.fns[name]
+        _, param, budget = _parse_aara_attrs(fdef, {p.name for p in info.params})
+        if param is None or budget is not None or fdef.is_pub or fdef.extern_abi is not None:
+            return None
+        idx = next(i for i, p in enumerate(info.params) if p.name == param)
+        decl = fdef.params[idx]
+        if decl.is_mut or decl.by_ref or not is_unsigned_int_type(info.params[idx].ty):
+            return None
+        fuel[name] = (param, idx)
+
+    def _int_lit(e: Expr) -> Optional[int]:
+        while isinstance(e, CastExpr):
+            e = e.expr
+        return e.value if isinstance(e, LitExpr) and e.kind == "int" else None
+
+    def _member(call: CallExpr) -> Optional[str]:
+        ct = tc.call_targets.get(id(call))
+        return ct.name if ct is not None and ct.kind == "fn" and ct.name in scc else None
+
+    callees: Set[int] = set()
+    for node in _nodes(prog.items):
+        if isinstance(node, CallExpr) and _member(node) is not None:
+            callees.add(id(node.callee))
+    if any(isinstance(n, IdentExpr) and n.name in scc and id(n) not in callees for n in _nodes(prog.items)):
+        return None
+
+    inner: Set[int] = set()
+    for name in scc:
+        param = fuel[name][0]
+        body = fn_defs[name].body
+        for node in _nodes(body):
+            if isinstance(node, (ClosureExpr, ParallelExpr, ParReduceExpr, ParForStmt)):
+                return None
+            if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == param:
+                return None
+            if not isinstance(node, IdentExpr) and any(
+                getattr(node, f.name) == param for f in fields(node) if f.name in ("name", "var")
+            ):
+                return None  # a second binding of the fuel's name
+            target = _member(node) if isinstance(node, CallExpr) else None
+            if target is not None:
+                inner.add(id(node))
+                idx = fuel[target][1]
+                arg = node.args[idx] if idx < len(node.args) else None
+                if not (
+                    isinstance(arg, BinExpr)
+                    and arg.op == "-"
+                    and isinstance(arg.left, IdentExpr)
+                    and arg.left.name == param
+                    and _int_lit(arg.right) == 1
+                ):
+                    return None
+        guarded = False
+        for st in body.stmts:
+            guard = st.expr if isinstance(st, ExprStmt) else None
+            if isinstance(guard, IfExpr):
+                cond = guard.cond
+                if (
+                    not guard.cond_inits
+                    and isinstance(cond, BinExpr)
+                    and cond.op == "=="
+                    and isinstance(cond.left, IdentExpr)
+                    and cond.left.name == param
+                    and _int_lit(cond.right) == 0
+                    and any(isinstance(s, ReturnStmt) for s in guard.then_block.stmts)
+                ):
+                    guarded = True
+                    break
+            if any(isinstance(n, CallExpr) and _member(n) is not None for n in _nodes(st)):
+                break
+        if not guarded:
+            return None
+
+    depth = 0
+    for node in _nodes(prog.items):
+        if isinstance(node, CallExpr) and id(node) not in inner:
+            target = _member(node)
+            if target is not None:
+                idx = fuel[target][1]
+                value = _int_lit(node.args[idx]) if idx < len(node.args) else None
+                if value is None or value < 0:
+                    return None
+                depth = max(depth, value)
+    return depth
+
+
 def _compute_call_order(
     prog: Program, tc: TypeCheckResult
 ) -> Tuple[List[str], Dict[str, Set[str]], List[Set[str]]]:
@@ -1748,6 +1858,9 @@ class _AaraVerifier:
         self.qr = qr
         self.elided_let_ids: Set[int] = set(elided_let_ids) if elided_let_ids else set()
         self._proved_clauses: Optional[Set[int]] = None
+        # Members of the mutually recursive group under analysis: their frames are counted apart.
+        self.fuel_scc: FrozenSet[str] = frozenset()
+        self.fuel_live: List[_SymPoly] = []
         # Loops accepted without a termination argument, one warning per source span.
         self.unended_loops: Dict[SourceSpan, Diagnostic] = {}
         self.fn_defs: Dict[str, FnDef] = {}
@@ -1767,20 +1880,14 @@ class _AaraVerifier:
     def verify_all(self) -> AaraCertificateReport:
         ordered, adj, sccs = _compute_call_order(self.prog, self.tc)
 
-        # Detect mutual recursion SCCs of size >= 2
+        # Mutual recursion is accepted only when a fuel parameter bounds its depth.
+        fuel_depths: Dict[str, int] = {}
         for scc in sccs:
             if len(scc) >= 2:
-                names = ", ".join(sorted(scc))
-                first_fn = self.fn_defs[sorted(scc)[0]]
-                raise ZcError.single(
-                    code="E5001",
-                    message=(
-                        f"mutually recursive function group {{{names}}} cannot be statically "
-                        f"stack-bounded (Farkas witness: [1] for cycle frame growth >= {_FRAME_CALL_BYTES})"
-                    ),
-                    span=first_fn.span,
-                    hint="refactor mutual recursion into direct decreasing recursion or bounded loops",
-                )
+                depth = _fuel_depth(self.prog, self.tc, self.fn_defs, scc)
+                if depth is None:
+                    self._reject_mutual_recursion(scc)
+                fuel_depths.update(dict.fromkeys(scc, depth))
 
         # Infer/parse size params and record constant call-site arguments
         for fn_name, fdef in self.fn_defs.items():
@@ -1788,9 +1895,12 @@ class _AaraVerifier:
         self._collect_call_site_sizes()
 
         # Analyze in bottom-up order (callees before callers)
-        for fn_name in ordered:
-            cert = self._analyze_and_solve_fn(self.fn_defs[fn_name])
-            self.certs[fn_name] = cert
+        for scc in sccs:
+            if any(name in fuel_depths for name in scc):
+                self._solve_fuel_scc(scc, fuel_depths[next(iter(scc))])
+                continue
+            for fn_name in scc:
+                self.certs[fn_name] = self._analyze_and_solve_fn(self.fn_defs[fn_name])
 
         # Preserve original program declaration order in final dict
         in_order: Dict[str, FnAaraCertificate] = {}
@@ -1798,6 +1908,59 @@ class _AaraVerifier:
             if isinstance(item, FnDef):
                 in_order[item.name] = self.certs[item.name]
         return AaraCertificateReport(functions=in_order, warnings=tuple(self.unended_loops.values()))
+
+    def _reject_mutual_recursion(self, scc: Set[str]) -> None:
+        names = ", ".join(sorted(scc))
+        raise ZcError.single(
+            code="E5001",
+            message=(
+                f"mutually recursive function group {{{names}}} cannot be statically "
+                f"stack-bounded (Farkas witness: [1] for cycle frame growth >= {_FRAME_CALL_BYTES})"
+            ),
+            span=self.fn_defs[sorted(scc)[0]].span,
+            hint=(
+                "refactor mutual recursion into direct decreasing recursion or bounded loops, or "
+                "give every member an unsigned `#[aara(n = fuel)]` that each call passes as `fuel - 1`"
+            ),
+        )
+
+    def _solve_fuel_scc(self, scc: Set[str], depth: int) -> None:
+        """What one frame holds across a call, once per unit of fuel, plus the deepest frame."""
+        self.fuel_scc = frozenset(scc)
+        self.fuel_live = []
+        deepest = 0
+        for name in sorted(scc):
+            cert = self._analyze_and_solve_fn(self.fn_defs[name])
+            grows = any(v for k, v in cert.coeffs_q.items() if k != "1")
+            if grows or not self.fn_return_net_bytes[name].is_zero():
+                self._reject_mutual_recursion(scc)
+            deepest = max(deepest, cert.hwm_bytes_const + _FRAME_CALL_BYTES)
+        self.fuel_scc = frozenset()
+        if not all(live.is_const() for live in self.fuel_live):
+            self._reject_mutual_recursion(scc)
+        frame = _FRAME_CALL_BYTES + max((live.const_val() for live in self.fuel_live), default=0)
+        total = frame * depth + deepest
+        if total > _FUEL_STACK_LIMIT_BYTES:
+            self._reject_mutual_recursion(scc)
+        bnames = basis_names_for_degree(1)
+        for name in sorted(scc):
+            self.certs[name] = FnAaraCertificate(
+                fn_name=name,
+                size_param=None,
+                degree=1,
+                coeffs_q={k: Fraction(total if k == "1" else 0) for k in bnames},
+                denom=1,
+                coeffs_int={k: total if k == "1" else 0 for k in bnames},
+                hwm_bytes_const=total,
+                hwm_expr_desc=f"{frame} B * {depth} fuel + {deepest} B",
+                budget_bytes=None,
+                lp_status="FUEL_BOUND",
+                dual_verified=False,  # counted from the fuel, no LP was solved
+                aara_lp_rows=0,
+                aara_lp_cols=0,
+                lp_matrix_int=None,
+                max_depth_cert=f"fuel_scc({len(scc)}):depth<={depth}",
+            )
 
     def _infer_size_param(
         self, fdef: FnDef
@@ -4077,10 +4240,12 @@ class _FnBodyWalker:
             self.nonneg_vars.add(vname)
         self.rel_guards |= self._extract_rel_guards(cond, negate=negate)
 
-    def _rel_to_nonneg_sympoly(self, rel: _IntRelation, span: SourceSpan) -> Optional[_SymPoly]:
+    def _rel_to_nonneg_sympoly(
+        self, rel: _IntRelation, span: SourceSpan, *, record_neg_cap: bool = False
+    ) -> Optional[_SymPoly]:
         if rel.kind == "const":
             if rel.val < 0:
-                if self.negative_vararray_cap_span is None:
+                if record_neg_cap and self.negative_vararray_cap_span is None:
                     self.negative_vararray_cap_span = span
                 return None
             return _SymPoly.const(rel.val)
@@ -4433,7 +4598,7 @@ class _FnBodyWalker:
                         self.vm_arrs.add(name)
                 if isinstance(stmt.init, VarArrayNewExpr):
                     rel = self._eval_int_rel(stmt.init.cap)
-                    sp = self._rel_to_nonneg_sympoly(rel, stmt.init.span)
+                    sp = self._rel_to_nonneg_sympoly(rel, stmt.init.span, record_neg_cap=True)
                     if sp is not None:
                         self.arr_caps[name] = sp
                 elif isinstance(stmt.init, VarArrayLitExpr):
@@ -5014,6 +5179,16 @@ class _FnBodyWalker:
             rty = self.tc.type_of(recv)
             return isinstance(rty, (SliceTy, FixedArrayTy))
 
+        def _is_invariant_int(e: Expr) -> bool:
+            """An integer variable the loop neither assigns nor lends to a callee.
+            Its value is unknown, so it only bounds a loop that allocates nothing."""
+            if not allow_untracked_slice_len or has_cond_inits:
+                return False
+            if not isinstance(e, IdentExpr) or e.name in mut_set or e.name in self.tc.consts:
+                return False
+            ty = self.tc.type_of(e)
+            return ty is not None and is_int_type(ty) and e.name not in _written_by_calls(self.tc, (cond, body))
+
         def _extract_cmp(op: str, lhs: Expr, rhs: Expr) -> None:
             if isinstance(lhs, IdentExpr):
                 vname = lhs.name
@@ -5028,7 +5203,7 @@ class _FnBodyWalker:
                     bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
                     if bpoly is not None:
                         candidates.append((vname, "up", bpoly))
-                    elif _is_invariant_slice_len(rhs):
+                    elif _is_invariant_slice_len(rhs) or _is_invariant_int(rhs):
                         candidates.append((vname, "up", None))
             elif (
                 op in ("<", "<=")
@@ -6205,6 +6380,24 @@ class _FnBodyWalker:
             )
         return False
 
+    def _may_set_back(self, node: Any, vname: str, direction: str, pos_step_vars: Optional[Set[str]]) -> bool:
+        """True unless every write to `vname` under `node` is a step in `direction`.
+
+        A branch that only steps on some of its paths (an inner scanning loop) then
+        leaves the progress already made in place.
+        """
+        if not self._mentions_assign(node, vname):
+            return False
+        for n in _nodes(node):
+            if isinstance(n, AssignStmt) and isinstance(n.target, IdentExpr) and n.target.name == vname:
+                if self._classify_assign_progress(
+                    n.value, vname, direction, op=n.op, pos_step_vars=pos_step_vars
+                ) is None:
+                    return True
+            if any(not ci.is_decl and ci.name == vname for ci in getattr(n, "cond_inits", ())):
+                return True
+        return False
+
     def _verify_if_progress(
         self,
         ife: IfExpr,
@@ -6241,7 +6434,7 @@ class _FnBodyWalker:
         if ife.else_branch is None:
             # One-armed if: if it modifies vname negatively or continues without progressing, reject
             if p_then is None and (
-                self._mentions_assign(ife.then_block, vname)
+                self._may_set_back(ife.then_block, vname, direction, pos_step_vars)
                 or (
                     not already_progressed
                     and self._contains_continue(ife.then_block, target_label=loop_label)
@@ -6276,7 +6469,7 @@ class _FnBodyWalker:
         if (
             p_then is None
             and (
-                self._mentions_assign(ife.then_block, vname)
+                self._may_set_back(ife.then_block, vname, direction, pos_step_vars)
                 or (
                     not already_progressed
                     and self._contains_continue(ife.then_block, target_label=loop_label)
@@ -6285,7 +6478,7 @@ class _FnBodyWalker:
         ) or (
             p_else is None
             and (
-                self._mentions_assign(ife.else_branch, vname)
+                self._may_set_back(ife.else_branch, vname, direction, pos_step_vars)
                 or (
                     not already_progressed
                     and self._contains_continue(ife.else_branch, target_label=loop_label)
@@ -6742,7 +6935,7 @@ class _FnBodyWalker:
             if isinstance(ty, VarArrayTy):
                 elem_sz = max(1, c_size_estimate(ty.elem, self.tc.enums, self.tc.structs))
             rel = self._eval_int_rel(expr.cap)
-            sp = self._rel_to_nonneg_sympoly(rel, expr.span)
+            sp = self._rel_to_nonneg_sympoly(rel, expr.span, record_neg_cap=True)
             if sp is None:
                 if self.negative_vararray_cap_span is not None:
                     if self.negative_vararray_cap_expr is None:
@@ -6823,7 +7016,7 @@ class _FnBodyWalker:
             if isinstance(ty, ChanTy):
                 elem_sz = max(8, c_size_estimate(ty.elem, self.tc.enums, self.tc.structs))
             rel = self._eval_int_rel(expr.cap)
-            sp = self._rel_to_nonneg_sympoly(rel, expr.span)
+            sp = self._rel_to_nonneg_sympoly(rel, expr.span, record_neg_cap=True)
             if sp is None:
                 if self.invalid_poly_span is None:
                     self.invalid_poly_span = expr.span
@@ -6917,6 +7110,10 @@ class _FnBodyWalker:
             return acc
 
         if ct.kind == "fn":
+            if ct.name in self.v.fuel_scc:
+                # What this frame still holds while the callee runs, as for self-recursion.
+                self.v.fuel_live.extend(self._live_net + nv for nv in acc.net_vecs)
+                return acc
             if ct.name == self.fdef.name:
                 # Self-recursive call: record for recurrence constraint emission
                 arg_rels = tuple(self._eval_int_rel(a) for a in expr.args)

@@ -7146,6 +7146,25 @@ class _C11Codegen:
                 self._emit_chan_let(stmt.bind, ty, stmt.init, dec, mult)
                 return
 
+            ct = self.tc.call_targets.get(id(stmt.init))
+            if (
+                ct is not None and ct.kind == "builtin" and ct.name == "zeroed"
+                and isinstance(ty, StructTy)
+                and c_size_estimate(ty, self.tc.enums, self.tc.structs) >= _STATIC_BUF_THRESHOLD
+            ):
+                # Clear the variable itself: a temporary would hold a large struct twice.
+                c_name = self._fresh_c_var(stmt.bind.name)
+                storage = "static " if self._can_use_static_storage() else ""
+                self._emit_line(f"{storage}{self._c_val_type(ty)} {c_name};")
+                self._emit_line(f"memset(&{c_name}, 0, sizeof({c_name}));")
+                self._bind_var(
+                    _VarBinding(
+                        zc_name=stmt.bind.name, c_name=c_name, ty=ty, mult=mult,
+                        storage=dec, is_mut=stmt.bind.is_mut,
+                    )
+                )
+                return
+
             is_any = False
             if isinstance(ty, VarArrayTy):
                 val_expr = self._emit_vararray_as_any(stmt.init, invalidate_src=True)

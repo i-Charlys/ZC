@@ -6734,6 +6734,19 @@ class _FnEmitter:
     # Local Variable Declaration (Handles Cursors, Pool Nodes, Stack Malloc, Static Const)
     # ------------------------------------------------------------------
 
+    def _passed_as_span_array(self, name: str) -> bool:
+        for e in _walk_exprs_in_stmt(self.fn.body):
+            if not (isinstance(e, CCall) and isinstance(e.callee, CIdent)):
+                continue
+            callee = self.L.funcs_by_name.get(e.callee.name)
+            if callee is None:
+                continue
+            for arg, param in zip(e.args, callee.params):
+                u = _unwrap_cast(arg)
+                if isinstance(u, CIdent) and u.name == name and (callee.name, param.name) in self.L.span_array_params:
+                    return True
+        return False
+
     def _emit_var_decl(self, decl: CVarDecl) -> List[str]:
         L = self.L
         name = decl.name
@@ -6781,6 +6794,25 @@ class _FnEmitter:
                 is_fixed_array=True, array_len=ty.array_len, elem_zc_type=et,
             )
             return []
+
+        # A local `char *x[]` handed to a callee that reads it as an array of spans.
+        if (
+            ty.ptr_depth == 1 and len(ty.array_dims) == 1 and ty.kind in ("i8", "u8")
+            and isinstance(decl.init, CInitList) and not decl.init.designators
+            and self._passed_as_span_array(name)
+        ):
+            count = ty.array_dims[0] or len(decl.init.items)
+            self.pre_stmts = []
+            spans = [self._emit_span_value(item) for item in decl.init.items]
+            spans += ["_ZcSpan{ off: 0i64, len: 0i64 }"] * (count - len(spans))
+            lines, self.pre_stmts = list(self.pre_stmts), []
+            self.vars[name] = LocalVarInfo(
+                zc_name=zname, zc_type=f"_ZcSpan[{count}]", c_type=ty,
+                is_fixed_array=True, array_len=count, elem_zc_type="_ZcSpan",
+            )
+            self.declared_in_scope.add(zname)
+            lines.append(f"{zname}: _ZcSpan[{count}] := [{', '.join(spans)}]")
+            return lines
 
         # 2. Defunctionalized callback `const RangeCtx *r = (const RangeCtx *)ctx;` -> alias to `ctx`!
         cb_info = L.callbacks.get(self.fn.name)
