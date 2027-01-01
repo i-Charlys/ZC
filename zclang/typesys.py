@@ -717,6 +717,27 @@ class IncrementalViewInfo:
     is_pub: bool = False
 
 
+# A wave goes to several cores only if that can save at least this much: waking
+# sleeping workers costs some microseconds.
+PHASE_WAVE_MIN_GAIN_NS = 50_000
+
+
+@dataclass(frozen=True)
+class PhaseTraits:
+    """What a phase does beyond the columns it declares, through its calls too.
+
+    Two phases of a wave share no column, but they may still meet on a table's rows,
+    on an incremental view or in C code."""
+
+    structural: Tuple[str, ...] = ()  # tables whose rows or snapshot buffers it changes
+    touched: Tuple[str, ...] = ()  # every table it uses at all
+    written: Tuple[str, ...] = ()
+    views: Tuple[str, ...] = ()  # views it reads or syncs
+    extern: bool = False  # calls C
+    raw: bool = False
+    whole: Tuple[str, ...] = ()  # tables it reads by whole rows (`get`, snapshots...)
+
+
 @dataclass(frozen=True)
 class PhaseInfo:
     """Resolved `phase` declaration with expanded `(table, state, column)` footprints."""
@@ -729,6 +750,9 @@ class PhaseInfo:
     exec_space: str
     ast_node: PhaseDef
     is_pub: bool = False
+    every: int = 1  # rhythm: due when the instant of `run_phases_at` % every == after
+    after: int = 0
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -742,9 +766,11 @@ class ForEachInfo:
 
 @dataclass(frozen=True)
 class RunPhasesInfo:
-    """Resolved `run_phases(P1, P2, ...)` schedule invocation metadata."""
+    """Resolved `run_phases(P1, P2, ...)` or `run_phases_at(t, P1, ...)` metadata."""
 
     phase_names: Tuple[str, ...]
+    timed: bool = False  # the first argument is the instant
+    budgeted: bool = False  # then comes the time budget in nanoseconds
 
 
 @dataclass(frozen=True)
@@ -802,6 +828,9 @@ class TypedProgram:
     run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
     table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
+    # Columns each phase really reads (`reads(...)` may list more, `writes(...)` may hide some).
+    phase_used_reads: Dict[str, Set[Tuple[str, str, str]]] = field(default_factory=dict)
+    phase_traits: Dict[str, PhaseTraits] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -856,6 +885,14 @@ class TypeCheckResult:
     @property
     def ident_ctors(self) -> Dict[int, VarPatCtorInfo]:
         return self.typed_program.ident_ctors
+
+    @property
+    def phase_traits(self) -> Dict[str, PhaseTraits]:
+        return self.typed_program.phase_traits
+
+    @property
+    def phase_used_reads(self) -> Dict[str, Set[Tuple[str, str, str]]]:
+        return self.typed_program.phase_used_reads
 
     @property
     def call_targets(self) -> Dict[int, CallTargetInfo]:

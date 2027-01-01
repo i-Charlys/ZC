@@ -1618,6 +1618,9 @@ class _ComptimeLowerer:
                         span=item.span,
                         is_pub=item.is_pub,
                         exec_space=item.exec_space,
+                        every=item.every,
+                        after=item.after,
+                        optional=item.optional,
                     )
                 )
             else:

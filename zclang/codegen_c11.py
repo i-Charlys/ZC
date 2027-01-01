@@ -90,6 +90,7 @@ from zclang.storage_coloring import (
     StorageColorReport,
     VarStorageDecision,
 )
+from zclang.phase_parallel import wave_may_share_cores
 from zclang.typecheck import (
     _EXPLICIT_CAST_BUILTINS,
     _SIMD_LOAD_BUILTINS,
@@ -99,6 +100,7 @@ from zclang.typecheck import (
     _WIRE_WRITE_BUILTINS,
 )
 from zclang.typesys import (
+    PHASE_WAVE_MIN_GAIN_NS,
     BOOL_TY,
     F32_TY,
     F64_TY,
@@ -695,6 +697,7 @@ class _C11Codegen:
         gpu_bundles_sink: Optional[List[Any]] = None,
         dbsp_report: Optional[Any] = None,
         phase_report: Optional[Any] = None,
+        phase_times: bool = False,
         ram_budget_rep: Optional[Any] = None,
     ) -> None:
         self.prog = prog
@@ -755,8 +758,11 @@ class _C11Codegen:
             self._phase_report = analyze_phase_schedules(prog, tc)
         self._zc20_defs: List[str] = []
         self._zc20_phase_defs: List[str] = []
+        self._phase_times = phase_times
+        self._zc20_timed_phases: List[str] = []
         self._zc20_phase_protos: List[str] = []
         self._zc20_wave_defs: List[str] = []
+        self._zc20_cost_defs: List[str] = []  # last duration of each phase, per budgeted call
         self._zc20_wave_id = 0
         self._zc20_needs_par_preamble = False
         self._table_col_ids: Dict[Tuple[str, str, str], int] = {}
@@ -3514,6 +3520,8 @@ class _C11Codegen:
             lines.append("")
         if self._zc20_phase_protos:
             lines.extend(self._zc20_phase_protos)
+        if self._zc20_timed_phases:
+            lines.extend(self._emit_phase_timer_c())
             lines.append("")
         if self._fn_protos:
             lines.extend(self._fn_protos)
@@ -3545,7 +3553,11 @@ class _C11Codegen:
                 lines.extend(self._par_loop_defs)
             lines.append("")
 
+        if self._zc20_cost_defs:
+            lines.extend(self._emit_clock_c())
+            lines.extend(self._zc20_cost_defs)
         if self._zc20_wave_defs:
+            lines.extend(self._emit_wave_clock_c())
             lines.extend(self._zc20_wave_defs)
             lines.append("")
 
@@ -18874,7 +18886,8 @@ class _C11Codegen:
             "    pthread_once(&g_zc_par_once, zc_par_pool_init_once);",
             "    ZcParCgPool *p = &g_zc_par_cg_pool;",
             "    uint32_t nt = p->nthreads;",
-            "    if (nt <= 1u || total < (uint64_t)nt || atomic_exchange_explicit(&p->busy, 1u, memory_order_acquire) != 0u) {",
+            "    /* min_par == 1: each item is a whole task (a phase), worth a core even when there are few. */",
+            "    if (nt <= 1u || (total < (uint64_t)nt && min_par > 1u) || atomic_exchange_explicit(&p->busy, 1u, memory_order_acquire) != 0u) {",
             "        fn(lo, hi, 0u, uctx);",
             "        if (out_chunks) { *out_chunks = 1u; }",
             "        return;",
@@ -21536,6 +21549,7 @@ class _C11Codegen:
         pm = _mangle_ident(pdef.name)
         c_fn_name = f"zc_phase_{pm}"
         self._zc20_phase_protos.append(f"static ZC_MAYBE_UNUSED void {c_fn_name}(void);")
+        body_name = f"{c_fn_name}_body" if self._phase_times else c_fn_name
 
         saved_state = (
             self._cur_fn, self._cur_ret_type, self._scopes, self._stmts, self._indent,
@@ -21575,8 +21589,103 @@ class _C11Codegen:
         ) = saved_state
 
         self._zc20_phase_defs.append(
-            f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n{body_code}\n}}"
+            f"static ZC_MAYBE_UNUSED void {body_name}(void) {{\n{body_code}\n}}"
         )
+        if self._phase_times:
+            self._zc20_timed_phases.append(pdef.name)
+            slot = len(self._zc20_timed_phases) - 1
+            self._zc20_phase_defs.append(
+                f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n"
+                f"    uint64_t t0 = zc_clock_ns();\n"
+                f"    {body_name}();\n"
+                f"    zc_pt_add({slot}u, zc_clock_ns() - t0);\n"
+                f"}}"
+            )
+
+    @staticmethod
+    def _emit_clock_c() -> List[str]:
+        """`zc_clock_ns`, shared by the wave timings and `--phase-times`."""
+        return [
+            "#ifndef ZC_CLOCK_NS_DEFINED",
+            "#define ZC_CLOCK_NS_DEFINED 1",
+            "#ifdef _WIN32",
+            "#  include <windows.h>",
+            "static uint64_t zc_clock_ns(void) {",
+            "    LARGE_INTEGER freq, now;",
+            "    (void)QueryPerformanceFrequency(&freq);",
+            "    (void)QueryPerformanceCounter(&now);",
+            "    uint64_t f = (uint64_t)freq.QuadPart, c = (uint64_t)now.QuadPart;",
+            "    return (c / f) * UINT64_C(1000000000) + (c % f) * UINT64_C(1000000000) / f;",
+            "}",
+            "#else",
+            "#  include <time.h>",
+            "static uint64_t zc_clock_ns(void) {",
+            "    struct timespec ts;",
+            "    (void)timespec_get(&ts, TIME_UTC);",
+            "    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;",
+            "}",
+            "#endif",
+            "#endif",
+        ]
+
+    @classmethod
+    def _emit_wave_clock_c(cls) -> List[str]:
+        return cls._emit_clock_c() + [
+            "#ifndef ZC_PHASE_PAR_MIN_NS",
+            "#ifdef _WIN32",
+            "/* Threads are created for each wave there, so more must be saved (not measured). */",
+            f"#define ZC_PHASE_PAR_MIN_NS UINT64_C({PHASE_WAVE_MIN_GAIN_NS * 10})",
+            "#else",
+            f"#define ZC_PHASE_PAR_MIN_NS UINT64_C({PHASE_WAVE_MIN_GAIN_NS})",
+            "#endif",
+            "#endif",
+            "/* What several cores could save: all phases but the longest one. */",
+            "static ZC_RT_UNUSED int zc_wave_pays(const uint64_t *ns, unsigned n) {",
+            "    uint64_t sum = 0u, longest = 0u;",
+            "    for (unsigned i = 0u; i < n; ++i) {",
+            "        sum += ns[i];",
+            "        if (ns[i] > longest) { longest = ns[i]; }",
+            "    }",
+            "    return sum - longest >= ZC_PHASE_PAR_MIN_NS;",
+            "}",
+        ]
+
+    def _emit_phase_timer_c(self) -> List[str]:
+        """Counters behind `--phase-times`, written out when the program exits."""
+        names = self._zc20_timed_phases
+        n = len(names)
+        labels = ", ".join(f'"{name}"' for name in names)
+        return [
+            "#include <stdatomic.h>",
+            "#include <stdio.h>",
+            "#include <stdlib.h>",
+            *self._emit_clock_c(),
+            f"static const char *const zc_pt_name[{n}] = {{ {labels} }};",
+            f"static _Atomic uint64_t zc_pt_ns[{n}];",
+            f"static _Atomic uint64_t zc_pt_calls[{n}];",
+            "static atomic_flag zc_pt_registered = ATOMIC_FLAG_INIT;",
+            "static void zc_pt_dump(void) {",
+            '    const char *path = getenv("ZC_PHASE_TIMES");',
+            '    FILE *f = path != NULL ? fopen(path, "w") : stderr;',
+            "    if (f == NULL) { f = stderr; }",
+            '    fputs("{\\"phases\\": {", f);',
+            "    const char *sep = \"\";",
+            f"    for (unsigned i = 0u; i < {n}u; ++i) {{",
+            "        uint64_t calls = atomic_load(&zc_pt_calls[i]);",
+            "        if (calls == 0u) { continue; }",
+            '        fprintf(f, "%s\\"%s\\": {\\"calls\\": %llu, \\"ns\\": %llu}", sep, zc_pt_name[i],',
+            "                (unsigned long long)calls, (unsigned long long)atomic_load(&zc_pt_ns[i]));",
+            '        sep = ", ";',
+            "    }",
+            '    fputs("}}\\n", f);',
+            "    if (f != stderr) { (void)fclose(f); }",
+            "}",
+            "static void zc_pt_add(unsigned slot, uint64_t ns) {",
+            "    if (!atomic_flag_test_and_set(&zc_pt_registered)) { (void)atexit(zc_pt_dump); }",
+            "    atomic_fetch_add(&zc_pt_ns[slot], ns);",
+            "    atomic_fetch_add(&zc_pt_calls[slot], 1u);",
+            "}",
+        ]
 
     def _emit_for_each_stmt(self, stmt: ForEachStmt) -> None:
         fe = self.tc.for_each_info[id(stmt)]
@@ -21862,33 +21971,128 @@ class _C11Codegen:
     def _emit_run_phases_call(self, expr: CallExpr) -> str:
         assert self._phase_report is not None
         plan = self._phase_report.schedule_by_call[id(expr)]
+        due: Dict[str, str] = {}  # C condition of each phase that does not run every time
+        info_call = self.tc.run_phases_calls[id(expr)]
+        if info_call.timed:
+            instant = self._emit_expr(expr.args[0])
+            ty = self.tc.type_of(expr.args[0])
+            unsigned = isinstance(ty, PrimTy) and ty.name.startswith("u")
+            self._zc20_wave_id += 1
+            tick = f"zc_instant_{self._zc20_wave_id}"
+            self._emit_line(f"const {'uint64_t' if unsigned else 'int64_t'} {tick} = {instant};")
+            self._emit_line(f"(void){tick};")
+            for name in plan.phase_order:
+                info = self.tc.phases[name]
+                if info.every == 1:
+                    continue
+                if unsigned:
+                    due[name] = f"{tick} % UINT64_C({info.every}) == UINT64_C({info.after})"
+                else:
+                    n = f"INT64_C({info.every})"
+                    due[name] = f"({tick} % {n} + {n}) % {n} == INT64_C({info.after})"
+
+        # With a time budget: an optional phase runs only if what it took last time
+        # still fits, after the phases that must run have had theirs.
+        cost: Dict[str, str] = {}  # C lvalue: last duration of each phase
+        optional: Set[str] = set()
+        flat = [name for w in plan.waves for name in w.phases]
+        if info_call.budgeted:
+            optional = {name for name in flat if self.tc.phases[name].optional}
+            arg = expr.args[1 if info_call.timed else 0]
+            ty = self.tc.type_of(arg)
+            unsigned = isinstance(ty, PrimTy) and ty.name.startswith("u")
+            value = self._emit_expr(arg)
+            self._zc20_wave_id += 1
+            cid = self._zc20_wave_id
+            budget, start = f"zc_budget_{cid}", f"zc_start_{cid}"
+            if unsigned:
+                self._emit_line(f"const uint64_t {budget} = (uint64_t)({value});")
+            else:
+                self._emit_line(f"const int64_t zc_ns_{cid} = (int64_t)({value});")
+                self._emit_line(f"const uint64_t {budget} = zc_ns_{cid} < 0 ? 0u : (uint64_t)zc_ns_{cid};")
+            self._emit_line(f"const uint64_t {start} = zc_clock_ns();")
+            self._emit_line(f"(void){budget}; (void){start};")
+            names = list(dict.fromkeys(plan.phase_order))
+            self._zc20_cost_defs.append(f"static ZC_RT_UNUSED uint64_t zc_cost_{cid}[{len(names)}];")
+            cost = {name: f"zc_cost_{cid}[{i}]" for i, name in enumerate(names)}
+
+        def fits(pname: str, rest_from: int) -> str:
+            """Decide now whether an optional phase runs; returns the C flag."""
+            rest = [
+                f"({due[r]} ? {cost[r]} : 0u)" if r in due else cost[r]
+                for r in flat[rest_from:] if r not in optional
+            ]
+            self._zc20_wave_id += 1
+            flag = f"zc_go_{self._zc20_wave_id}"
+            need = " + ".join([f"(zc_clock_ns() - {start})", cost[pname]] + rest)
+            cond = f"({due[pname]}) && " if pname in due else ""
+            self._emit_line(f"const int {flag} = {cond}{need} < {budget};")
+            # A skipped phase forgets part of its last duration, so it gets another try.
+            when = f"({due[pname]}) && " if pname in due else ""
+            self._emit_line(f"if ({when}!{flag}) {{ {cost[pname]} -= {cost[pname]} / 8u; }}")
+            return flag
+
+        def run(pname: str, pos: int) -> None:
+            call = f"zc_phase_{_mangle_ident(pname)}();"
+            cond = fits(pname, pos + 1) if pname in optional else due.get(pname)
+            if cost:
+                call = f"{{ const uint64_t zc_t0 = zc_clock_ns(); {call} {cost[pname]} = zc_clock_ns() - zc_t0; }}"
+            self._emit_line(f"if ({cond}) {{ {call} }}" if cond else call)
+
+        pos = 0  # position in `flat` of the next phase to run
         for w in plan.waves:
+            first, pos = pos, pos + len(w.phases)
             if len(w.phases) == 1:
-                pm = _mangle_ident(w.phases[0])
-                self._emit_line(f"zc_phase_{pm}();")
+                run(w.phases[0], first)
+            elif not wave_may_share_cores(
+                w.phases,
+                self.tc.phase_traits,
+                self._dbsp_report.subscribers if self._dbsp_report is not None else {},
+            ):
+                for i, pname in enumerate(w.phases):
+                    run(pname, first + i)
             else:
                 self._zc20_needs_par_preamble = True
                 self._zc20_wave_id += 1
                 wid = self._zc20_wave_id
                 wfn = f"zc_phase_wave_fn_{wid}"
+                n = len(w.phases)
                 cases: List[str] = []
                 for idx_p, pname in enumerate(w.phases):
                     pm = _mangle_ident(pname)
                     cases.append(f"        case {idx_p}: zc_phase_{pm}(); break;")
                 self._zc20_wave_defs.append(
+                    f"static ZC_RT_UNUSED uint64_t zc_wave_ns_{wid}[{n}];\n"
                     f"static ZC_RT_UNUSED void {wfn}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
-                    f"    (void)zc_tid; (void)zc_uctx;\n"
+                    f"    const int *zc_due = (const int *)zc_uctx;\n"
+                    f"    (void)zc_tid;\n"
                     f"    for (int64_t zc_pi = zc_lo; zc_pi < zc_hi; ++zc_pi) {{\n"
+                    f"        if (!zc_due[zc_pi]) {{ continue; }}\n"
+                    f"        uint64_t zc_t0 = zc_clock_ns();\n"
                     f"        switch (zc_pi) {{\n"
                     + "\n".join(cases)
                     + "\n        default: break;\n"
                     f"        }}\n"
+                    f"        zc_wave_ns_{wid}[zc_pi] = zc_clock_ns() - zc_t0;\n"
                     f"    }}\n"
                     f"}}"
                 )
-                self._emit_line(
-                    f"zc_par_dispatch_min(INT64_C(0), INT64_C({len(w.phases)}), 1u, {wfn}, NULL, NULL);"
+                # The last timings of the phases due now decide; the first run is in order.
+                flags = ", ".join(
+                    fits(pname, first) if pname in optional else due.get(pname, "1") for pname in w.phases
                 )
+                known = ", ".join(f"zc_due[{i}] ? zc_wave_ns_{wid}[{i}] : 0u" for i in range(n))
+                self._emit_line(f"{{ int zc_due[{n}] = {{ {flags} }};")
+                self._emit_line(f"  const uint64_t zc_known[{n}] = {{ {known} }};")
+                self._emit_line(
+                    f"  if (zc_wave_pays(zc_known, {n}u)) "
+                    f"{{ zc_par_dispatch_min(INT64_C(0), INT64_C({n}), 1u, {wfn}, zc_due, NULL); }} "
+                    f"else {{ {wfn}(INT64_C(0), INT64_C({n}), 0u, zc_due); }}"
+                )
+                for i, pname in enumerate(w.phases):
+                    if cost:
+                        self._emit_line(f"  if (zc_due[{i}]) {{ {cost[pname]} = zc_wave_ns_{wid}[{i}]; }}")
+                self._emit_line("}")
         return "0u"
 
 
@@ -22003,6 +22207,7 @@ def emit_c11(
     gpu_bundles_sink: Optional[List[Any]] = None,
     dbsp_report: Optional[Any] = None,
     phase_report: Optional[Any] = None,
+    phase_times: bool = False,
     ram_budget_rep: Optional[Any] = None,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
@@ -22024,6 +22229,7 @@ def emit_c11(
         gpu_bundles_sink=gpu_bundles_sink,
         dbsp_report=dbsp_report,
         phase_report=phase_report,
+        phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
     ).generate()
 

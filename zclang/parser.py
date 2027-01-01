@@ -1334,6 +1334,9 @@ class Parser:
         transitions: List[PhaseTransition] = []
         exec_space = "auto"
         seen_on = False
+        every: Optional[Expr] = None
+        after: Optional[Expr] = None
+        optional = False
 
         while not self._at(TokenKind.LBRACE) and not self._at(TokenKind.EOF):
             ct = self._cur()
@@ -1395,6 +1398,21 @@ class Parser:
                 self._expect(
                     TokenKind.RPAREN, "expected `)` or `,` inside `phase` `transitions(...)` clause"
                 )
+            elif ct.kind == TokenKind.IDENT and ct.lexeme == "optional" and not optional:
+                self._advance()  # contextual `optional`
+                optional = True
+            elif ct.kind == TokenKind.IDENT and ct.lexeme == "every":
+                if every is not None:
+                    raise ZcError.single(
+                        code="E1005",
+                        message=f"duplicate `every` clause on `phase {name_tok.lexeme}`",
+                        span=ct.span,
+                    )
+                self._advance()  # contextual `every`
+                every = self._parse_phase_count("every")
+                if self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "after":
+                    self._advance()  # contextual `after`
+                    after = self._parse_phase_count("after")
             elif ct.kind == TokenKind.IDENT and ct.lexeme == "on":
                 if seen_on:
                     raise ZcError.single(
@@ -1421,7 +1439,7 @@ class Parser:
                 raise ZcError.single(
                     code="E1005",
                     message=(
-                        f"expected `reads(...)`, `writes(...)`, `transitions(...)`, `on <space>`, or `{{` "
+                        f"expected `reads(...)`, `writes(...)`, `transitions(...)`, `every N [after K]`, `optional`, `on <space>`, or `{{` "
                         f"in `phase {name_tok.lexeme}`, found `{ct.lexeme or ct.kind.value}`"
                     ),
                     span=ct.span,
@@ -1439,7 +1457,19 @@ class Parser:
             span=start_span.merge(body.span),
             is_pub=is_pub,
             exec_space=exec_space,
+            every=every,
+            after=after,
+            optional=optional,
         )
+
+    def _parse_phase_count(self, clause: str) -> Expr:
+        """A whole number or a const name: what follows `every` and `after` on a phase."""
+        tok = self._cur()
+        if tok.kind == TokenKind.INT_LIT:
+            self._advance()
+            return LitExpr(kind="int", value=tok.int_value, suffix=tok.int_suffix, span=tok.span)
+        name = self._expect_ident_like(f"expected a whole number or a const name after `{clause}`")
+        return IdentExpr(name=name.lexeme, span=name.span)
 
     def _parse_flags_def(
         self,
