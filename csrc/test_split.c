@@ -34,7 +34,7 @@ struct Sim {
     uint64_t disturb; /* CPU rows are this much slower while the device works */
     uint64_t submits;
     /* the one submission in flight */
-    uint64_t ticket, ready_ps, count;
+    uint64_t ticket, ready_ps, first, count;
     uint32_t group;
     Kernel kernel[KERNELS];
 };
@@ -62,9 +62,10 @@ static uint64_t dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t c
     if (s->refuse || s->ticket != 0u) {
         return 0u;
     }
-    assert(first == 0u && group < KERNELS);
+    assert(first % 256u == 0u && group < KERNELS);
     Kernel *k = &s->kernel[group];
     s->group = group;
+    s->first = first;
     s->count = count;
     s->ready_ps = s->now_ps + s->launch_ps + count * (k->move_ps + k->dev_ps);
     s->ticket = ++s->submits;
@@ -92,7 +93,7 @@ static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint6
     if (s->fail) {
         return false;
     }
-    for (uint64_t i = 0u; i < s->count; ++i) {
+    for (uint64_t i = s->first; i < s->first + s->count; ++i) {
         s->kernel[s->group].out[i] += value(s->group, i);
     }
     s->now_ps += s->count * s->kernel[s->group].back_ps;
@@ -182,7 +183,7 @@ static void run_init(Run *r, const Scenario *sc) {
 static uint64_t run_wave(Run *r) {
     for (int i = 0; i < r->sc->kernels; ++i) {
         memset(r->sim->kernel[i].out, 0, sizeof(r->sim->kernel[i].out));
-        r->work[i] = (ZcSplitWork){&r->group[i], r->sc->rows[i], 0u};
+        r->work[i] = (ZcSplitWork){.group = &r->group[i], .rows = r->sc->rows[i]};
     }
     uint64_t t0 = r->sim->now_ps;
     zc_split_wave(&r->split, r->work, (size_t)r->sc->kernels);
@@ -258,7 +259,12 @@ int main(void) {
         run_init(&r, &sc);
         uint64_t fast = settle(&r, 20);
         r.sim->kernel[0].dev_ps = 100000;
-        uint64_t slow = settle(&r, 40);
+        settle(&r, 300); /* past the next measure of the costs */
+        uint64_t slow = 0u;
+        for (int t = 0; t < 32; ++t) {
+            slow += run_wave(&r);
+        }
+        slow /= 32u;
         assert(slow <= model_ps(&sc, 0, 0u) + model_ps(&sc, 0, 0u) / 20u);
         r.sim->kernel[0].dev_ps = 1000;
         uint64_t again = settle(&r, 600); /* found again by the periodic probe */
@@ -287,6 +293,40 @@ int main(void) {
                (unsigned long long)(sum / 32u / 1000000u), (unsigned long long)(cpu / 1000000u));
         assert(sum / 32u <= cpu + cpu / 20u);
         free(r.sim);
+    }
+
+    /* Loop times measured on two real machines (ms for the whole loop: CPU,
+     * then device with its copies). The very first call must already end on the
+     * faster side, and stay there although splitting goes badly on the first. */
+    {
+        static const Scenario REAL[] = {
+            /* Apple M1: 31 on the CPU, 24 on the card */
+            {"M1, first call and after", 1, {100000}, {310000}, {40000}, {100000}, {97000}, 500000000},
+            /* i7-12700K and Arc A380: 11 on the CPU, 22 to 25 on the card */
+            {"i7 and Arc A380", 1, {100000}, {110000}, {40000}, {160000}, {30000}, 200000000},
+        };
+        for (size_t i = 0u; i < 2u; ++i) {
+            const Scenario *sc = &REAL[i];
+            uint64_t cpu = model_ps(sc, 0, 0u);
+            uint64_t dev = model_ps(sc, 0, sc->rows[0]);
+            Run r;
+            run_init(&r, sc);
+            r.sim->disturb = 3u; /* both at once does badly, as on the M1 */
+            uint64_t first = run_wave(&r);
+            uint64_t rest = r.work[0].hi - r.work[0].lo;
+            assert(r.work[0].device_rows == (dev < cpu ? rest : 0u));
+            uint64_t later = 0u;
+            for (int t = 0; t < 256; ++t) {
+                later += run_wave(&r);
+            }
+            later /= 256u;
+            printf("%-26s CPU %llu, card %llu, first call %llu, then %llu on average\n", sc->name,
+                   (unsigned long long)(cpu / 1000000u), (unsigned long long)(dev / 1000000u),
+                   (unsigned long long)(first / 1000000u), (unsigned long long)(later / 1000000u));
+            uint64_t faster = dev < cpu ? dev : cpu;
+            assert(later <= faster + faster / 20u);
+            free(r.sim);
+        }
     }
 
     /* A refusing or failing device changes the time, never the rows. */
