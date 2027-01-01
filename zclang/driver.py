@@ -2215,6 +2215,8 @@ def compile_source(
     durations_path: Optional[str] = None,
     cores: int = 4,
     critical_svg: Optional[str] = None,
+    dump_situations: bool = False,
+    no_situations: bool = False,
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
@@ -2311,11 +2313,12 @@ def compile_source(
     if critical_path or critical_svg:
         _print_critical_path(prog, tc, phase_rep, durations_path, cores, critical_svg, filename)
 
-    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats:
+    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
     gpu_bundles: List[Any] = []
+    situation_rows: List[Dict[str, Any]] = []
     c_code = emit_c11(
         prog,
         tc,
@@ -2337,7 +2340,20 @@ def compile_source(
         phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
         prefetch=not no_prefetch,
+        # The cache is static memory: `--tiny` and `--ram-budget` keep the plain loop.
+        situations=not (no_situations or tiny or ram_budget is not None),
+        situation_sink=situation_rows,
     )
+
+    if dump_situations:
+        if not situation_rows:
+            print("per-situation loops: no `for e in Table.State` loop looked at")
+        for row in situation_rows:
+            head = f"line {row['line']} `{row['in']}` over {row['table']}:"
+            if row["per_situation"]:
+                print(f"{head} per situation (reads {', '.join(row['reads'])}; writes {', '.join(row['writes'])})")
+            else:
+                print(f"{head} per row, because {row['why_not']}")
 
     if print_stats:
         from zclang.ast import Block, GhostStmt, IfExpr, ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt, FnDef
@@ -2869,6 +2885,18 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="critical_svg",
         default=None,
         help="Draw the critical path chart to this SVG file",
+    )
+    parser.add_argument(
+        "--dump-situations",
+        dest="dump_situations",
+        action="store_true",
+        help="Say which table loops are computed once per distinct row situation, and why the others are not",
+    )
+    parser.add_argument(
+        "--no-situations",
+        dest="no_situations",
+        action="store_true",
+        help="Compute every table row, never reuse the result of an identical one",
     )
     parser.add_argument(
         "--no-fusion",
@@ -5325,6 +5353,7 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         and not ns.dump_phases
         and not ns.critical_path
         and not ns.critical_svg
+        and not ns.dump_situations
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
@@ -5425,6 +5454,8 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 durations_path=ns.durations,
                 cores=ns.cores,
                 critical_svg=ns.critical_svg,
+                dump_situations=ns.dump_situations,
+                no_situations=ns.no_situations,
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,

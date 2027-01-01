@@ -635,6 +635,24 @@ pub phase Physics
 
 **Degraded mode.** `phase Sparks optional ...` may be skipped. `run_phases_within(budget_ns, A, B)` (or `run_phases_at_within(instant, budget_ns, ...)`) always runs the other phases, and runs an optional one only if its last duration still fits in the budget after them. An optional phase may read anything, but no other phase may use what it writes, so skipping it never changes their results (`E5404`). It cannot use `raw`; what a C call does is not checked. It reads the clock, so `#[deterministic]` refuses it. A plain `run_phases` runs every phase.
 
+### One computation per distinct situation
+
+A `for e in Table.State` loop whose body depends only on the columns of `e`, its own
+locals and constants (pure functions of scalars allowed) gets the same writes for two
+rows that agree bit for bit on the columns read. When a row is expensive enough (a loop
+or a recursion in it, or about 64 operations), the compiled loop keeps a static cache
+`columns read -> columns written`, so each distinct *situation* is computed once, across
+rows and across calls. Results do not change: this is automatic, with no new syntax.
+
+* A loop that reads anything else (an outer variable, another row, the world), that
+  prints, calls C, or leaves a row with `break`, is compiled per row as before.
+* While running, a window with fewer than 1 repeat in 8 puts the cache to sleep.
+  All rows different then costs about 5 to 10% more than per row.
+* The cache is static memory (at most 2 MiB per loop). `--tiny`, `--ram-budget` and
+  compilers without GCC/Clang atomics (MSVC, CompCert) keep the per-row loop.
+* `--dump-situations` says which loops qualify and why the others do not;
+  `--no-situations` turns the rewrite off.
+
 ---
 
 ## 12. Toolchain CLI
@@ -660,7 +678,7 @@ pub phase Physics
 | `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
 | `zc lsp` / `--diag=human\|ai\|json\|sarif` | Language Server Protocol & structured diagnostics |
 
-Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--no-prefetch`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
+Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--no-prefetch`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--dump-situations`, `--no-situations`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
 
 ---
 
