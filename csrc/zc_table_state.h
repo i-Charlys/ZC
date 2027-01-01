@@ -130,6 +130,10 @@ typedef struct ZcColDesc {
     uint32_t elem_align;
 } ZcColDesc;
 
+/* Offset of a column in its arena: a cache line, so that no vector load of an
+ * aligned arena straddles two. */
+#define ZC_TABLE_COL_ALIGN ((size_t)64u)
+
 typedef struct ZcStatePartition {
     uint32_t count;
     uint32_t cap;
@@ -374,8 +378,8 @@ static inline size_t zc_table_required_bytes(
         off = zc_table_align_up(off, 4u) + (size_t)max_rows * sizeof(uint32_t);
         for (c = 0u; c < num_cols; ++c) {
             size_t al = (cols[c].elem_align >= 1u) ? (size_t)cols[c].elem_align : 1u;
-            if (al < 8u) {
-                al = 8u;
+            if (al < ZC_TABLE_COL_ALIGN) {
+                al = ZC_TABLE_COL_ALIGN;
             }
             off = zc_table_align_up(off, al) + (size_t)max_rows * (size_t)cols[c].elem_size;
         }
@@ -473,8 +477,8 @@ static inline int zc_table_init(
 
         for (c = 0u; c < num_cols; ++c) {
             size_t al = (cols[c].elem_align >= 1u) ? (size_t)cols[c].elem_align : 1u;
-            if (al < 8u) {
-                al = 8u;
+            if (al < ZC_TABLE_COL_ALIGN) {
+                al = ZC_TABLE_COL_ALIGN;
             }
             off = zc_table_align_up(off, al);
             p->col_data_off[c] = off;
@@ -484,7 +488,6 @@ static inline int zc_table_init(
             off = zc_table_align_up(off, 8u);
             p->dirty_bits_off[c] = off;
             p->dirty_count[c]    = 0u;
-            p->marked[c]         = 0u;
             off += (size_t)dwords * sizeof(uint64_t);
         }
     }

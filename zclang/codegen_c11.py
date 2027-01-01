@@ -85,7 +85,13 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.block_columns import MAX_LOOP_COLS, choose as choose_block_columns, loop_runs_by_block
-from zclang.column_plan import plan_loop as plan_columns, sole_writer_is_setter, takes_diffs
+from zclang.column_plan import (
+    one_thread_per_column,
+    plan_loop as plan_columns,
+    sole_writer_is_setter,
+    sums_to_test,
+    takes_diffs,
+)
 from zclang.errors import SourceSpan, ZcError
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
@@ -893,6 +899,9 @@ class _C11Codegen:
         if block_columns and self.uses_zc20_tables:
             self._choose_block_columns(situations, column_sink)
         self._column_bounds_ok = self.uses_zc20_tables and sole_writer_is_setter(prog)
+        self._columns_one_thread = self.uses_zc20_tables and one_thread_per_column(prog)
+        # Sums of a table loop whose overflow was tested for the rows being run.
+        self._tested_sums: Set[int] = set()
         self._column_ubs: Set[Tuple[str, int]] = set()
         self._direct_cols: Dict[Tuple[str, str], str] = {}
         # (row, column) -> (pointer, mark each row as it is written)
@@ -22297,7 +22306,7 @@ class _C11Codegen:
         for _ in range(num_states):
             off = self._zc20_align_up(off, 4) + max_rows * 4  # dense_to_slot
             for _, _, esz, eal in unified:
-                off = self._zc20_align_up(off, max(8, eal)) + max_rows * esz
+                off = self._zc20_align_up(off, max(64, eal)) + max_rows * esz  # ZC_TABLE_COL_ALIGN
             for _ in unified:
                 off = self._zc20_align_up(off, 8) + dwords * 8
         return self._zc20_align_up(off, 8) + 256
@@ -22522,7 +22531,7 @@ class _C11Codegen:
             tm = _mangle_ident(tname)
             defs.append(f"static ZcStateTable zc_tbl_{tm};")
             defs.append(
-                f"static _Alignas(8) uint8_t zc_tbl_{tm}_arena[{self._table_arena_bytes[tname]}u];"
+                f"static _Alignas(64) uint8_t zc_tbl_{tm}_arena[{self._table_arena_bytes[tname]}u];"
             )
             defs.append(f"static ZC_MAYBE_UNUSED ZcTableSnapshot zc_tbl_{tm}_snaps[8];")
             defs.append(
@@ -22536,7 +22545,7 @@ class _C11Codegen:
             defs.append(f"static ZC_MAYBE_UNUSED uint32_t zc_tbl_{tm}_patch_next = 0u;")
             defs.append(f"static ZC_MAYBE_UNUSED ZcStateTable zc_tbl_{tm}_forks[4];")
             defs.append(
-                f"static ZC_MAYBE_UNUSED _Alignas(8) uint8_t zc_tbl_{tm}_fork_bufs[4][{self._table_arena_bytes[tname]}u];"
+                f"static ZC_MAYBE_UNUSED _Alignas(64) uint8_t zc_tbl_{tm}_fork_bufs[4][{self._table_arena_bytes[tname]}u];"
             )
             defs.append(f"static ZC_MAYBE_UNUSED uint32_t zc_tbl_{tm}_fork_next = 0u;")
             defs.append(f"static bool zc_tbl_{tm}_ready = false;")
@@ -23485,7 +23494,11 @@ class _C11Codegen:
                     self._emit_line(f"(void){ptr};")
                     self._direct_cols[(stmt.var, col)] = ptr
             self._col_bounded_idx |= bounded
-            self._emit_for_each_stmt(stmt, start=start)
+            sums = self._testable_sums(stmt, fe, plan, stores) if plan is not None else []
+            if sums:
+                self._emit_by_packets(stmt, fe, tbl_tmp, sums, start, entry)
+            else:
+                self._emit_for_each_stmt(stmt, start=start)
             self._direct_cols = outer_direct
             self._direct_stores = outer_stores
             self._col_bounded_idx = outer_bounded
@@ -23581,6 +23594,114 @@ class _C11Codegen:
         self._indent -= 1
         self._emit_line("}")
 
+    # A packet of rows stays in the first cache level while it is tested and run.
+    _PACKET_ROWS = 4096
+
+    def _testable_sums(self, stmt: ForEachStmt, fe: Any, plan: Any, stores: Tuple[str, ...]) -> List[Tuple[Any, Any]]:
+        """The checked column sums of this loop that one pass over a packet can clear.
+
+        An overflow check on each row keeps the C compiler from working on several
+        rows at once; the same test made first on the whole packet does not.
+        """
+        if not self._columns_one_thread or self._cert_sink is not None or self._emit_gpu:
+            return []
+        columns = self.tc.tables[fe.table_name].state_map[fe.state_name].col_map
+        found = []
+        for term in sums_to_test(stmt, lambda n: self._lookup_var(n) is None and self._purity.is_pure(n)):
+            if term.col not in stores or (stmt.var, term.col) not in self._direct_cols:
+                continue
+            ty = columns[term.col].ty
+            if not isinstance(ty, PrimTy) or ty.name not in ("i32", "i64"):
+                continue
+            if self._is_proved_no_signed_overflow(term.op, term.stmt.target, term.stmt.value, ty):
+                continue
+            if term.kind == "lit":
+                top = _INT_TYPE_BOUNDS[ty.name][1]
+                if not -top <= term.operand <= top:
+                    continue
+            elif term.kind == "col":
+                if (stmt.var, term.operand) not in self._direct_cols or columns[term.operand].ty != ty:
+                    continue
+            else:
+                # A binding the loop cannot change: one that never changes, or a
+                # loop that assigns to no name at all (a name might be a reference).
+                vb = self._lookup_var(term.operand)
+                if vb is None or vb.ty != ty or (vb.is_mut and term.names_assigned):
+                    continue
+            found.append((term, ty))
+        return found
+
+    def _emit_by_packets(
+        self,
+        stmt: ForEachStmt,
+        fe: Any,
+        tbl_tmp: str,
+        sums: List[Tuple[Any, Any]],
+        start: Optional[str],
+        entry: Any,
+    ) -> None:
+        """Run a table loop packet by packet, without the checks a first pass cleared.
+
+        A packet where some row would overflow runs the checked copy, which traps
+        on the row and the statement it always did.
+        """
+        tm = _mangle_ident(fe.table_name)
+        sid = self.tc.tables[fe.table_name].state_map[fe.state_name].state_id
+        total, first, last, bad, at = (self._fresh_tmp(n) for n in ("rows", "first", "last", "over", "at"))
+        self._emit_line(f"uint32_t {total} = {tbl_tmp}->states[{sid}u].count;")
+        self._emit_line(
+            f"for (uint32_t {first} = {start or '0u'}, {last}; {first} < {total}; {first} = {last}) {{"
+        )
+        self._indent += 1
+        self._emit_line(
+            f"{last} = {total} - {first} < {self._PACKET_ROWS}u ? {total} : {first} + {self._PACKET_ROWS}u;"
+        )
+        self._emit_line(f"uint32_t {bad} = 0u;")
+        self._emit_line(f"for (uint32_t {at} = {first}; {at} < {last}; ++{at}) {{")
+        self._indent += 1
+
+        def load(col: str) -> str:
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+            return f"zc_tbl_{tm}_load_col_{cid}({self._direct_cols[(stmt.var, col)]}, {at})"
+
+        for term, ty in sums:
+            bits = 32 if ty.name == "i32" else 64
+            c_ty, u_ty = f"int{bits}_t", f"uint{bits}_t"
+            if term.kind == "lit":
+                step = term.operand if term.op == "+" else -term.operand
+                limit = f"INT{bits}_{'MAX' if step >= 0 else 'MIN'}"
+                cmp_op = ">" if step >= 0 else "<"
+                back = "-" if step >= 0 else "+"
+                self._emit_line(
+                    f"{bad} |= (uint32_t)({load(term.col)} {cmp_op} {limit} {back} INT{bits}_C({abs(step)}));"
+                )
+                continue
+            other = load(term.operand) if term.kind == "col" else self._emit_expr(term.stmt.value)
+            a, b, r = (self._fresh_tmp(n) for n in ("a", "b", "r"))
+            self._emit_line(f"{u_ty} {a} = ({u_ty}){load(term.col)};")
+            self._emit_line(f"{u_ty} {b} = ({u_ty})({c_ty}){other};")
+            self._emit_line(f"{u_ty} {r} = {a} {term.op} {b};")
+            # Signed overflow: the sum's sign differs from what the operands allow.
+            signs = f"({a} ^ {r}) & ({b} ^ {r})" if term.op == "+" else f"({a} ^ {b}) & ({a} ^ {r})"
+            self._emit_line(f"{bad} |= (uint32_t)(({signs}) >> {bits - 1});")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"if (ZC_RT_LIKELY({bad} == 0u)) {{")
+        self._indent += 1
+        outer = set(self._tested_sums)
+        self._tested_sums |= {id(term.stmt) for term, _ty in sums}
+        self._emit_for_each_stmt(stmt, start=first, end=last)
+        self._tested_sums = outer
+        self._guard_state = entry.copy()
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._emit_for_each_stmt(stmt, start=first, end=last)
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+
     def _emit_for_each_stmt(
         self,
         stmt: ForEachStmt,
@@ -23588,8 +23709,9 @@ class _C11Codegen:
         situations: Optional[str] = None,
         sit: Optional[Dict[str, Any]] = None,
         stop: Optional[str] = None,
+        end: Optional[str] = None,
     ) -> None:
-        """One copy of a table loop, from dense index `start`.
+        """One copy of a table loop, from dense index `start` to `end`.
 
         With `situations` or `sit`, it runs over the situations or through the
         cache, and leaves in `stop` the first row it did not do.
@@ -23611,7 +23733,7 @@ class _C11Codegen:
         if situations is not None:
             tbl_expr = f"{situations} != NULL ? {situations}->shadow : {tbl_expr}"
         self._emit_line(f"ZcStateTable *{tbl_tmp} = {tbl_expr};")
-        self._emit_line(f"uint32_t {cnt_tmp} = {tbl_tmp}->states[{sinfo.state_id}u].count;")
+        self._emit_line(f"uint32_t {cnt_tmp} = {end or f'{tbl_tmp}->states[{sinfo.state_id}u].count'};")
         removes = self._may_remove_rows(stmt.body, set())
         walked = removes or limit_expr is not None  # the loop goes over row handles
         used = self._block_cols_used(stmt, fe)
@@ -23866,7 +23988,7 @@ class _C11Codegen:
         tag = self._fresh_tmp("lz")
         emit = self._emit_line
         emit(f"static ZcStateTable {tag}_shadow;")
-        emit(f"static _Alignas(8) uint8_t {tag}_arena[{arena}u];")
+        emit(f"static _Alignas(64) uint8_t {tag}_arena[{arena}u];")
         emit(f"static uint32_t {tag}_ids[{tinfo.capacity}u], {tag}_index[{index_len}u];")
         emit(f"static ZcTableLazy {tag};")
         emit(f"if ({tag}.shadow == NULL) {{")
@@ -24040,7 +24162,9 @@ class _C11Codegen:
             self._emit_line(f"{c_ty} {old_tmp} = {old_val};")
             # Through the same emitter as any `a op b`, so a column is checked like a local:
             # signed overflow, `MIN / -1` and division by zero trap.
-            proved = self._is_proved_no_signed_overflow(stmt.op, target, stmt.value, col_ty)
+            proved = id(stmt) in self._tested_sums or self._is_proved_no_signed_overflow(
+                stmt.op, target, stmt.value, col_ty
+            )
             expr_c = self._emit_bin_c_expr(stmt.op, old_tmp, rhs_val, col_ty, no_ovf_proved=proved)
             self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({expr_c});")
         seen_by_a_view = self._views_may_read(rty.table_name, rty.state_name, target.field)
