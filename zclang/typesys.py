@@ -738,6 +738,7 @@ class ForEachInfo:
     table_name: str
     state_name: str
     is_instance: bool = False
+    upto_view: Optional[str] = None  # `for e in MinView.upto(limit)`
 
 
 @dataclass(frozen=True)

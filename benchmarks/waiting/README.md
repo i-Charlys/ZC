@@ -22,13 +22,21 @@ aimed at one thread has no equivalent.
 N tasks sleeping 10 times each on a virtual clock; the three versions print the
 same checksum. Best of 5, x86-64 cloud VM, 4 cores, GCC `-O2`:
 
-| tasks | table rows (ZC) | switch state machine (C) | ucontext coroutines (C) |
-| ---: | ---: | ---: | ---: |
-| 100 | 2.1 ms | 1.0 ms | 1.9 ms |
-| 1 000 | 19.4 ms | 1.5 ms | 9.0 ms |
-| 10 000 | 191 ms | 8.0 ms | 110 ms |
-| 16 000 | 314 ms | 12.7 ms | 221 ms |
+| tasks | ZC table, scan | ZC table, `upto` | same scan, C arrays | C arrays + index by due | state machine + heap (C) | ucontext coroutines (C) |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 2.3 ms | 1.8 ms | 1.2 ms | 1.0 ms | 1.0 ms | 1.8 ms |
+| 1 000 | 19.3 ms | 3.3 ms | 5.6 ms | 1.1 ms | 1.5 ms | 9.1 ms |
+| 10 000 | 191 ms | 25 ms | 46 ms | 1.5 ms | 7.9 ms | 102 ms |
+| 16 000 | 315 ms | 47 ms | 74 ms | 1.8 ms | 12.6 ms | 195 ms |
 
-The row version loses because each wake-up scans every sleeping row. A view can
-give the nearest deadline (`NextDue.min()`) but not the rows that reached it.
-Next thing to build: iterate a view's rows, so a wake-up costs only what is due.
+The gap to 8 ms was the implementation, not the model: rows with an index on the
+due time (`rows_indexed.c`) are the fastest of all.
+
+"Scan" is the first version: `NextDue.min()` gave the nearest deadline but not
+the rows that reached it, so each wake-up read every sleeping row. The view
+already keeps those rows in a heap; `for t in NextDue.upto(now)` reads them
+from it, and a write to a column no view uses no longer updates views.
+
+Still 3 times the state machine: the table pays a heap update, a hash lookup and
+a handle check per wake-up, and column access is about 4 times slower than a C
+array (cause not profiled).

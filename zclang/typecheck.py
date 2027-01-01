@@ -11506,7 +11506,27 @@ class TypeChecker:
                 message=f"duplicate nested loop label `{stmt.label}`",
                 span=stmt.span,
             )
-        iter_ty = self._synth_expr(stmt.iterable)
+        upto_view: Optional[str] = None
+        it = stmt.iterable
+        if isinstance(it, CallExpr) and isinstance(it.callee, FieldExpr) and it.callee.field == "upto":
+            recv = self._synth_expr(it.callee.target)
+            if is_error_type(recv):
+                return
+            if isinstance(recv, ViewRefTy):
+                upto_view = recv.view_name
+        if upto_view is not None:
+            vinfo = self.incremental_views[upto_view]
+            if vinfo.agg_op != "min" or vinfo.ast_node.group_by_expr is not None or len(it.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{upto_view}.upto(limit)` needs a `min` view without `group_by`, and one limit",
+                    span=it.span,
+                    hint=f"declare it as `incremental view {upto_view} := from Table.State min(column)`",
+                )
+            self._check_expr(it.args[0], I64_TY)
+            iter_ty: Type = TableRefTy(vinfo.source_table, vinfo.source_state)
+        else:
+            iter_ty = self._synth_expr(stmt.iterable)
         if is_error_type(iter_ty):
             return
         if not isinstance(iter_ty, TableRefTy):
@@ -11529,6 +11549,7 @@ class TypeChecker:
             table_name=tinfo.name,
             state_name=st_name,
             is_instance=iter_ty.is_instance,
+            upto_view=upto_view,
         )
         self._push_scope()
         before_assigned = set(self._assigned)

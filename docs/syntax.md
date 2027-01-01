@@ -582,6 +582,10 @@ ZC replaces heap-allocated OOP object graphs with four flat, contextual primitiv
 | `incremental view` | O(\|Δ\|) DBSP-maintained query (`from`, `where`, `group_by`, `join`, `fixpoint reach ... via`). |
 | `phase` | Unit of parallel work with explicit `reads(...)` / `writes(...)` / `transitions(...)` effects (`E5401`–`E5404`). |
 
+A `for` over a state may delete or move rows: each row present when the loop starts, and still in that state when reached, is visited once. After removing the current row, do not use it again.
+
+A `min` view without `group_by` is also an index: `for t in NextDue.upto(now) { ... }` visits only the rows whose value is `<= now` (unordered; call `.sync()` first).
+
 ```zc
 // 1. State-partitioned SoA table:
 pub table Entities [cap 1024] {

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build and time the three schedulers; they must print the same checksum.
+"""Build and time the schedulers; they must print the same checksum.
 
 usage: python3 benchmarks/waiting/bench.py
 """
@@ -33,8 +33,10 @@ def run(binary: Path, n: int) -> tuple[float, int, str]:
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
-        bins = {name: Path(td) / name for name in ("table", "machine", "coro")}
+        bins = {name: Path(td) / name for name in ("table", "scan", "indexed", "machine", "coro")}
         subprocess.run([sys.executable, str(ZC), str(HERE / "sched_table.zc"), "--opt", "O2", "-o", str(bins["table"])], check=True)
+        subprocess.run(["gcc", "-O2", str(HERE / "scan.c"), "-o", str(bins["scan"])], check=True)
+        subprocess.run(["gcc", "-O2", str(HERE / "rows_indexed.c"), "-o", str(bins["indexed"])], check=True)
         subprocess.run(["gcc", "-O2", str(HERE / "sched.c"), "-o", str(bins["machine"])], check=True)
         subprocess.run(["gcc", "-O2", "-DCORO", str(HERE / "sched.c"), "-o", str(bins["coro"])], check=True)
         print(f"{'tasks':>6} {'version':8} {'best of 5':>12} {'peak RSS':>12}")
@@ -42,7 +44,7 @@ def main() -> int:
             seen = set()
             for name, path in bins.items():
                 ms, rss, result = run(path, n)
-                seen.add(result)
+                seen.add(" ".join(result.split()[:2]))  # scan.c also counts its visits
                 print(f"{n:>6} {name:8} {ms:9.2f} ms {rss:8} KiB")
             if len(seen) != 1:
                 raise SystemExit(f"results differ for {n} tasks: {seen}")

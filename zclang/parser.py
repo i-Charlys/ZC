@@ -2872,7 +2872,11 @@ class Parser:
                 invariants=invariants,
                 decreases=decreases,
             )
-        if isinstance(range_expr, (IdentExpr, FieldExpr)):
+        if isinstance(range_expr, (IdentExpr, FieldExpr)) or (
+            isinstance(range_expr, CallExpr)
+            and isinstance(range_expr.callee, FieldExpr)
+            and range_expr.callee.field == "upto"  # rows of a `min` view up to a limit
+        ):
             invariants, decreases = self._parse_loop_contracts()
             if decreases is not None:
                 raise ZcError.single(
