@@ -18933,6 +18933,41 @@ class _C11Codegen:
                 )
             )
 
+    def _par_body_is_heavy(self, node: Any, seen: Optional[Set[str]] = None) -> bool:
+        """True when one iteration may run a loop: a `par for` over few such iterations
+        is worth splitting across cores, the per-iteration work dwarfs the wake-up."""
+        seen = set() if seen is None else seen
+        if isinstance(node, (WhileStmt, ForEachStmt, ParForStmt, ParReduceExpr)):
+            return True
+        if isinstance(node, ForStmt):
+            lo, hi = self._const_int_expr(node.start), self._const_int_expr(node.end)
+            if lo is None or hi is None or hi - lo >= 64:
+                return True
+        if isinstance(node, CallExpr):
+            ct = self.tc.call_targets.get(id(node))
+            if ct is not None and ct.kind == "fn":
+                if ct.name in seen:
+                    return False
+                seen.add(ct.name)
+                for item in self.prog.items:
+                    if isinstance(item, FnDef) and item.name == ct.name:
+                        return self._par_body_is_heavy(item.body, seen)
+        if isinstance(node, (list, tuple)):
+            return any(self._par_body_is_heavy(x, seen) for x in node)
+        if is_dataclass(node) and not isinstance(node, type):
+            return any(
+                self._par_body_is_heavy(getattr(node, f.name), seen)
+                for f in fields(node)
+                if f.name != "span"
+            )
+        return False
+
+    def _emit_par_dispatch(self, lo: str, hi: str, fn: str, ctx: str, nchunks: str, heavy: bool) -> None:
+        if heavy:
+            self._emit_line(f"zc_par_dispatch_min({lo}, {hi}, 2u, {fn}, {ctx}, {nchunks});")
+        else:
+            self._emit_line(f"zc_par_dispatch_4({lo}, {hi}, {fn}, {ctx}, {nchunks});")
+
     def _emit_par_for_stmt(self, stmt: ParForStmt) -> None:
         if stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
             self._emit_gpu_par_for_stmt(stmt)
@@ -19110,9 +19145,19 @@ class _C11Codegen:
         ctx_var = self._fresh_tmp("par_ctx")
         self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
         self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
-        self._emit_line(f"zc_par_dispatch_4({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, NULL);")
+        self._emit_par_dispatch(
+            lo_tmp, hi_tmp, fn_name, f"&{ctx_var}", "NULL", self._par_body_is_heavy(stmt.body)
+        )
 
-    def _emit_par_reduce_expr(self, expr: ParReduceExpr) -> str:
+    def _emit_par_reduce_expr(
+        self,
+        expr: ParReduceExpr,
+        prelude: Optional[Callable[[str, Type], None]] = None,
+        prelude_free: FrozenSet[str] = frozenset(),
+        prelude_heavy: bool = False,
+    ) -> str:
+        """`prelude(index_c, index_ty)` emits, in each iteration before the reduced value,
+        the bodies of the `par for` loops fused into this reduction."""
         res_ty = self.tc.type_of(expr)
         if expr.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
             return self._emit_gpu_par_reduce_expr(expr, res_ty)
@@ -19140,7 +19185,7 @@ class _C11Codegen:
             self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val});")
 
         include_env = (self._cur_fn is not None and self._cur_fn.name in self._fns_needing_env)
-        free_names = sorted(self._collect_free_vars(expr.body, {expr.var}))
+        free_names = sorted(self._collect_free_vars(expr.body, {expr.var}) | prelude_free)
         captures, ctx_fields = self._build_par_loop_captures(free_names, include_env=include_env)
 
         slot_struct_name = f"ZcParRedSlot_{pid}"
@@ -19213,7 +19258,8 @@ class _C11Codegen:
             expr.body, red_ranges
         )
         red_plans: List[Dict[str, Any]] = []
-        if can_h:
+        # no `restrict` pointers when fused loops write the arrays in the same iteration
+        if can_h and prelude is None:
             for arr_name, acc_list in sorted(acc_by_arr.items()):
                 if arr_name in disq:
                     continue
@@ -19294,6 +19340,9 @@ class _C11Codegen:
                     storage=None,
                 )
             )
+            saved_ct = dict(self._contracted_temp_scalars)
+            if prelude is not None:
+                prelude(var_c, idx_ty)
             saved_lr = self._loop_var_ranges
             self._loop_var_ranges = dict(red_ranges)
             body_val = self._emit_block_expr(expr.body, expect_unit=False)
@@ -19301,6 +19350,7 @@ class _C11Codegen:
             val_tmp = self._fresh_tmp("rval")
             self._emit_line(f"{c_ty} {val_tmp} = ({c_ty})({body_val});")
             self._emit_line(combine_fn(acc_c, val_tmp))
+            self._contracted_temp_scalars = saved_ct
             self._pop_scope(emit_cleanup=True)
             self._indent -= 1
             self._emit_line("}")
@@ -19394,8 +19444,8 @@ class _C11Codegen:
         self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
         self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
         self._emit_line(f"uint32_t {nchunks_var} = 0u;")
-        self._emit_line(
-            f"zc_par_dispatch_4({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, &{nchunks_var});"
+        self._emit_par_dispatch(
+            lo_tmp, hi_tmp, fn_name, f"&{ctx_var}", f"&{nchunks_var}", prelude_heavy or self._par_body_is_heavy(expr.body)
         )
         self._emit_line(f"{c_ty} {res_var} = {ident_c};")
         self._emit_line(f"for (uint32_t {k_var} = 0u; {k_var} < {nchunks_var}; {k_var}++) {{")
@@ -20055,6 +20105,43 @@ class _C11Codegen:
         self._helper_defs.append("\n".join(e_lines))
         return prefix
 
+    def _emit_fused_float_sum_serial(
+        self, red_expr: ParReduceExpr, prelude: Callable[[str, Type], None]
+    ) -> str:
+        idx_ty = self.tc.type_of(red_expr.start)
+        if not is_int_type(idx_ty):
+            idx_ty = I64_TY
+        idx_c_ty = self._c_val_type(idx_ty)
+        c_ty = self._c_val_type(self.tc.type_of(red_expr))
+        lo_tmp = self._fresh_tmp("fpred_lo")
+        hi_tmp = self._fresh_tmp("fpred_hi")
+        res_var = self._fresh_tmp("fpred_res")
+        lo_val = self._emit_expr(red_expr.start)
+        hi_val = self._emit_expr(red_expr.end)
+        self._emit_line(f"int64_t {lo_tmp} = (int64_t)({lo_val});")
+        plus = " + INT64_C(1)" if red_expr.inclusive else ""
+        self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val}){plus};")
+        self._emit_line(f"{c_ty} {res_var} = 0;")
+        iv_c = self._fresh_c_var(red_expr.var)
+        self._emit_line(f"for (int64_t zc_fi = {lo_tmp}; zc_fi < {hi_tmp}; zc_fi++) {{")
+        self._indent += 1
+        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_fi;")
+        self._push_scope()
+        saved_ct = dict(self._contracted_temp_scalars)
+        try:
+            prelude(iv_c, idx_ty)
+            self._push_scope()
+            self._bind_var(_VarBinding(zc_name=red_expr.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
+            elem_v = self._emit_block_expr(red_expr.body, expect_unit=False)
+            self._pop_scope(emit_cleanup=True)
+            self._emit_line(f"{res_var} = {res_var} + ({elem_v});")
+        finally:
+            self._contracted_temp_scalars = saved_ct
+            self._pop_scope(emit_cleanup=True)
+        self._indent -= 1
+        self._emit_line("}")
+        return res_var
+
     def _emit_fused_loop_group(self, group: Any) -> None:
         """Wall 1A: Emit a Farkas-certified fused loop group with dead-temp register scalar promotion."""
         first_loop = group.loop_stmts[0]
@@ -20214,7 +20301,10 @@ class _C11Codegen:
             ctx_var = self._fresh_tmp("fpar_ctx")
             self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
             self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
-            self._emit_line(f"zc_par_dispatch_4({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, NULL);")
+            self._emit_par_dispatch(
+                lo_tmp, hi_tmp, fn_name, f"&{ctx_var}", "NULL",
+                any(self._par_body_is_heavy(loop.body) for loop in group.loop_stmts),
+            )
             return
 
         # `par_for_reduce`: fuse preceding par_for bodies directly into the trailing ParReduceExpr!
@@ -20222,67 +20312,45 @@ class _C11Codegen:
         red_expr = group.trailing_reduce_expr
         assert red_stmt is not None and red_expr is not None
         res_ty = self.tc.type_of(red_expr)
-        # Emit via single fused sequential-per-chunk worker over the existing parallel reducer:
-        # Build synthetic Block combining loop_stmts' bodies + red_expr.body with contracted temp scalars!
-        self._par_id += 1
-        pid = self._par_id
-        idx_ty = self.tc.type_of(red_expr.start)
-        if not is_int_type(idx_ty):
-            idx_ty = I64_TY
-        idx_c_ty = self._c_val_type(idx_ty)
-        lo_val = self._emit_expr(red_expr.start)
-        hi_val = self._emit_expr(red_expr.end)
-        lo_tmp = self._fresh_tmp("fpred_lo")
-        hi_tmp = self._fresh_tmp("fpred_hi")
-        self._emit_line(f"int64_t {lo_tmp} = (int64_t)({lo_val});")
-        if red_expr.inclusive:
-            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val}) + INT64_C(1);")
-        else:
-            self._emit_line(f"int64_t {hi_tmp} = (int64_t)({hi_val});")
-
         c_ty = self._c_val_type(res_ty)
-        is_fsum = is_float_type(res_ty) and red_expr.op == "+"
-        res_var = self._fresh_tmp("fpred_res")
-        if is_fsum:
-            zero_c = "0.0f" if res_ty == F32_TY else "0.0"
-            self._emit_line(f"{c_ty} {res_var} = {zero_c};")
-        else:
-            _, ident_c, combine_fn = self._par_reduce_monoid_c(red_expr.op, res_ty)
-            self._emit_line(f"{c_ty} {res_var} = {ident_c};")
+        free_set: Set[str] = set()
+        for lstmt in group.loop_stmts:
+            assert isinstance(lstmt, ParForStmt)
+            free_set.update(self._collect_free_vars(lstmt.body, {lstmt.var}))
 
-        # Execute fused par_for + canonical reduction cleanly
-        iv_c = self._fresh_c_var(primary_var)
-        self._emit_line(f"for (int64_t zc_fi = {lo_tmp}; zc_fi < {hi_tmp}; zc_fi++) {{")
-        self._indent += 1
-        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_fi;")
-        self._push_scope()
-        saved_ct = dict(self._contracted_temp_scalars)
-        try:
+        def _fused_prelude(iv_c: str, idx_ty: Type) -> None:
             for ct in group.contracted_temps:
                 sc_c = self._fresh_tmp(f"fused_{ct.var_name}")
                 sc_ty_c = self._c_val_type(ct.elem_ty)
                 self._emit_line(f"{sc_ty_c} {sc_c} = ({sc_ty_c})0;")
                 self._contracted_temp_scalars[ct.var_name] = sc_c
             for lstmt in group.loop_stmts:
-                assert isinstance(lstmt, ParForStmt)
                 self._push_scope()
                 self._bind_var(_VarBinding(zc_name=lstmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
                 for sub_st in lstmt.body.stmts:
                     self._emit_stmt(sub_st)
+                if lstmt.body.tail_expr is not None:
+                    tv = self._emit_expr(lstmt.body.tail_expr)
+                    if tv != "0u":
+                        self._emit_line(f"(void)({tv});")
                 self._pop_scope(emit_cleanup=True)
-            self._push_scope()
-            self._bind_var(_VarBinding(zc_name=red_expr.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
-            elem_v = self._emit_block_expr(red_expr.body, expect_unit=False)
-            self._pop_scope(emit_cleanup=True)
-            if is_fsum:
-                self._emit_line(f"{res_var} = {res_var} + ({elem_v});")
+
+        if is_float_type(res_ty) and red_expr.op == "+":
+            # Float sums keep their canonical block tree: fuse on one core only when a
+            # contracted temporary leaves no array to run the loops apart.
+            if not group.contracted_temps:
+                for lstmt in group.loop_stmts:
+                    self._emit_par_for_stmt(lstmt)
+                res_var = self._emit_par_reduce_expr(red_expr)
             else:
-                self._emit_line(combine_fn(res_var, f"({elem_v})"))
-        finally:
-            self._contracted_temp_scalars = saved_ct
-            self._pop_scope(emit_cleanup=True)
-        self._indent -= 1
-        self._emit_line("}")
+                res_var = self._emit_fused_float_sum_serial(red_expr, _fused_prelude)
+        else:
+            res_var = self._emit_par_reduce_expr(
+                red_expr,
+                prelude=_fused_prelude,
+                prelude_free=frozenset(free_set - ct_names),
+                prelude_heavy=any(self._par_body_is_heavy(loop.body) for loop in group.loop_stmts),
+            )
 
         if isinstance(red_stmt, LetStmt) and isinstance(red_stmt.bind, IdentBind):
             c_dst = self._fresh_c_var(red_stmt.bind.name)

@@ -82,8 +82,9 @@ résidents, et `--cflag=-mcmodel=large` obligatoire pour que ça se lie.
 
 ## Limites restantes
 
-- `par for` sous 128 itérations tourne sur un seul fil, quelle que soit la taille
-  de chaque itération : il faut découper exprès en au moins 128 morceaux.
+- `par for` sous 128 itérations reste sur un seul fil si chaque itération n'a
+  pas de boucle. Avec une boucle (la comparaison et les codes ici), il est
+  réparti : le découpage en 128 morceaux de ce banc n'est plus nécessaire.
 - Les tranches ont une longueur sur 32 bits : pas de fichier de 4 Gio ou plus.
 - La mémoire de l'arbre passe par `raw { raw_slice }`, donc hors des
   vérifications du compilateur.
