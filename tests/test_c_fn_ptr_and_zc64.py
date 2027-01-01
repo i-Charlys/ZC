@@ -568,6 +568,30 @@ int main(void)
 }
 """
 
+STRUCT_VALUE_C = r"""
+struct pair { long a, b; int c[4]; };
+struct pair make(long a) { struct pair p = { 0 }; p.a = a; p.b = a + 1; return p; }
+long bump(struct pair p, long n) { p.a += n; p.c[1] = 3; return p.a + p.b + p.c[1]; }
+static long zero(struct pair p) { struct pair *q = &p; q->b = 0; return p.a + p.b; }
+long run(long x)
+{
+	struct pair s = make(x);
+	long r = bump(s, 10) + zero(s);
+	return r * 100 + s.a + s.b;
+}
+struct inner { int v[3]; }; struct outer { struct inner in; const int *p; };
+int through_const(const struct outer *o) { const int *a = o->in.v; const int * const *pp = &o->p; return a[1] + **pp; }
+"""
+
+STRUCT_VALUE_MAIN_C = r"""
+#include <stdio.h>
+struct pair { long a, b; int c[4]; };
+struct pair make(long); long bump(struct pair, long); long run(long);
+struct inner { int v[3]; }; struct outer { struct inner in; const int *p; };
+int through_const(const struct outer *);
+int main(void) { int n = 7; struct outer o = { { { 1, 2, 3 } }, &n }; printf("%d ", through_const(&o)); struct pair s = make(4); printf("%ld %ld %ld %ld\n", bump(s, 1), s.a, run(2), run(-5)); return 0; }
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -999,6 +1023,10 @@ class TestNative64Zc(unittest.TestCase):
                 capture_output=True, text=True, timeout=120, check=True,
             )
             subprocess.run([str(work / "t")], timeout=60, check=True)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_struct_parameters_stay_copies_and_const_members_stay_const(self) -> None:
+        self._same_output(STRUCT_VALUE_C, STRUCT_VALUE_C, STRUCT_VALUE_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
