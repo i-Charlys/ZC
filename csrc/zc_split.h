@@ -37,6 +37,11 @@
  * decides, a split that keeps losing goes back to the CPU, and the costs are
  * measured again every 256 calls.
  *
+ * Trials are paid for. What the calls with a trial took beyond the CPU's own
+ * time may not pass one call plus a sixteenth of all the CPU time the kernel
+ * has been worth so far; past that, no new trial starts until more calls have
+ * gone by. A trial that is faster than the CPU costs nothing.
+ *
  * A group too small to pay for a launch stays on the CPU. Integers only, no
  * allocation, and only the host clock: a real board reported 50 us for runs of
  * milliseconds.
@@ -101,6 +106,9 @@ typedef struct ZcSplitGroup {
     uint64_t sample_go_ps;
     uint64_t sample_back_ps;
     uint64_t warm_rows; /* largest submission so far */
+    uint64_t seen_rows;  /* over all calls */
+    uint64_t trial_rows; /* over the calls that carried a trial ... */
+    uint64_t trial_ps;   /* ... and the time they took */
     uint32_t turns;     /* calls since the costs were measured */
     uint32_t retry_at;  /* turn at which a losing way is tried again */
     uint32_t retry_gap;
@@ -172,6 +180,18 @@ static inline uint64_t zc_split_learn(uint64_t old, uint64_t sample) {
         return sample;
     }
     return old - old / 4u + sample / 4u;
+}
+
+/* May a call of n rows start one more trial? */
+static inline bool zc_split_affords(const ZcSplitGroup *g, uint64_t n) {
+    uint64_t row = g->alone_row_ps != 0u ? g->alone_row_ps : g->cpu_row_ps;
+    uint64_t rows = zc_split_add(zc_split_add(g->trial_rows, n), g->seen_rows / 16u);
+    return g->trial_ps <= zc_split_mul(row, rows);
+}
+
+static inline void zc_split_charge(ZcSplitGroup *g, uint64_t n, uint64_t ps) {
+    g->trial_rows = zc_split_add(g->trial_rows, n);
+    g->trial_ps = zc_split_add(g->trial_ps, ps);
 }
 
 static inline uint64_t zc_split_min_ps(const ZcSplit *s) {
@@ -319,6 +339,7 @@ static inline void zc_split_measure_beside(const ZcSplit *s, ZcSplitWork *w) {
     uint64_t tried = 0u; /* rows given to the device in this call */
     bool sent = false;
     bool stop = false;
+    uint64_t began_ns = zc_split_now(s);
 
     step = step != 0u ? step : align;
     while (pos < w->hi) {
@@ -419,6 +440,9 @@ static inline void zc_split_measure_beside(const ZcSplit *s, ZcSplitWork *w) {
     if (g->alone_row_ps == 0u) {
         g->alone_row_ps = row; /* a guess until a call runs without the device */
     }
+    if (sent) {
+        zc_split_charge(g, n, zc_split_ps(began_ns, zc_split_now(s)));
+    }
     w->lo = w->hi;
 }
 
@@ -468,7 +492,8 @@ static inline void zc_split_measure_real(const ZcSplit *s, ZcSplitWork *w) {
 
 static inline void zc_split_measure(const ZcSplit *s, ZcSplitWork *w) {
     ZcSplitGroup *g = w->group;
-    if (g->known != 0u || !zc_split_can_measure(s, g, w->hi - w->lo)) {
+    uint64_t n = w->hi - w->lo;
+    if (g->known != 0u || !zc_split_can_measure(s, g, n) || !zc_split_affords(g, n)) {
         return;
     }
     if (s->device->try_submit != NULL && s->device->try_collect != NULL) {
@@ -570,6 +595,8 @@ static inline int zc_split_choose(const ZcSplit *s, ZcSplitWork *w) {
         int trial = -1;
         if (best < 0) {
             trial = ZC_SPLIT_CPU;
+        } else if (!zc_split_affords(g, n)) {
+            /* the trials so far cost enough for now */
         } else if (best != ZC_SPLIT_DEVICE && g->way_row_ps[ZC_SPLIT_DEVICE] == 0u &&
                    guess[ZC_SPLIT_DEVICE] <= zc_split_add(best_t, g->retry_gap <= 64u ? best_t : best_t / 2u)) {
             /* The guess is on the dark side: trials run beside the CPU, on a
@@ -704,6 +731,7 @@ static inline void zc_split_wave(const ZcSplit *s, ZcSplitWork *w, size_t count)
         w[i].hi = w[i].first + w[i].rows;
         w[i].device_rows = 0u;
         zc_split_measure(s, &w[i]);
+        w[i].group->seen_rows = zc_split_add(w[i].group->seen_rows, w[i].rows);
     }
     bool timed = count == 1u && w[0].group->known != 0u && w[0].hi > w[0].lo;
     uint64_t start_ns = timed ? zc_split_now(s) : 0u;
@@ -760,6 +788,9 @@ static inline void zc_split_wave(const ZcSplit *s, ZcSplitWork *w, size_t count)
     }
     if (count == 1u) {
         ZcSplitGroup *g = w[0].group;
+        if (timed && g->probing != 0u) {
+            zc_split_charge(g, w[0].hi - w[0].lo, zc_split_ps(start_ns, zc_split_now(s)));
+        }
         /* What did this way cost? The first send of a size does not count, and
          * neither does a call the device refused. */
         if (timed && !cold && (way == ZC_SPLIT_CPU || item != NULL)) {

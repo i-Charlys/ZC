@@ -36,6 +36,8 @@ struct Sim {
     uint64_t loop_rows;
     uint64_t cold_ps;   /* extra per row the first time a run is this large */
     uint64_t warm_rows;
+    uint64_t cold_back_ps; /* extra, once, the first time a copy back is this large */
+    uint64_t back_rows;
     bool trying;        /* the run in flight is a trial */
     bool drag;          /* a trial slows the CPU by 1.3 and the device by 1.4 */
     bool wrong;         /* the device computes other bits */
@@ -159,6 +161,10 @@ static void dev_finish(Sim *s, uint64_t ticket) {
         s->now_ps = s->ready_ps;
     }
     s->now_ps += s->count * s->kernel[s->group].back_ps;
+    if (s->cold_back_ps != 0u && s->count > s->back_rows) {
+        s->now_ps += s->cold_back_ps;
+        s->back_rows = s->count;
+    }
 }
 
 static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint64_t *compute_ns) {
@@ -530,6 +536,32 @@ int main(void) {
         printf("%-26s CPU %llu, call 20 %llu\n", RAMP.name, (unsigned long long)(cpu / 1000000u),
                (unsigned long long)(last / 1000000u));
         assert(r.work[0].device_rows == RAMP.rows[0] && last < cpu - cpu / 10u);
+        free(r.sim);
+    }
+
+    /* A card barely faster than the CPU, whose first large copy back takes
+     * four calls' worth (i7 and Arc A380). It is paid once; no further trial
+     * follows until the loop has run long enough to afford one. */
+    {
+        static const Scenario LATE = {"barely faster, slow copy", 1, {16384}, {342000}, {270000}, {20000}, {15000},
+                                      100000000};
+        Run r;
+        run_init(&r, &LATE);
+        r.sim->cold_back_ps = UINT64_C(22000000000);
+        uint64_t cpu = model_ps(&LATE, 0, 0u);
+        uint64_t twelve = 0u;
+        for (int t = 0; t < 12; ++t) {
+            twelve += run_wave(&r);
+        }
+        uint64_t later = 0u;
+        for (int t = 0; t < 1024; ++t) {
+            later += run_wave(&r);
+        }
+        printf("%-26s CPU %llu, 12 calls %llu, then %llu per call\n", LATE.name,
+               (unsigned long long)(cpu / 1000000u), (unsigned long long)(twelve / 1000000u),
+               (unsigned long long)(later / 1024u / 1000000u));
+        assert(twelve <= 12u * cpu + r.sim->cold_back_ps + cpu / 2u);
+        assert(later / 1024u < cpu); /* and the card is still found */
         free(r.sim);
     }
 
