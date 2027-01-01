@@ -2812,7 +2812,7 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
         "`zc test`, `zc clean`, `zc verify <file.zc>`, `zc bridge <input> [--emit-rust|--emit-header|...]`, "
         "`zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
-        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
+        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc ask <file.zc> <fn>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
         "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
         "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
         "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
@@ -5262,6 +5262,10 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
             return cmd_holes(raw_argv[1:], prog=cli_prog)
         if sub == "synth":
             return cmd_synth(raw_argv[1:], prog=cli_prog)
+        if sub == "ask":
+            from zclang.ask import main as ask_main
+
+            return ask_main(raw_argv[1:])
         if sub == "agent-loop":
             return cmd_agent_loop(raw_argv[1:], prog=cli_prog)
         if sub == "inspect-fn":
