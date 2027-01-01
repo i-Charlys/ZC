@@ -1650,6 +1650,16 @@ static inline ZcRtIdxRange zc_rt_irange_span(int64_t lo, int64_t hi_incl) {
     return r;
 }
 
+/* Values of `for i in lo..hi_excl`; not ok when the loop is empty, so `hi_excl - 1` is never INT64_MIN - 1. */
+static inline ZcRtIdxRange zc_rt_irange_half_open(int64_t lo, int64_t hi_excl) {
+    ZcRtIdxRange r = { 0, 0, false };
+    if (lo >= hi_excl) return r;
+    r.lo = lo;
+    r.hi = hi_excl - 1;
+    r.ok = true;
+    return r;
+}
+
 static inline ZcRtIdxRange zc_rt_irange_u64_span(uint64_t lo, uint64_t hi_excl) {
     ZcRtIdxRange r = { 0, 0, false };
     if (lo >= hi_excl) return r;

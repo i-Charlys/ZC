@@ -2,7 +2,9 @@
 """Fuzz the run-time checks the compiler removes.
 
 Random functions walk a slice with integer counters, guards that may or may
-not be enough, and writes that may break what the guards established. Each one
+not be enough, and writes that may break what the guards established. Others
+index a grid as `row * width + column` with strides and loop bounds that may
+be empty, too large or close to the ends of i64. Each one
 is built with AddressSanitizer and UndefinedBehaviorSanitizer. It may return or
 stop on a ZC check. A sanitizer report means a check was removed that was
 needed.
@@ -124,8 +126,83 @@ def _block(rng: random.Random, names: list[str], depth: int, pad: str) -> list[s
     return out
 
 
+def _grid_index(rng: random.Random, i: str, j: str, row: str) -> str:
+    return rng.choice(
+        [
+            f"{i} * s + {j}",
+            f"{i} * s + {j}",
+            f"{j} * s + {i}",
+            f"s * {i} + {j}",
+            f"{i} * s + {j} - off",
+            f"({i} + off) * s + {j}",
+            f"({i} - off) * s + {j}",
+            f"{i} * s + {j} * off",
+            f"{i} * s + {j} + 1",
+            f"{i} * 8 + {j}",
+            f"{row} + {j}",
+        ]
+    )
+
+
+def _grid_program(rng: random.Random) -> str:
+    def span() -> tuple[str, str]:
+        return rng.choice(
+            [
+                ("0", "4"), ("0", "8"), ("0", "8"), ("1", "7"), ("0", "9"), ("5", "5"), ("3", "0"),
+                (str(I64_MAX - 3), str(I64_MAX)),
+                (f"-{I64_MAX} - 1", f"-{I64_MAX} + 2"),
+                (f"-{I64_MAX} - 1", f"-{I64_MAX} - 1"),
+                ("0", f"-{I64_MAX} - 1"),
+            ]
+        )
+
+    def stride() -> str:
+        return rng.choice(
+            ["0", "1", "4", "8", "8", "8", "9", "64", "-1", "-8", str(I64_MAX), str(I64_MAX // 2), str(2**62), f"-{I64_MAX}"]
+        )
+
+    def access(pad: str) -> list[str]:
+        idx = _grid_index(rng, "i", "j", "row")
+        body = rng.choice([f"total = total +% i64(src[{idx}])", f"dst[{idx}] = 1u8", f"dst[{idx}] = src[{idx}]"])
+        if rng.random() < 0.25:
+            return [f"{pad}if j < {rng.choice(['2', '8', 'off'])} {{ {body} }}"]
+        return [pad + body]
+
+    lines = [
+        "fn run(src: const u8[], dst: u8[], w: i64, off: i64, a: i64, b: i64, c: i64, d: i64) -> i64 {",
+        "    total := 0",
+        "    s := w",
+        "    for i in a..b {",
+        f"        row := {rng.choice(['i * s', 'i * w', 'i * 8', 'i * s + off'])}",
+    ]
+    mutate = rng.choice(["s += 1", "s += off", "s *= 2", "s = off"]) if rng.random() < 0.2 else None
+    if mutate and rng.random() < 0.5:
+        lines.append("        " + mutate)
+    if rng.random() < 0.3:
+        lines.append(f"        total = total +% i64(src[{rng.choice(['row', 'i * s', 'i * s + off'])}])")
+    lines.append("        for j in c..d {")
+    for _ in range(rng.randint(1, 3)):
+        lines += access("            ")
+    if mutate and mutate not in "\n".join(lines):
+        lines.append("            " + mutate)
+    lines += ["        }", "    }", "    total", "}", "", "fn main() -> i32 {"]
+    (a, b), (c, d) = span(), span()
+    off = rng.choice(["0", "0", "1", "3", "-1", str(I64_MAX), f"-{I64_MAX}"])
+    lines += [
+        f"    x := [{rng.choice([1, 2, 7])}u8; {LEN}]",
+        f"    y := [0u8; {LEN}]",
+        f"    r := run(x, y, {stride()}, {off}, {a}, {b}, {c}, {d})",
+        "    if r == 1234567 { return 0 }",
+        "    0",
+        "}",
+    ]
+    return "\n".join(lines) + "\n"
+
+
 def program(seed: int) -> str:
     rng = random.Random(seed)
+    if rng.random() < 0.4:
+        return _grid_program(rng)
     names = ["s", "d"][: rng.randint(1, 2)]
     lines = [
         "fn bump(x: &i64, k: i64) {",
