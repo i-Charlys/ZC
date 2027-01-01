@@ -1579,6 +1579,13 @@ def build_cc_compile_flags(
             f"-I{eff_csrc}",
         ]
     )
+    # These fire on what the ZC source says (`x == x`, `byte >= 0`, `x = x`), not on a
+    # codegen defect, so under `-Werror` they would reject valid programs.
+    flags.extend(["-Wno-tautological-compare", "-Wno-type-limits"])
+    if cc_kind in ("clang", "zig"):
+        flags.extend(
+            ["-Wno-self-assign", "-Wno-parentheses-equality", "-Wno-tautological-constant-out-of-range-compare"]
+        )
     if tiny:
         flags.extend(["-ffunction-sections", "-fdata-sections"])
     if cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0":
