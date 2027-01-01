@@ -327,7 +327,9 @@ def test_e2e_class1a_unipotent_o1(tmp: Path) -> None:
     m = N_BILLION - 1
     exp_loop_cubes = (((m * (m + 1)) // 2) ** 2) & MASK64
     # General degree-3 poly: sum_{k=1}^{n} (3k^3 - 2k^2 + 5k + 7)
-    n3 = 100000
+    n3 = 50000  # the largest round value whose exact sum fits i64 (n = 100000 traps)
+    exp_poly3_mod = sum(3 * k**3 - 2 * k**2 + 5 * k + 7 for k in range(1, 100001)) & MASK64
+    exp_poly3_mod -= (exp_poly3_mod >> 63) << 64
     exp_poly3 = (
         3 * ((n3 * (n3 + 1) // 2) ** 2)
         - 2 * (n3 * (n3 + 1) * (2 * n3 + 1) // 6)
@@ -358,6 +360,11 @@ fn sum_poly3(n: i64) -> i64 {{
     return 3 * n * n * n - 2 * n * n + 5 * n + 7 + sum_poly3(n - 1)
 }}
 
+fn sum_poly3_mod(n: i64) -> i64 {{
+    if n <= 0 {{ return 0 }}
+    return 3 *% n *% n *% n -% 2 *% n *% n +% 5 *% n +% 7 +% sum_poly3_mod(n - 1)
+}}
+
 fn sum_cubes_loop(n: u64) -> u64 {{
     s := 0u64
     for i in 0u64..n {{
@@ -373,7 +380,8 @@ fn main() -> i64 {{
     if sum_rec(n18) != {exp_sum_1e18}u64 {{ return 2 }}
     if sum_sq(n9) != {exp_sum_sq_1e9}u64 {{ return 3 }}
     if sum_cubes(n9) != {exp_sum_cubes_1e9}u64 {{ return 4 }}
-    if u64(sum_poly3(100000)) != {exp_poly3}u64 {{ return 5 }}
+    if u64(sum_poly3(50000)) != {exp_poly3}u64 {{ return 5 }}
+    if sum_poly3_mod(100000) != {exp_poly3_mod} {{ return 8 }}
     if sum_poly3(-5) != 0 {{ return 6 }}
     if sum_cubes_loop(n9) != {exp_loop_cubes}u64 {{ return 7 }}
     return 0
@@ -386,6 +394,24 @@ fn main() -> i64 {{
     assert certs["sum_cubes"]["nilpotent_index"] == 5
     assert certs["sum_cubes_loop"]["kind"] == "unipotent_o1" and certs["sum_cubes_loop"]["nilpotent_index"] == 5
     print("[PASS] 3. E2E Class 1a Unipotent O(1) (`sum(10^18)`, `sum_sq(10^9)`, `sum_cubes(10^9)`, poly3, loop)")
+
+
+def test_signed_closed_forms_trap_like_the_source(tmp: Path) -> None:
+    """`+ - *` on i64 trap; the closed form must not turn that into a wrapped value."""
+    fib = "fn fib(n: i64) -> i64 { if n <= 1 { return n }\n return fib(n - 1) + fib(n - 2) }\n"
+    poly = (
+        "fn poly(n: i64) -> i64 { if n <= 0 { return 0 }\n"
+        " return 3 * n * n * n - 2 * n * n + 5 * n + 7 + poly(n - 1) }\n"
+    )
+    loop = "fn loop(m: i64) -> i64 { n := 9223372036854775800\n for i in 0..m { n += 1 }\n n }\n"
+    for name, fn, arg in (("fib", fib, 93), ("poly", poly, 100000), ("loop", loop, 8)):
+        src = tmp / f"trap_{name}.zc"
+        src.write_text(fn + f"fn main() -> i64 {{ {name}({arg}) }}\n", encoding="utf-8")
+        res = _run(ZC_BIN + [str(src), "--run"])
+        assert res.returncode != 0 and "overflow" in res.stderr, (name, res.returncode, res.stderr)
+    certs = _collect_apa_certs(fib + "fn main() -> i64 { fib(9) }\n")
+    assert certs["fib"]["max_n"] == 92, certs["fib"]
+    print("[PASS] signed closed forms stop where the source overflows (fib(93), poly3, counting loop)")
 
 
 # ============================================================================
@@ -488,6 +514,11 @@ fn fib(n: i64) -> i64 {{
     return fib(n - 1) + fib(n - 2)
 }}
 
+fn fib_wrap(n: i64) -> i64 {{
+    if n <= 1 {{ return n }}
+    return fib_wrap(n - 1) +% fib_wrap(n - 2)
+}}
+
 fn fib_mod(n: u64) -> u64 {{
     if n <= 1u64 {{ return n }}
     return (fib_mod(n - 1u64) + fib_mod(n - 2u64)) % 1000000007u64
@@ -526,7 +557,8 @@ fn main() -> i64 {{
     n18u := make_u64(1000000000u64, 1000000000u64)
     n18i := make_i64(1000000000, 1000000000)
     if fib(80) != 23416728348467685 {{ return 1 }}
-    if u64(fib(n18i)) != {exp_fib_1e18}u64 {{ return 2 }}
+    if fib(92) != 7540113804746346429 {{ return 13 }}
+    if u64(fib_wrap(n18i)) != {exp_fib_1e18}u64 {{ return 2 }}
     if fib_mod(n18u) != {exp_fib_mod}u64 {{ return 3 }}
     if tribonacci(n18u) != {exp_trib_1e18}u64 {{ return 4 }}
     if affine_rec(n18u) != {exp_aff_1e18}u64 {{ return 5 }}
@@ -742,6 +774,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory(prefix="zc_wave6_apa_") as td:
         tmp = Path(td)
         test_e2e_class1a_unipotent_o1(tmp)
+        test_signed_closed_forms_trap_like_the_source(tmp)
         test_e2e_class1b_chebyshev(tmp)
         test_e2e_class1c_semiring_matrix_exp(tmp)
         test_e2e_class1d_and_1e(tmp)

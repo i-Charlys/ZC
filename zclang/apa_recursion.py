@@ -32,9 +32,9 @@ Classes implemented:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
 
 from zclang.ast import (
     AssignStmt,
@@ -66,6 +66,7 @@ from zclang.typesys import (
     PrimTy,
     Type,
     is_unsigned_int_type,
+    parse_int_prim_name,
 )
 
 MOD64: int = 1 << 64
@@ -88,6 +89,9 @@ class ApaPlan:
     cert: Dict[str, Any]
     c_body_lines: Tuple[str, ...]
     required_helpers: FrozenSet[str]
+    # Signed arithmetic: the largest `n` for which the source cannot trap. Above it the
+    # caller must run the source code. None: the closed form is exact for every `n`.
+    max_n: Optional[int] = None
 
 
 # ============================================================================
@@ -3529,6 +3533,336 @@ def _analyze_iterative_loop_fn(
 # ============================================================================
 
 
+# ============================================================================
+# Signed arithmetic: the closed forms wrap mod 2^64, the source traps
+# ============================================================================
+
+SAFE_SCAN_LIMIT = 100_000
+SAFE_SCAN_STEPS = 4_000_000
+I64_MAX = (1 << 63) - 1
+_WRAPPING_OPS = {"+%": "+", "-%": "-", "*%": "*"}
+_RING_KINDS = frozenset({"unipotent_o1", "linear_matrix_log", "carleman_dag_log", "rank1_twosided_monoid"})
+_ARITH_OPS = ("+", "-", "*", "/", "%")
+TypeOf = Callable[[Expr], Any]
+
+
+def _nodes(node: object):
+    """Every AST node under `node`, itself included."""
+    if isinstance(node, tuple):
+        for child in node:
+            yield from _nodes(child)
+    elif is_dataclass(node):
+        yield node
+        for f in fields(node):
+            if f.name != "span":
+                yield from _nodes(getattr(node, f.name))
+
+
+def _ring_spelling(node: Any) -> Any:
+    """Copy of `node` with `+% -% *%` spelled `+ - *`: the same operations mod 2^64."""
+    if isinstance(node, tuple):
+        new = tuple(_ring_spelling(c) for c in node)
+        return node if all(a is b for a, b in zip(node, new)) else new
+    if not is_dataclass(node):
+        return node
+    changes = {}
+    for f in fields(node):
+        if f.name != "span":
+            old = getattr(node, f.name)
+            new = _ring_spelling(old)
+            if new is not old:
+                changes[f.name] = new
+    if isinstance(node, (BinExpr, AssignStmt)) and node.op in _WRAPPING_OPS:
+        changes["op"] = _WRAPPING_OPS[node.op]
+    return replace(node, **changes) if changes else node
+
+
+def _int_ty(type_of: TypeOf, e: Expr) -> Optional[Tuple[bool, int]]:
+    return parse_int_prim_name(getattr(type_of(e), "name", ""))
+
+
+def _signed_ops(fns: Sequence[FnDef], type_of: TypeOf) -> Tuple[bool, bool]:
+    """(has signed ops that can trap, has signed wrapping ops) anywhere in `fns`."""
+    traps = wraps = False
+    for fn in fns:
+        params = {p.name for p in fn.params}
+        # `param - K` (the recursion step) and the one `i += 1` of `while i < x` cannot overflow.
+        counters = {
+            n.cond.left.name
+            for n in _nodes(fn.body)
+            if isinstance(n, WhileStmt) and isinstance(n.cond, BinExpr)
+            and n.cond.op == "<" and isinstance(n.cond.left, IdentExpr)
+        }
+        for n in _nodes(fn.body):
+            if isinstance(n, BinExpr):
+                ty = _int_ty(type_of, n)
+                if ty is None or not ty[0]:
+                    continue
+                k = _const_int(n.right)
+                step = n.op == "-" and isinstance(n.left, IdentExpr) and n.left.name in params and k is not None and k > 0
+                if n.op in _ARITH_OPS and not step and _const_int(n) is None:
+                    traps = True
+                wraps = wraps or n.op in _WRAPPING_OPS
+            elif isinstance(n, AssignStmt) and n.op is not None:
+                ty = _int_ty(type_of, n.target)
+                if ty is None or not ty[0]:
+                    continue
+                step = (
+                    n.op == "+" and isinstance(n.target, IdentExpr)
+                    and n.target.name in counters and _const_int(n.value) == 1
+                )
+                if n.op in _ARITH_OPS and not step:
+                    traps = True
+                wraps = wraps or n.op in _WRAPPING_OPS
+    return traps, wraps
+
+
+class _Unknown(Exception):
+    """The source uses something this evaluator does not model."""
+
+
+class _Traps(Exception):
+    """The source would stop here (overflow or division by zero)."""
+
+
+class _Returns(Exception):
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self.value = value
+
+
+class _Exact:
+    """Runs a lifted function on exact integers, with the language's trap and wrap rules."""
+
+    def __init__(self, fns: Dict[str, FnDef], type_of: TypeOf) -> None:
+        self.fns = fns
+        self.type_of = type_of
+        self.memo: Dict[Tuple[str, Tuple[int, ...]], int] = {}
+        self.steps = SAFE_SCAN_STEPS
+        self.loop_pass = -1  # pass of the outermost loop being run, -1 outside loops
+
+    def call(self, name: str, args: Tuple[int, ...]) -> int:
+        key = (name, args)
+        if key not in self.memo:
+            fn = self.fns.get(name)
+            if fn is None or len(fn.params) != len(args):
+                raise _Unknown
+            env = {p.name: a for p, a in zip(fn.params, args)}
+            try:
+                value = self.block(fn.body, env)
+            except _Returns as ret:
+                value = ret.value
+            if value is None:
+                raise _Unknown
+            self.memo[key] = value
+        return self.memo[key]
+
+    def block(self, block: Block, env: Dict[str, int]) -> Optional[int]:
+        for st in block.stmts:
+            self.stmt(st, env)
+        return None if block.tail_expr is None else self.expr(block.tail_expr, env)
+
+    def stmt(self, st: Any, env: Dict[str, int]) -> None:
+        self.steps -= 1
+        if self.steps < 0:
+            raise _Unknown
+        if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind) and st.init is not None:
+            env[st.bind.name] = self.expr(st.init, env)
+        elif isinstance(st, AssignStmt) and isinstance(st.target, IdentExpr):
+            value = self.expr(st.value, env)
+            if st.op is not None:
+                value = self.arith(st.op, env[st.target.name], value, st.target)
+            env[st.target.name] = value
+        elif isinstance(st, ReturnStmt) and st.value is not None:
+            raise _Returns(self.expr(st.value, env))
+        elif isinstance(st, ForStmt):
+            lo, hi = self.expr(st.start, env), self.expr(st.end, env)
+            for t, i in enumerate(range(lo, hi + 1 if st.inclusive else hi)):
+                self.loop_pass = t
+                env[st.var] = i
+                self.block(st.body, env)
+            self.loop_pass = -1
+        elif isinstance(st, WhileStmt) and not st.cond_inits:
+            t = 0
+            while self.expr(st.cond, env):
+                self.loop_pass = t
+                self.block(st.body, env)
+                t += 1
+            self.loop_pass = -1
+        elif isinstance(st, ExprStmt):
+            self.expr(st.expr, env)
+        else:
+            raise _Unknown
+
+    def expr(self, e: Any, env: Dict[str, int]) -> Any:
+        self.steps -= 1
+        if self.steps < 0:
+            raise _Unknown
+        if isinstance(e, LitExpr) and e.kind in ("int", "byte", "bool"):
+            return int(e.value)
+        if isinstance(e, IdentExpr) and e.name in env:
+            return env[e.name]
+        if isinstance(e, Block):
+            return self.block(e, env)
+        if isinstance(e, IfExpr) and not e.cond_inits:
+            if self.expr(e.cond, env):
+                return self.block(e.then_block, env)
+            return None if e.else_branch is None else self.expr(e.else_branch, env)
+        if isinstance(e, TernaryExpr):
+            return self.expr(e.then_expr if self.expr(e.cond, env) else e.else_expr, env)
+        if isinstance(e, UnaryExpr) and e.op == "-":
+            return self.arith("-", 0, self.expr(e.operand, env), e)
+        if isinstance(e, CallExpr) and isinstance(e.callee, IdentExpr):
+            args = tuple(self.expr(a, env) for a in e.args)
+            if e.callee.name in ("min", "max") and e.callee.name not in self.fns and len(args) == 2:
+                return min(args) if e.callee.name == "min" else max(args)
+            return self.call(e.callee.name, args)
+        if isinstance(e, CastExpr):
+            value = self.expr(e.expr, env)
+            ty = _int_ty(self.type_of, e)
+            if ty is None or self.fit(value, ty) != value:
+                raise _Unknown
+            return value
+        if isinstance(e, BinExpr):
+            if e.op in ("and", "&&"):
+                return int(bool(self.expr(e.left, env)) and bool(self.expr(e.right, env)))
+            if e.op in ("or", "||"):
+                return int(bool(self.expr(e.left, env)) or bool(self.expr(e.right, env)))
+            a, b = self.expr(e.left, env), self.expr(e.right, env)
+            cmp = {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}
+            return int(cmp[e.op]) if e.op in cmp else self.arith(e.op, a, b, e)
+        raise _Unknown
+
+    def fit(self, value: int, ty: Tuple[bool, int]) -> int:
+        signed, width = ty
+        value &= (1 << width) - 1
+        return value - (1 << width) if signed and value >> (width - 1) else value
+
+    def arith(self, op: str, a: int, b: int, node: Expr) -> int:
+        ty = _int_ty(self.type_of, node)
+        if ty is None:
+            raise _Unknown
+        if op in ("/", "%"):
+            if b == 0:
+                raise _Traps
+            q = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+            value = q if op == "/" else a - b * q
+        elif op in ("+", "+%"):
+            value = a + b
+        elif op in ("-", "-%"):
+            value = a - b
+        elif op in ("*", "*%"):
+            value = a * b
+        elif op in ("&", "|", "^"):
+            value = a & b if op == "&" else (a | b if op == "|" else a ^ b)
+        elif op in ("<<", ">>") and 0 <= b < ty[1]:
+            value = a << b if op == "<<" else a >> b
+        else:
+            raise _Unknown
+        if ty[0] and op in _ARITH_OPS and self.fit(value, ty) != value:
+            raise _Traps
+        return self.fit(value, ty)
+
+
+def _tropical_step(e: Any, fn_name: str) -> Optional[int]:
+    """Largest sum of constants added to one recursive result anywhere in `e`."""
+    if isinstance(e, CallExpr) and isinstance(e.callee, IdentExpr) and e.callee.name == fn_name:
+        return 0
+    if isinstance(e, BinExpr) and e.op in ("+", "-"):
+        for side, other in ((e.left, e.right), (e.right, e.left)):
+            k, inner = _const_int(other), _tropical_step(side, fn_name)
+            if k is not None and inner is not None:
+                return inner + abs(k)
+    steps = [_tropical_step(c, fn_name) for c in _nodes_children(e)]
+    found = [s for s in steps if s is not None]
+    return max(found) if found else None
+
+
+def _nodes_children(node: object) -> List[object]:
+    if isinstance(node, tuple):
+        return list(node)
+    if not is_dataclass(node):
+        return []
+    return [getattr(node, f.name) for f in fields(node) if f.name != "span"]
+
+
+def _largest_safe_n(
+    fdef: FnDef, plan: ApaPlan, fns: Dict[str, FnDef], param_types: Sequence[Type], type_of: TypeOf
+) -> Optional[int]:
+    """Largest `n` such that `fdef(n)` runs without trapping, for every argument up to it."""
+    if len(fdef.params) != 1 or param_types[0] != I64_TY:
+        return None
+    run = _Exact(fns, type_of)
+    try:
+        if plan.kind == "tropical_matrix_log":
+            # Values grow by at most `step` per level from the base cases: bound them directly.
+            base_hi = plan.cert["details"]["base_hi"]
+            base = max(abs(run.call(fdef.name, (k,))) for k in range(0, base_hi + 1))
+            step = _tropical_step(fdef.body, fdef.name)
+            return None if step is None else base_hi + (I64_MAX - base) // max(step, 1)
+        loops = [n for n in _nodes(fdef.body) if isinstance(n, (ForStmt, WhileStmt))]
+        if not loops:
+            for n in range(SAFE_SCAN_LIMIT + 1):
+                try:
+                    run.call(fdef.name, (n,))
+                except _Traps:
+                    return n - 1 if n > 0 else None
+            return SAFE_SCAN_LIMIT
+        # One loop bounded by `n`: pass `t` does the same work whatever `n` is, as long as the
+        # body does not read `n`, so a single long run finds the first pass that traps.
+        param = fdef.params[0].name
+        loop = loops[0]
+        if len(loops) != 1 or any(isinstance(x, IdentExpr) and x.name == param for x in _nodes(loop.body)):
+            return None
+        if isinstance(loop, ForStmt):
+            lo = _const_int(loop.start)
+        else:
+            counter = loop.cond.left.name if isinstance(loop.cond, BinExpr) else None
+            lo = next(
+                (_const_int(st.init) for st in fdef.body.stmts
+                 if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind)
+                 and st.bind.name == counter and st.init is not None),
+                None,
+            )
+        if lo is None or lo < 0:
+            return None
+        try:
+            run.call(fdef.name, (SAFE_SCAN_LIMIT,))
+        except _Traps:
+            if run.loop_pass < 0:
+                return None
+            return lo + run.loop_pass - (1 if isinstance(loop, ForStmt) and loop.inclusive else 0)
+        return SAFE_SCAN_LIMIT
+    except (_Unknown, _Traps, KeyError, RecursionError):
+        return None
+
+
+def _respect_traps(
+    fdef: FnDef, plan: ApaPlan, fns: Dict[str, FnDef], param_types: Sequence[Type], type_of: TypeOf
+) -> Optional[ApaPlan]:
+    """Limit `plan` to the arguments for which it computes what the source computes."""
+    reached = {fdef.name: fdef}
+    todo = [fdef]
+    while todo:
+        for node in _nodes(todo.pop().body):
+            if isinstance(node, CallExpr) and isinstance(node.callee, IdentExpr):
+                name = node.callee.name
+                if name in fns and name not in reached:
+                    reached[name] = fns[name]
+                    todo.append(fns[name])
+    traps, wraps = _signed_ops(list(reached.values()), type_of)
+    ring = plan.kind in _RING_KINDS and not any(
+        getattr(n, "op", None) in ("/", "%") for fn in reached.values() for n in _nodes(fn.body)
+    )
+    if not traps and (ring or not wraps):
+        return plan
+    max_n = _largest_safe_n(fdef, plan, fns, param_types, type_of)
+    if max_n is None or max_n < 0:
+        return None
+    cert = dict(plan.cert, max_n=max_n)
+    return replace(plan, cert=cert, max_n=max_n)
+
+
 def analyze_fn_apa(
     fdef: FnDef,
     finfo: FnTypeInfo,
@@ -3537,6 +3871,7 @@ def analyze_fn_apa(
     ret_ty: Type,
     program_fns: Optional[Dict[str, FnDef]] = None,
     tce_ctx: Optional[Dict[str, Any]] = None,
+    type_of: Optional[TypeOf] = None,
 ) -> Optional[ApaPlan]:
     """Analyze a ZC `FnDef` for Certified Algebraic Recursion Lifting (Classes 1a–1e).
 
@@ -3544,14 +3879,31 @@ def analyze_fn_apa(
     when exact algebraic lifting is sound, or `None` otherwise.
     """
     _ = finfo
+    source_fns = program_fns if program_fns is not None else {fdef.name: fdef}
+    ring_fns = {name: _ring_spelling(fn) for name, fn in source_fns.items()}
+    plan = _analyze_ring(
+        _ring_spelling(fdef), param_c_names, param_types, ret_ty, ring_fns, tce_ctx
+    )
+    if plan is None or type_of is None:
+        return plan
+    return _respect_traps(fdef, plan, source_fns, param_types, type_of)
+
+
+def _analyze_ring(
+    fdef: FnDef,
+    param_c_names: Sequence[str],
+    param_types: Sequence[Type],
+    ret_ty: Type,
+    pfns: Dict[str, FnDef],
+    tce_ctx: Optional[Dict[str, Any]],
+) -> Optional[ApaPlan]:
+    """Match `fdef` to a closed form, reading `+ - *` as operations mod 2^64."""
     if fdef.name == "main" or fdef.extern_abi is not None:
         return None
     if not isinstance(ret_ty, PrimTy) or ret_ty not in (I64_TY, U64_TY, F64_TY):
         return None
     if any(not isinstance(pt, PrimTy) or pt not in (I64_TY, U64_TY, F64_TY) for pt in param_types):
         return None
-
-    pfns = program_fns if program_fns is not None else {fdef.name: fdef}
 
     # 1. Single-argument recursive functions (1a unipotent, 1c standard & tropical, mutual)
     plan = _analyze_scalar_1arg_recursion(fdef, param_c_names, param_types, ret_ty, pfns, tce_ctx)

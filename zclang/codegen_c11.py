@@ -4896,7 +4896,17 @@ class _C11Codegen:
                 ret_ty=finfo.return_type,
                 program_fns=self._all_fn_defs_by_name,
                 tce_ctx=tce_ctx,
+                type_of=self.tc.type_of,
             )
+        # Signed arithmetic traps: the closed form covers `n <= max_n`, the source the rest.
+        if apa_plan is not None and apa_plan.max_n is not None:
+            self._apa_certs[fdef.name] = apa_plan.cert
+            self._apa_helpers_needed.update(apa_plan.required_helpers)
+            self._emit_line(f"if ({param_vbs[0].c_name} <= INT64_C({apa_plan.max_n})) {{")
+            for apa_line in apa_plan.c_body_lines:
+                self._emit_line(apa_line)
+            self._emit_line("}")
+            apa_plan = None
 
         # Guaranteed O(1)-stack Tail-Call Elimination (TCE) & Tail-Recursion Modulo Associative Op (TRMC)
         if apa_plan is not None:

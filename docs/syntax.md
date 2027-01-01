@@ -136,7 +136,7 @@ const MAGIC: u32 := 0x5A43_4D34   // typed constant
 
 > **Important:** Mixing bitwise operators with comparisons without parentheses (e.g. `flags & MASK == ACTIVE`) is rejected (`E1005`). Write `(flags & MASK) == ACTIVE`.
 
-**Traps:** signed `+ - *` overflow, and `/` or `%` by zero (signed or unsigned), abort the program. Unsigned `+ - *` wrap.
+**Traps:** signed `+ - *` overflow, and `/` or `%` by zero (signed or unsigned), abort the program. Unsigned `+ - *` wrap. This holds when the compiler rewrites a recursion or a loop into a closed form or an accumulator; write `+% -% *%` when you want the result modulo 2^64.
 
 ### 3.2 Common Expressions & Builtins
 
