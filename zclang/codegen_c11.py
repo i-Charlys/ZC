@@ -8,7 +8,7 @@ from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, U
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
-from zclang.contract_verifier import _walk_nodes, proofs_without_unchecked_clauses
+from zclang.contract_verifier import _extract_lvalue_base_names, _walk_nodes, proofs_without_unchecked_clauses
 from zclang.ast import (
     ArrayFillExpr,
     ArrayInitEntry,
@@ -89,6 +89,14 @@ from zclang.storage_coloring import (
     StorageClass,
     StorageColorReport,
     VarStorageDecision,
+)
+from zclang.typecheck import (
+    _EXPLICIT_CAST_BUILTINS,
+    _SIMD_LOAD_BUILTINS,
+    _SIMD_PURE_BUILTINS,
+    _SIMD_STORE_BUILTINS,
+    _WIRE_READ_BUILTINS,
+    _WIRE_WRITE_BUILTINS,
 )
 from zclang.typesys import (
     BOOL_TY,
@@ -501,6 +509,19 @@ class _HoistedArrayInfo:
     is_byte_ptr: bool = False
 
 
+# Builtins that read their integer arguments and never write them. A counter
+# passed to one of these keeps what is known about its sign.
+_VALUE_ONLY_BUILTINS: FrozenSet[str] = frozenset(
+    {"min", "max", "clamp", "abs", "sizeof", "swizzle"}
+    | set(_SIMD_LOAD_BUILTINS)
+    | set(_SIMD_STORE_BUILTINS)
+    | set(_SIMD_PURE_BUILTINS)
+    | set(_EXPLICIT_CAST_BUILTINS)
+    | set(_WIRE_READ_BUILTINS)
+    | set(_WIRE_WRITE_BUILTINS)
+)
+
+
 class _GuardState:
     """Flow-sensitive sound bounds & length facts for guard-dominated elimination."""
 
@@ -524,6 +545,9 @@ class _GuardState:
         self.nonneg_invariants: Set[str] = set()
         # c_names that no write in the whole function can make negative
         self.always_nonneg: Set[str] = set()
+        # c_names that `x < y` has shown to be below their type's maximum, so
+        # that `x + 1` fits; forgotten as soon as `x` is written
+        self.below_max: Set[str] = set()
 
     def copy(self) -> _GuardState:
         g = _GuardState()
@@ -545,9 +569,11 @@ class _GuardState:
         g.disjoint_pairs = set(self.disjoint_pairs)
         g.nonneg_invariants = set(self.nonneg_invariants)
         g.always_nonneg = set(self.always_nonneg)
+        g.below_max = set(self.below_max)
         return g
 
     def invalidate_var(self, c_name: str) -> None:
+        self.below_max.discard(c_name)
         self.var_bounds.pop(c_name, None)
         self.arr_min_len.pop(c_name, None)
         self.len_aliases.pop(c_name, None)
@@ -901,6 +927,7 @@ class _C11Codegen:
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
         self._dynamic_hoist_depth: int = 0
         self._bounded_counter_steps: Set[int] = set()
+        self._fn_borrowed_names: Set[str] = set()
         self._guard_state: _GuardState = _GuardState()
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
@@ -7924,6 +7951,8 @@ class _C11Codegen:
 
                 # 0. Brique 9: Record exact-integer polyhedral constraint / 2D product guard
                 self._poly_record_cmp(lhs, op, rhs, gs)
+                if op == "<":
+                    self._record_below_max(lhs, rhs, gs)
 
                 # 1. Constant comparisons: lhs {<, <=, ==} rhs
                 c_rhs = self._const_int_expr(rhs)
@@ -8042,6 +8071,21 @@ class _C11Codegen:
                                         bvb = self._lookup_var(bc.name)
                                         if bvb is not None and is_int_type(bvb.ty):
                                             gs.add_margin(bvb.c_name, arr_c, cc)
+
+    def _record_below_max(self, lhs: Expr, rhs: Expr, gs: _GuardState) -> None:
+        """`x < y` between two values of one signed type leaves `x` room for `+ 1`."""
+        if not isinstance(lhs, IdentExpr) or self.tc.type_of(lhs) != self.tc.type_of(rhs):
+            return
+        vb = self._lookup_var(lhs.name)
+        if vb is None or vb.is_pointer_param or lhs.name in self._fn_borrowed_names:
+            return
+        gs.below_max.add(vb.c_name)
+
+    def _is_step_of_one_below_max(self, target: Expr, op: str, step: Expr) -> bool:
+        if op != "+" or not isinstance(target, IdentExpr) or self._literal_int(step) != 1:
+            return False
+        vb = self._lookup_var(target.name)
+        return vb is not None and vb.c_name in self._guard_state.below_max
 
     # ------------------------------------------------------------------
     # Brique 9: Polyhedral Farkas Certificate Synthesis (Exact Integer)
@@ -8880,7 +8924,50 @@ class _C11Codegen:
                 _walk_e(s.expr, shadowed)
 
         _walk_e(expr, set())
+        for name in self._written_out_of_sight(expr):
+            mutated.add(name)
+            inc_steps.setdefault(name, []).append(None)
         return mutated, inc_steps
+
+    def _written_out_of_sight(self, node: Any) -> Set[str]:
+        """Names that `node` writes other than by a plain assignment in its own flow:
+        through a call (`bump(&x)`, `x.bump()`) or inside a `defer`.
+
+        An analysis that treats such a name as unchanged removes a check the
+        program needs, so an argument of an unknown callee counts as written.
+        """
+        out: Set[str] = set()
+
+        def _base(e: Expr) -> None:
+            if isinstance(e, UnaryExpr) and e.op in ("&", "&mut"):
+                e = e.operand
+            out.update(_extract_lvalue_base_names(e)[0])
+
+        for child in _walk_nodes(node):
+            if isinstance(child, DeferStmt):
+                for inner in _walk_nodes(child.body):
+                    if isinstance(inner, AssignStmt):
+                        _base(inner.target)
+            if not isinstance(child, CallExpr):
+                continue
+            ct = self.tc.call_targets.get(id(child))
+            info = None
+            args = list(child.args)
+            if ct is not None and ct.kind in ("fn", "method", "extern"):
+                info = self.tc.fns.get(ct.name) or self.tc.extern_fns.get(ct.name)
+                if ct.kind == "method" and isinstance(child.callee, FieldExpr):
+                    args = [child.callee.target, *args]
+            for index, arg in enumerate(args):
+                if isinstance(arg, UnaryExpr) and arg.op in ("&", "&mut"):
+                    _base(arg)
+                elif ct is None or ct.kind != "builtin":
+                    param = info.params[index] if info is not None and index < len(info.params) else None
+                    if param is None:
+                        if isinstance(arg, IdentExpr):
+                            _base(arg)
+                    elif param.by_ref or (isinstance(param.ty, VarArrayTy) and (param.is_mut or param.mult == Mult.ONE)):
+                        _base(arg)
+        return out
 
     def _collect_mutated_in_block(self, block: Block) -> Tuple[Set[str], Dict[str, List[Optional[int]]]]:
         """Collect outer `zc_name`s mutated or shrunk inside `block` plus additive step increments."""
@@ -10753,12 +10840,15 @@ class _C11Codegen:
         disqualified: Set[str] = set()
         call_used: Set[str] = set()
         external_arr_uses: Dict[str, bool] = {}  # arr_name -> may_be_mutated_by_call
-        mutated_vars: Set[str] = set()
+        # Writes the walk below does not meet as assignments, known from the start.
+        # A buffer written that way may be rebound, so its length is not hoisted.
+        mutated_vars: Set[str] = self._written_out_of_sight(body)
+        disqualified |= mutated_vars
         has_pack_reloc_risk = False
 
         # Pre-collect every variable name mutated anywhere inside `body` so effectively-immutable
         # canonical `:=` bindings (`off := blk * 32`) are safely eligible for `cur_lets` expansion.
-        body_assigned_names: Set[str] = set()
+        body_assigned_names: Set[str] = set(mutated_vars)
 
         def _collect_assigned_e(e: Expr) -> None:
             if isinstance(e, Block):
@@ -13351,6 +13441,8 @@ class _C11Codegen:
         ii = parse_int_prim_name(res_ty.name)
         if ii is None or not ii[0]:
             return False
+        if self._is_step_of_one_below_max(left_e, op, right_e):
+            return True
         bounds = _INT_TYPE_BOUNDS.get(res_ty.name)
         if bounds is None:
             return False
@@ -13947,6 +14039,7 @@ class _C11Codegen:
                     else None
                 )
                 step_k = self._const_int_expr(stmt.value) if op == "+" else None
+                step_fits = self._is_step_of_one_below_max(stmt.target, op, stmt.value)
                 self._record_var_mutation(vb_lhs.c_name)
                 if (
                     prev_rng is not None
@@ -13967,7 +14060,7 @@ class _C11Codegen:
                     lhs_lval,
                     rhs_val,
                     lhs_ty,
-                    no_ovf_proved=lhs_ty == I64_TY and id(stmt) in self._bounded_counter_steps,
+                    no_ovf_proved=step_fits or (lhs_ty == I64_TY and id(stmt) in self._bounded_counter_steps),
                 )
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
@@ -16929,6 +17022,8 @@ class _C11Codegen:
         writes: Dict[str, List[Tuple[Optional[str], Expr]]] = {}
         banned: Set[str] = set()
         bound: Set[str] = set()
+        # names something else may write: borrowed, or captured by a closure
+        borrowed = self._fn_borrowed_names = set()
 
         counted = 0  # depth of `for` loops with constant bounds
 
@@ -16976,6 +17071,9 @@ class _C11Codegen:
                             stack.extend(getattr(part, f.name) for f in fields(part))
             if isinstance(node, UnaryExpr) and node.op == "&" and isinstance(node.operand, IdentExpr):
                 banned.add(node.operand.name)
+                borrowed.add(node.operand.name)
+            if isinstance(node, ClosureExpr):
+                borrowed.update(n.name for n in _walk_nodes(node) if isinstance(n, IdentExpr))
             if isinstance(node, CallExpr):
                 _ban_borrowed_args(node)
             for f in fields(node):
@@ -16989,7 +17087,7 @@ class _C11Codegen:
         def _ban_borrowed_args(call: CallExpr) -> None:
             ct = self.tc.call_targets.get(id(call))
             args = list(call.args)
-            if ct is not None and ct.kind == "builtin" and ct.name in ("min", "max", "clamp", "abs"):
+            if ct is not None and ct.kind == "builtin" and ct.name in _VALUE_ONLY_BUILTINS:
                 return
             info = None
             if ct is not None and ct.kind in ("fn", "method"):
@@ -17003,6 +17101,7 @@ class _C11Codegen:
                     continue
                 if info is None or index >= len(info.params) or info.params[index].by_ref or info.params[index].is_mut:
                     banned.add(arg.name)
+                    borrowed.add(arg.name)
 
         _walk(fdef.body)
         params = {p.name for p in fdef.params}
