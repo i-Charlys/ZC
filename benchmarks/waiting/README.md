@@ -40,3 +40,9 @@ from it, and a write to a column no view uses no longer updates views.
 Still 3 times the state machine: the table pays a heap update, a hash lookup and
 a handle check per wake-up, and column access is about 4 times slower than a C
 array (cause not profiled).
+
+## `task.zc`: the same sleepers as an ordinary function
+
+Written as a `#[task]` function; the compiler builds the table, the view and the
+loop. Same checksum, best of 5: 36 ms against 25 ms for the hand-written table
+at 10 000 tasks, 65 ms against 45 ms at 16 000.

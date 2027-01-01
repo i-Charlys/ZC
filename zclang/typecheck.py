@@ -474,6 +474,7 @@ _EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
     ("zc_std_umem_", "net"),
     ("zc_std_af_xdp_", "net"),
     ("zc_std_time_", "time"),
+    ("zc_task_", "time"),  # the wait point of `#[task]` (csrc/zc_task.h)
     ("zc_std_now_", "time"),
     ("zc_std_env_", "env"),
     ("zc_std_cpu_", "env"),

@@ -616,6 +616,22 @@ pub phase Physics
 
 ---
 
+### Functions that wait: `#[task]`
+
+A `#[task]` function is written like any function and waits with `task_sleep(ms)` or `task_readable(fd)`. The compiler turns it into one table row per started task, so thousands of them need no thread and no stack:
+
+```zc
+#[task(cap = 64)]
+fn blink(id: i64, times: i64) {
+    for i in 0..times {
+        task_sleep(10)
+        report(id, i)
+    }
+}
+```
+
+`blink_spawn(id, times)` adds a row, `blink_run()` runs until none is left (one blocking call for all of them), `blink_run_virtual()` does the same on a clock that jumps to the next deadline, and `blink_pending()` counts the rows left. Variables that live across a wait must be numbers or bools, with an explicit type. Waits go in the task itself, not in a function it calls.
+
 ## 12. Toolchain CLI
 
 | Command | Purpose |

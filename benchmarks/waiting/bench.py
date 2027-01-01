@@ -33,8 +33,9 @@ def run(binary: Path, n: int) -> tuple[float, int, str]:
 
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
-        bins = {name: Path(td) / name for name in ("table", "scan", "indexed", "machine", "coro")}
+        bins = {name: Path(td) / name for name in ("table", "task", "scan", "indexed", "machine", "coro")}
         subprocess.run([sys.executable, str(ZC), str(HERE / "sched_table.zc"), "--opt", "O2", "-o", str(bins["table"])], check=True)
+        subprocess.run([sys.executable, str(ZC), str(HERE / "task.zc"), "--opt", "O2", "-o", str(bins["task"])], check=True)
         subprocess.run(["gcc", "-O2", str(HERE / "scan.c"), "-o", str(bins["scan"])], check=True)
         subprocess.run(["gcc", "-O2", str(HERE / "rows_indexed.c"), "-o", str(bins["indexed"])], check=True)
         subprocess.run(["gcc", "-O2", str(HERE / "sched.c"), "-o", str(bins["machine"])], check=True)
