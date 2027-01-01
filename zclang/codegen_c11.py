@@ -22848,7 +22848,11 @@ class _C11Codegen:
             self._emit_line(
                 f"{c_ty} {old_tmp} = zc_tbl_{tm}_get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx);"
             )
-            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({old_tmp} {stmt.op} ({rhs_val}));")
+            # Through the same emitter as any `a op b`, so a column is checked like a local:
+            # signed overflow, `MIN / -1` and division by zero trap.
+            proved = self._is_proved_no_signed_overflow(stmt.op, target, stmt.value, col_ty)
+            expr_c = self._emit_bin_c_expr(stmt.op, old_tmp, rhs_val, col_ty, no_ovf_proved=proved)
+            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({expr_c});")
         seen_by_a_view = self._views_may_read(rty.table_name, rty.state_name, target.field)
         slot_tmp = self._fresh_tmp("slot")
         if seen_by_a_view:
