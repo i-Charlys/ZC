@@ -422,6 +422,7 @@ fn test_pages_fit(seed: u64) {
 
 - `assert(cond)` / `assert(cond, "message")` is always checked. On failure it prints `file:line:col` and aborts; when `cond` compares two scalars of the same type, both values are printed too. Each side is evaluated once. Defining your own `fn assert` replaces the builtin.
 - `zc test` runs `fn test_*(seed: u64)` once per seed (default `0..8`) and reports the first failing one with the command that replays it. `--seed N` runs one seed, `--seeds [START:]COUNT` runs a range. `std/rand` turns a seed into a reproducible sequence (`rand_next`, `rand_below`).
+- `zc test --failed` runs only the tests that failed in an earlier run (recorded in `.zc-cache/`), or all of them when none did.
 - Both ideas come from [Blood](https://github.com/anomalyco/blood) (MIT); the implementation here is written from scratch for ZC.
 
 ---

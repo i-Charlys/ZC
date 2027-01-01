@@ -2170,6 +2170,29 @@ def _run_single_discovered_test(
         )
 
 
+def _failed_tests_file(manifest: ZcManifest) -> Path:
+    return manifest.project_root / ".zc-cache" / "failed-tests.txt"
+
+
+def _read_failed_tests(manifest: ZcManifest) -> Set[str]:
+    try:
+        return set(_failed_tests_file(manifest).read_text(encoding="utf-8").split())
+    except (OSError, UnicodeDecodeError):
+        return set()
+
+
+def _record_failed_tests(manifest: ZcManifest, outcomes: Sequence[TestOutcome]) -> None:
+    """Keep earlier failures that did not run this time; forget the ones that now pass."""
+    failed = {o.name for o in outcomes if not o.passed}
+    failed |= _read_failed_tests(manifest) - {o.name for o in outcomes}
+    path = _failed_tests_file(manifest)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"{name}\n" for name in sorted(failed)), encoding="utf-8")
+    except OSError:
+        pass  # a read-only project still gets its test result
+
+
 def test_project(
     manifest: ZcManifest,
     *,
@@ -2189,6 +2212,7 @@ def test_project(
     cimport_preprocess_override: Optional[bool] = None,
     strict_syntax_override: Optional[bool] = None,
     seeds: Sequence[int] = DEFAULT_TEST_SEEDS,
+    only_failed: bool = False,
     stream: TextIO = sys.stdout,
 ) -> Tuple[int, List[TestOutcome]]:
     """Discover and run all project tests (`tests/*.zc` and `src/*.zc` `fn test_*()`)."""
@@ -2223,6 +2247,13 @@ def test_project(
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
     target_info = resolve_target_info(target_os=eff_target_os, target_arch=eff_target_arch)
     tests = _discover_project_tests(manifest, target_info, filter_substr=filter_substr)
+    if only_failed:
+        failed_before = _read_failed_tests(manifest)
+        again = [t for t in tests if t.name in failed_before]
+        if again:
+            tests = again
+        else:
+            print("no recorded failure among these tests, running all of them", file=stream)
 
     t_start = time.monotonic()
     print(f"running {len(tests)} test{'s' if len(tests) != 1 else ''}", file=stream)
@@ -2256,6 +2287,7 @@ def test_project(
             for ln in outcome.detail.splitlines():
                 print(f"    {ln}", file=stream)
 
+    _record_failed_tests(manifest, outcomes)
     total_s = time.monotonic() - t_start
     passed_cnt = sum(1 for o in outcomes if o.passed)
     failed_cnt = len(outcomes) - passed_cnt
@@ -2535,6 +2567,7 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
     )
     _add_common_build_flags(parser, allow_lib=False)
     parser.add_argument("--filter", default=None, help="Run only tests whose name contains this substring")
+    parser.add_argument("--failed", action="store_true", help="Run only the tests that failed in an earlier run")
     seed_group = parser.add_mutually_exclusive_group()
     seed_group.add_argument("--seed", type=_parse_seed, default=None, help="Run seeded tests with this one seed")
     seed_group.add_argument(
@@ -2556,6 +2589,7 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
         rc, _outcomes = test_project(
             manifest,
             filter_substr=ns.filter,
+            only_failed=ns.failed,
             opt_override=opt_override,
             debug_info=debug_info,
             debug_lines_override=ns.debug_lines,
