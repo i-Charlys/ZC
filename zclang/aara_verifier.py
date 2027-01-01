@@ -15,9 +15,10 @@ Implements Milestone M3b (`docs/syntax.md`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
 import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
@@ -80,9 +81,11 @@ from zclang.ast import (
     VarPat,
     WhileStmt,
 )
-from zclang.errors import RelatedSpan, SourceSpan, ZcError
+from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
 from zclang.qtt_regions import QttRegionReport
+from zclang.phase_cycle import PHASE_FN_PREFIX, with_phase_fns
 from zclang.typesys import (
+    BOOL_TY,
     ZC_IM_CELL_BYTES,
     ChanTy,
     EnumTy,
@@ -1166,6 +1169,7 @@ class AaraCertificateReport:
     """Program-wide AARA stack-bound verification report consumed by M4 & `--dump-analysis`."""
 
     functions: Dict[str, FnAaraCertificate]
+    warnings: Tuple[Diagnostic, ...] = ()
 
     def to_json_dict(self) -> Dict[str, Any]:
         return {
@@ -1578,6 +1582,10 @@ def _compute_call_order(
             return
         if isinstance(expr, CallExpr):
             ct = tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                for call in tc.run_phases_calls[id(expr)].calls:
+                    _scan_expr(cur_fn, call)
+                return
             if ct is not None and ct.kind == "fn" and ct.name in fn_set:
                 adj[cur_fn].add(ct.name)
             elif isinstance(expr.callee, IdentExpr) and expr.callee.name in fn_set:
@@ -1740,6 +1748,8 @@ class _AaraVerifier:
         self.qr = qr
         self.elided_let_ids: Set[int] = set(elided_let_ids) if elided_let_ids else set()
         self._proved_clauses: Optional[Set[int]] = None
+        # Loops accepted without a termination argument, one warning per source span.
+        self.unended_loops: Dict[SourceSpan, Diagnostic] = {}
         self.fn_defs: Dict[str, FnDef] = {}
         for item in prog.items:
             if isinstance(item, FnDef):
@@ -1787,7 +1797,7 @@ class _AaraVerifier:
         for item in self.prog.items:
             if isinstance(item, FnDef):
                 in_order[item.name] = self.certs[item.name]
-        return AaraCertificateReport(functions=in_order)
+        return AaraCertificateReport(functions=in_order, warnings=tuple(self.unended_loops.values()))
 
     def _infer_size_param(
         self, fdef: FnDef
@@ -2976,6 +2986,291 @@ class _AaraVerifier:
 # ============================================================================
 # 8. AST Body Walker (Trace Extraction, While-Variant & Recursion Analysis)
 # ============================================================================
+
+
+_CMP_UP = ("<", "<=")
+_CMP_DOWN = (">", ">=")
+
+
+def _cmp_conjuncts(cond: Expr) -> List[Tuple[str, Expr, Expr]]:
+    if isinstance(cond, ChainedCmpExpr):
+        return [(op, cond.operands[i], cond.operands[i + 1]) for i, op in enumerate(cond.ops)]
+    if isinstance(cond, BinExpr):
+        if cond.op == "&&":
+            return _cmp_conjuncts(cond.left) + _cmp_conjuncts(cond.right)
+        return [(cond.op, cond.left, cond.right)]
+    return []
+
+
+def _counter_expr(cond: Expr, vname: str) -> Expr:
+    return next(
+        lhs for _, lhs, _ in _cmp_conjuncts(cond) if isinstance(lhs, IdentExpr) and lhs.name == vname
+    )
+
+
+def _max_step(node: Any, vname: str) -> Optional[int]:
+    """Largest total `+=` / `-=` applied to `vname` on one path, or None if unbounded."""
+    if isinstance(node, (tuple, list)):
+        total = 0
+        for child in node:
+            step = _max_step(child, vname)
+            if step is None:
+                return None
+            total += step
+        return total
+    if not is_dataclass(node) or isinstance(node, SourceSpan):
+        return 0
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == vname:
+        op, amount = node.op, node.value
+        if op is None and isinstance(amount, BinExpr):
+            op, left, right = amount.op, amount.left, amount.right
+            if isinstance(right, IdentExpr) and right.name == vname and op == "+":
+                left, right = right, left
+            if not (isinstance(left, IdentExpr) and left.name == vname):
+                return None
+            amount = right
+        if op in ("/", ">>"):
+            return 0
+        if op in ("+", "-") and isinstance(amount, LitExpr) and isinstance(amount.value, int):
+            return amount.value
+        return None
+    if isinstance(node, (IfExpr, MatchExpr)):
+        arms = (
+            [node.then_block, node.else_branch]
+            if isinstance(node, IfExpr)
+            else [arm.body for arm in node.arms]
+        )
+        steps = [_max_step(arm, vname) for arm in arms]
+        rest = [node.cond, node.cond_inits] if isinstance(node, IfExpr) else [node.scrutinee]
+        head = _max_step(rest, vname)
+        if head is None or any(x is None for x in steps):
+            return None
+        return head + max(steps, default=0)
+    total = _max_step([getattr(node, f.name) for f in fields(node)], vname)
+    if isinstance(node, (WhileStmt, ForStmt, ParForStmt)) and total != 0:
+        return None
+    return total
+
+
+def _halves(node: Any, vname: str) -> bool:
+    if isinstance(node, (tuple, list)):
+        return any(_halves(c, vname) for c in node)
+    if not is_dataclass(node) or isinstance(node, SourceSpan):
+        return False
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == vname:
+        op = node.op or (node.value.op if isinstance(node.value, BinExpr) else None)
+        return op in ("/", ">>")
+    return any(_halves(getattr(node, f.name), vname) for f in fields(node))
+
+
+def _counter_can_stall(tc: Any, cond: Expr, body: Block, vname: str, direction: str) -> bool:
+    """True if the syntactic variant may fail: the counter wraps past an end of its
+    unsigned type, or a halving reaches zero and the condition still holds."""
+    wanted = _CMP_UP if direction == "up" else _CMP_DOWN
+    bounds = [
+        (op, lhs, rhs)
+        for op, lhs, rhs in _cmp_conjuncts(cond)
+        if op in wanted and isinstance(lhs, IdentExpr) and lhs.name == vname
+    ]
+    if not bounds:
+        return False  # `v + k < n` and `v * v < n` are only accepted on signed types
+    ty = tc.type_of(bounds[0][1])
+    unsigned = ty is not None and is_unsigned_int_type(ty)
+    halving = direction == "down" and _halves(body, vname)
+    if not unsigned and not halving:
+        return False  # signed overflow already traps
+    step = _max_step(body, vname)
+    for op, _, rhs in bounds:
+        bound = rhs.value if isinstance(rhs, LitExpr) and isinstance(rhs.value, int) else None
+        strict = op in ("<", ">")
+        if halving and not strict and not (bound is not None and bound >= 1):
+            continue
+        if not unsigned:
+            return False
+        if step is None:
+            continue
+        if direction == "up":
+            if strict and step <= 1:
+                return False
+            if bound is not None and bound - strict + step <= int_type_bounds(ty)[1]:
+                return False
+        else:
+            floor = (bound or 0) + strict  # smallest value that enters the body
+            if step <= floor:
+                return False
+    return True
+
+
+_REPEATABLE_NODES = (
+    AssignStmt,
+    BinExpr,
+    Block,
+    BreakStmt,
+    CastExpr,
+    ChainedCmpExpr,
+    ContinueStmt,
+    ExprStmt,
+    FieldExpr,
+    ForStmt,
+    IdentBind,
+    IdentExpr,
+    IfExpr,
+    IndexExpr,
+    LetStmt,
+    LitExpr,
+    ReturnStmt,
+    SizeofExpr,
+    TernaryExpr,
+    UnaryExpr,
+)
+
+
+def _repeat_state(tc: Any, stmt: WhileStmt) -> Optional[Tuple[IdentExpr, ...]]:
+    """The variables a `decreases(_)` loop changes, or None if they do not make
+    up its whole state.
+
+    A run-time repeat check is exact only if the next state depends on those
+    variables and on memory the loop never writes: no call, no inner `while`,
+    and every assignment goes to a plain integer or `bool` variable.
+    """
+    if stmt.cond_inits:
+        return None
+    state: Dict[str, IdentExpr] = {}
+
+    def _scalar(e: Expr) -> bool:
+        ty = tc.type_of(e)
+        return ty is not None and (is_int_type(ty) or ty == BOOL_TY)
+
+    def _walk(node: Any, local: Set[str]) -> bool:
+        if isinstance(node, (tuple, list)):
+            return all(_walk(c, local) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return True
+        if not isinstance(node, _REPEATABLE_NODES):
+            return False
+        if isinstance(node, Block):
+            inner = set(local)
+            return _walk(node.stmts, inner) and _walk(node.tail_expr, inner)
+        if isinstance(node, LetStmt):
+            if not isinstance(node.binding, IdentBind) or not _walk(node.init, local):
+                return False
+            local.add(node.binding.name)
+            return True
+        if isinstance(node, ForStmt):
+            return _walk((node.start, node.end), local) and _walk(node.body, local | {node.var})
+        if isinstance(node, UnaryExpr) and node.op in ("&", "&mut"):
+            return False
+        if isinstance(node, AssignStmt):
+            target = node.target
+            if not isinstance(target, IdentExpr) or not _scalar(target):
+                return False
+            if target.name not in local:
+                state.setdefault(target.name, target)
+            return _walk(node.value, local)
+        return all(_walk(getattr(node, f.name), local) for f in fields(node))
+
+    if not _walk(stmt.cond, set()) or not _walk(stmt.body, set()) or not state:
+        return None
+    return tuple(state.values())
+
+
+def _written_by_calls(tc: Any, node: Any) -> Set[str]:
+    """Integer variables handed to a `&T` parameter somewhere under `node`: the
+    callee may assign them, so nothing read off the caller's code holds for them."""
+    out: Set[str] = set()
+
+    def _name(e: Any) -> Optional[str]:
+        if isinstance(e, UnaryExpr) and e.op in ("&", "&mut"):
+            e = e.operand
+        if not isinstance(e, IdentExpr):
+            return None
+        ty = tc.type_of(e)
+        return e.name if ty is None or is_int_type(ty) else None
+
+    def _walk(n: Any) -> None:
+        if isinstance(n, (tuple, list)):
+            for c in n:
+                _walk(c)
+            return
+        if not is_dataclass(n) or isinstance(n, SourceSpan):
+            return
+        if isinstance(n, UnaryExpr) and n.op in ("&", "&mut") and _name(n) is not None:
+            out.add(_name(n))
+        if isinstance(n, CallExpr):
+            ct = tc.call_targets.get(id(n))
+            finfo = tc.fns.get(ct.name) if ct is not None else None
+            if finfo is not None:
+                args: List[Any] = list(n.args)
+                if len(finfo.params) == len(args) + 1 and isinstance(n.callee, FieldExpr):
+                    args.insert(0, n.callee.target)  # `k.f()` is `f(&k)`
+                for param, arg in zip(finfo.params, args):
+                    name = _name(arg)
+                    if param.by_ref and name is not None:
+                        out.add(name)
+        for f in fields(n):
+            _walk(getattr(n, f.name))
+
+    _walk(node)
+    return out
+
+
+def _grown_counters(cond: Expr, body: Block) -> Tuple[Expr, ...]:
+    """`v >= 1` for each `v` that the condition bounds from above and the body
+    multiplies (`v *= c` with `c >= 2`, or `v += v`)."""
+    names = {
+        lhs.name if op in _CMP_UP else rhs.name
+        for op, lhs, rhs in _cmp_conjuncts(cond)
+        if (op in _CMP_UP and isinstance(lhs, IdentExpr)) or (op in _CMP_DOWN and isinstance(rhs, IdentExpr))
+    }
+
+    def _grows(node: Any, name: str) -> bool:
+        if isinstance(node, (tuple, list)):
+            return any(_grows(c, name) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == name:
+            v = node.value
+            if node.op == "*" and isinstance(v, LitExpr) and isinstance(v.value, int) and v.value >= 2:
+                return True
+            if node.op == "+" and isinstance(v, IdentExpr) and v.name == name:
+                return True
+        return any(_grows(getattr(node, f.name), name) for f in fields(node))
+
+    return tuple(
+        BinExpr(
+            op=">=",
+            left=IdentExpr(name=name, span=cond.span),
+            right=LitExpr(kind="int", value=1, suffix=None, span=cond.span),
+            span=cond.span,
+        )
+        for name in sorted(names)
+        if _grows(body, name)
+    )
+
+
+def _variant_candidates(cond: Expr) -> List[Expr]:
+    """Rank functions suggested by the comparisons of a loop condition."""
+    if isinstance(cond, BinExpr) and cond.op == "&&":
+        return _variant_candidates(cond.left) + _variant_candidates(cond.right)
+    if not isinstance(cond, BinExpr) or cond.op not in ("<", "<=", ">", ">=", "!="):
+        return []
+
+    def _is_zero(e: Expr) -> bool:
+        return isinstance(e, LitExpr) and e.value == 0
+
+    def _diff(hi: Expr, lo: Expr) -> Expr:
+        if _is_zero(lo):
+            return hi
+        return BinExpr(op="-", left=hi, right=lo, span=cond.span)
+
+    lhs, rhs = cond.left, cond.right
+    if cond.op in ("<", "<="):
+        return [_diff(rhs, lhs)]
+    if cond.op in (">", ">="):
+        return [_diff(lhs, rhs)]
+    if _is_zero(rhs):
+        return [lhs]
+    return [_diff(rhs, lhs), _diff(lhs, rhs)]
 
 
 class _FnBodyWalker:
@@ -4476,6 +4771,7 @@ class _FnBodyWalker:
             all(nv.is_zero() for nv in t_body.net_vecs)
             and not self._block_has_rec_call(stmt.body)
         )
+        self._wrap_guard: Optional[Expr] = None
         variant = self._check_while_variant(
             stmt.cond,
             stmt.body,
@@ -4489,14 +4785,31 @@ class _FnBodyWalker:
             self._invalidate_vars(mut_outer)
             self.pos_vars |= (preserved_pos & mut_outer)
             self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
+        if variant is not None and variant[0] in (
+            {ci.name for ci in stmt.cond_inits}
+            | _written_by_calls(self.tc, (stmt.cond, stmt.cond_inits, stmt.body))
+        ):
+            variant = None  # the condition or a callee may set the counter back
+        if stmt.repeat_guard and zero_net_body and not self._runs_on_gpu():
+            state = _repeat_state(self.tc, stmt)
+            if state is not None:
+                object.__setattr__(stmt, "repeat_state", state)
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+        if variant is not None and stmt.decreases is None and self._wrap_guard is not None:
+            if self._runs_on_gpu():
+                variant = None  # a shader cannot trap, so the counter must be safe
+            else:
+                # The code generator traps when the counter fails to progress.
+                object.__setattr__(stmt, "wrap_guard", self._wrap_guard)
         if variant is None:
-            # A written `decreases` that the contract verifier proved is a termination
-            # proof. It gives no iteration count, so the body must not grow memory.
+            # A written `decreases` ends the loop: either the contract verifier proved
+            # it, or the generated code checks it every iteration and traps. It gives
+            # no iteration count, so the body must not grow memory.
             if (
                 zero_net_body
                 and stmt.decreases is not None
                 and not self._block_has_rec_call(stmt.body)
-                and self._loop_clauses_proved(stmt)
+                and (not self._runs_on_gpu() or self._loop_clauses_proved(stmt))
             ):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if (
@@ -4505,13 +4818,23 @@ class _FnBodyWalker:
                 and all(nv.is_zero() for nv in t_cond.net_vecs)
                 and not self._block_has_rec_call(stmt.body)
             ):
+                if not any(a.name == "may_not_end" for a in stmt.attrs):
+                    self._warn_unproved_end(stmt)
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+            if zero_net_body and stmt.decreases is None and self._can_infer_decreases(stmt):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if self.unbounded_loop_span is None:
                 cond_str = _format_expr_short(stmt.cond)
+                why = (
+                    "; `decreases(_)` needs a loop that changes only plain integer or bool "
+                    "variables, with no call and no inner `while`"
+                    if stmt.repeat_guard
+                    else ""
+                )
                 self.unbounded_loop_span = stmt.span
                 self.unbounded_loop_expr = cond_str
                 self.unbounded_loop_reason = (
-                    f"unbounded `while {cond_str}` loop without provably decreasing variant"
+                    f"unbounded `while {cond_str}` loop without provably decreasing variant{why}"
                 )
                 self.unbounded_loop_fix = (
                     "Fix: rewrite as a statically bounded 'for i in 0..min(count, MAX_CAP)' "
@@ -4544,6 +4867,21 @@ class _FnBodyWalker:
             nets = [_SymPoly.zero()]
         return t_cond.seq(_SymTrace(_dedup_polys(hwms), _dedup_polys(nets)))
 
+    def _runs_on_gpu(self) -> bool:
+        """Shaders carry no run-time checks, so they still need a proof."""
+        if any(attr.name == "gpu_kernel" for attr in self.fdef.attrs):
+            return True
+        stack: List[Any] = [self.fdef.body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ParForStmt) and node.exec_space.startswith("gpu"):
+                return True
+            if isinstance(node, (tuple, list)):
+                stack.extend(node)
+            elif is_dataclass(node):
+                stack.extend(getattr(node, f.name) for f in fields(node))
+        return False
+
     def _loop_clauses_proved(self, stmt: WhileStmt) -> bool:
         """True iff `decreases` and every `invariant` of this loop are statically proved."""
         if self.v._proved_clauses is None:
@@ -4551,6 +4889,56 @@ class _FnBodyWalker:
 
             self.v._proved_clauses = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
         return all(id(e) in self.v._proved_clauses for e in (stmt.decreases, *stmt.invariants))
+
+    def _warn_unproved_end(self, stmt: WhileStmt) -> None:
+        """A loop whose condition assigns a variable is accepted to drain
+        streams, so nothing shows that it ends: say so."""
+        cond = _format_expr_short(stmt.cond)
+        self.v.unended_loops[stmt.span] = Diagnostic(
+            code="W5001",
+            severity="warning",
+            message=f"nothing proves that `while {cond}` ends (its condition assigns a variable)",
+            span=stmt.span,
+            hint=(
+                "add `decreases(...)`, or write `#[may_not_end]` above the loop "
+                "if it is meant to run as long as the stream does"
+            ),
+            kind="loop_end_unproved",
+            facts={"fn": self.fdef.name},
+        )
+
+    def _can_infer_decreases(self, stmt: WhileStmt) -> bool:
+        """True iff a variant read off the loop condition is statically proved.
+
+        Each candidate is tried as if the programmer had written it. Only a full
+        proof counts, so inference never adds a run-time check or a new trap.
+        """
+        from zclang.contract_verifier import TIER_PROVED, _ContractVerifier
+
+        written = stmt.invariants
+        positive = _grown_counters(stmt.cond, stmt.body)
+        for cand in _variant_candidates(stmt.cond):
+            # A counter that doubles only moves if it is positive, so that is
+            # offered as an invariant, to be proved like the variant itself.
+            for extra in ((), positive) if positive else ((),):
+                # The AST is frozen; the clauses are set only for the duration of the proof.
+                object.__setattr__(stmt, "decreases", cand)
+                object.__setattr__(stmt, "invariants", (*written, *extra))
+                try:
+                    # Only the enclosing function: nothing else decides this loop.
+                    verifier = _ContractVerifier(self.v.prog, self.tc, strict=False)
+                    verifier._verify_fn(self.fdef)
+                finally:
+                    object.__setattr__(stmt, "decreases", None)
+                    object.__setattr__(stmt, "invariants", written)
+                # Every obligation of every clause: an invariant whose step holds
+                # but which is false on entry is recorded under the same id.
+                ids = {id(e) for e in (cand, *written, *extra)}
+                if ids <= verifier.proved_expr_ids and all(
+                    r.status == TIER_PROVED for r in verifier.records if r.expr_id in ids
+                ):
+                    return True
+        return False
 
     @staticmethod
     def _collect_assigned_vars(block: Block) -> Set[str]:
@@ -4728,6 +5116,8 @@ class _FnBodyWalker:
                 pos_step_vars=valid_pos_steps,
             )
             if res is not None and res != "BAD":
+                if _counter_can_stall(self.tc, cond, body, vname, direction):
+                    self._wrap_guard = _counter_expr(cond, vname)
                 return (vname, res, bpoly)
 
         # Fallback: Asymmetric Multi-Branch Weighted Potential Ranking (`_synthesize_decoupled_ranking`)
@@ -6444,6 +6834,14 @@ class _FnBodyWalker:
             return acc.seq(_SymTrace.alloc(alloc_bytes)), False
 
         if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                # Each phase is a call that gives its memory back on return, so
+                # repeating them (the scheduler's rounds) adds nothing.
+                trace = _SymTrace.empty()
+                for call in self.tc.run_phases_calls[id(expr)].calls:
+                    trace = trace.seq(self._walk_call(call))
+                return trace, False
             return self._walk_call(expr), False
 
         if isinstance(expr, (BinExpr, IndexExpr)):
@@ -6493,6 +6891,8 @@ class _FnBodyWalker:
         for a in expr.args:
             ta, _ = self._walk_expr(a)
             acc = acc.seq(ta)
+        # What was known about a variable no longer holds once a callee wrote it.
+        self._invalidate_vars(_written_by_calls(self.tc, expr))
 
         ct = self.tc.call_targets.get(id(expr))
         if ct is None:
@@ -7048,6 +7448,21 @@ def solve_non_monotone_ram_lp(
 # ============================================================================
 
 
+def _name_phases(diag: Diagnostic) -> Diagnostic:
+    """Say "phase `P`", not the name of the function that carries it."""
+
+    def fix(text: str) -> str:
+        return re.sub(
+            rf"(?:function )?`{PHASE_FN_PREFIX}(\w+)`", r"phase `\1`", text
+        )
+
+    return replace(
+        diag,
+        message=fix(diag.message),
+        related=tuple(replace(r, label=fix(r.label)) for r in diag.related),
+    )
+
+
 def verify_aara_bounds(
     prog: Program,
     tc: TypeCheckResult,
@@ -7055,8 +7470,12 @@ def verify_aara_bounds(
     elided_let_ids: Optional[Set[int]] = None,
 ) -> AaraCertificateReport:
     """Pass 4 entrypoint: verify static AARA `{1, n, H, B, C(n,k)}` stack/region bounds."""
+    prog = with_phase_fns(prog, tc)
     verifier = _AaraVerifier(prog, tc, qr, elided_let_ids=elided_let_ids)
-    return verifier.verify_all()
+    try:
+        return verifier.verify_all()
+    except ZcError as exc:
+        raise ZcError([_name_phases(d) for d in exc.diagnostics], exc.exit_code) from None
 
 
 __all__ = [

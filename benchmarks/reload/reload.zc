@@ -1,0 +1,18 @@
+// How long is the program away when it replaces its own code? Each row holds
+// three numbers; the new program is this same file.
+//   zc reload.zc -o reload && ./reload
+cimport "zc_reload.h"
+cimport "clock.h"
+
+table Rows [cap 1048576] { state Live { a: i64, b: i64, c: i64 } }
+table Start [cap 1] { state One { at: i64 } }
+
+fn main() -> i32 {
+    if zc_reloaded() {
+        for s in Start.One { clock_report(Rows.Live.count(), clock_ns() - s.at) }
+        return 0
+    }
+    for i in 0..1048576 { _ := Rows.spawn_Live(i64(i), 0, 0) }
+    _ := Start.spawn_One(clock_ns())
+    zc_reload("./reload")
+}
