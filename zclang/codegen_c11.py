@@ -84,7 +84,7 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.errors import SourceSpan, ZcError
-from zclang.lanes import PREAMBLE as LANES_PREAMBLE, lanes_prefix
+from zclang.lanes import PREAMBLE as LANES_PREAMBLE, function as lanes_function, lanes_prefix
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
     FbipArmDecision,
@@ -19029,21 +19029,27 @@ class _C11Codegen:
                 )
             )
 
-    def _emit_lanes_prefix(self, stmt: ParForStmt, idx_ty: Type, captures: List[Tuple[str, Any]]) -> str:
-        """Groups of rows at once at the head of a range function (`zclang/lanes.py`).
-        Returns the attributes the function gets."""
+    def _emit_lanes_call(
+        self, stmt: ParForStmt, idx_ty: Type, captures: List[Tuple[str, Any]], pid_name: str, ctx_struct_name: str, setup: int
+    ) -> None:
+        """Groups of rows at once before the row-by-row loop of a range function
+        (`zclang/lanes.py`), in a function of their own so that only it is built for
+        AVX2. `self._stmts[setup:]` is what unpacks the captures."""
         if stmt.inclusive:
-            return "ZC_RT_UNUSED "
+            return
         bound = [(name, self._lookup_var(name)) for name, _vb in captures]
         if any(vb is None for _name, vb in bound):
-            return "ZC_RT_UNUSED "
+            return
         found = lanes_prefix(stmt, self.tc, idx_ty, bound)
         if found is None:
-            return "ZC_RT_UNUSED "
+            return
         lines, long_body = found
         self._uses_lanes = True
-        self._stmts.extend(lines)
-        return "ZC_LANES_FN ZC_LANES_LIGHT " if long_body else "ZC_LANES_FN "
+        signature = f"int64_t {pid_name}(int64_t zc_lo, int64_t zc_hi, {ctx_struct_name} *zc_ctx)"
+        self._par_loop_defs.append(lanes_function(signature, self._stmts[setup:] + lines, long_body))
+        self._emit_line("#ifdef ZC_LANES")
+        self._emit_line(f"if (ZC_LANES_OK) zc_lo = {pid_name}(zc_lo, zc_hi, zc_ctx);")
+        self._emit_line("#endif")
 
     def _emit_par_for_stmt(self, stmt: ParForStmt) -> None:
         if stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
@@ -19155,14 +19161,13 @@ class _C11Codegen:
         self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
         self._emit_line("(void)zc_ctx;")
         self._unpack_par_loop_captures(captures, include_env=include_env)
+        self._emit_lanes_call(stmt, idx_ty, captures, f"zc_lanes_par_{pid}", ctx_struct_name, 2)
         for fn1, fn2 in outer_disjoint_names:
             wvb1 = self._lookup_var(fn1)
             wvb2 = self._lookup_var(fn2)
             if wvb1 is not None and wvb2 is not None and wvb1.c_name != wvb2.c_name:
                 pair_w = (wvb1.c_name, wvb2.c_name) if wvb1.c_name < wvb2.c_name else (wvb2.c_name, wvb1.c_name)
                 self._guard_state.disjoint_pairs.add(pair_w)
-
-        lanes_attr = self._emit_lanes_prefix(stmt, idx_ty, captures)
 
         # Emit chunk loop through `_emit_for_stmt` so Farkas BCE, SIMD BCE, and `ZC_RESTRICT`
         # hoisting automatically eliminate per-iteration bounds checks inside parallel workers!
@@ -19197,7 +19202,7 @@ class _C11Codegen:
             self.tc.expr_types.pop(id(hi_ident), None)
 
         self._par_loop_defs.append(
-            f"static {lanes_attr}void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
+            f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
             + "\n".join(self._stmts)
             + "\n}"
         )
@@ -20586,11 +20591,12 @@ class _C11Codegen:
         for ev in embedded_vars:
             self._emit_line(f"(void){ev};")
         self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
+        setup = len(self._stmts)
         self._emit_line("(void)zc_ctx;")
         self._unpack_par_loop_captures(captures, include_env=include_env)
         # Lower the body as an ordinary `for` over [lo, hi), as `par for` does, so that
         # nothing in it (a trailing `if`, a `defer`) is treated differently.
-        lanes_attr = self._emit_lanes_prefix(stmt, idx_ty, captures)
+        self._emit_lanes_call(stmt, idx_ty, captures, f"zc_lanes_gpu_{pid}", ctx_struct_name, setup)
         lo_c = self._fresh_tmp("gpu_lo_t")
         hi_c = self._fresh_tmp("gpu_hi_t")
         self._emit_line(f"{idx_c_ty} {lo_c} = ({idx_c_ty})zc_lo;")
@@ -20610,7 +20616,7 @@ class _C11Codegen:
             self.tc.expr_types.pop(id(hi_ident), None)
 
         self._par_loop_defs.append(
-            f"static {lanes_attr}void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
+            f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
             + "\n".join(self._stmts)
             + "\n}"
         )

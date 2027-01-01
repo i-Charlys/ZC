@@ -51,12 +51,12 @@ class _Reject(Exception):
 
 
 def plan_vulkan_loop(
-    stmt: ParForStmt, tc: Any, meta: Any, idx_ty: Any
+    stmt: ParForStmt, tc: Any, meta: Any, idx_ty: Any, index_types: Tuple[Any, ...] = _WORD_TYPES
 ) -> Tuple[Optional[VulkanPlan], str]:
     """Return `(plan, "")` for an accepted loop, else `(None, reason)`."""
     if meta is None:
         return None, "no GPU loop description"
-    if idx_ty not in _WORD_TYPES:
+    if idx_ty not in index_types:
         return None, "the loop variable must be u32 or i32"
     arrays: Dict[str, Any] = {}
     written: Set[str] = set()

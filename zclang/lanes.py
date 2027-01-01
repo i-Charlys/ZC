@@ -17,34 +17,45 @@ from typing import Any, Callable, List, Optional, Tuple
 
 from zclang.ast import AssignStmt, BinExpr, Block, ExprStmt, IdentExpr, IfExpr, IndexExpr, LetStmt, LitExpr, UnaryExpr
 from zclang.gpu_vulkan import plan_vulkan_loop
-from zclang.typesys import BOOL_TY, I32_TY, U32_TY, SliceTy
+from zclang.typesys import BOOL_TY, I32_TY, I64_TY, U32_TY, U64_TY, SliceTy
 
 # Bodies longer than this are compiled at -O1: gcc's time grows with the square of
 # a long chain of vector operations, and the code is explicit enough already.
 LONG_BODY = 96
 
 PREAMBLE = """#if (defined(__GNUC__) || defined(__clang__)) && !defined(ZC_NO_LANES) && !defined(ZC_RT_FORCE_SCALAR_SIMD)
+#if defined(__AVX2__) || defined(__aarch64__)
 #define ZC_LANES 32
+#define ZC_LANES_OK 1
+#elif defined(__x86_64__)
+/* Built for any x86-64: the grouped loops are AVX2 and run where the machine has it. */
+#define ZC_LANES 32
+#define ZC_LANES_AVX2_ONLY 1
+#define ZC_LANES_OK __builtin_cpu_supports("avx2")
+#endif
+#endif
+#ifdef ZC_LANES
 typedef uint32_t zc_vu __attribute__((vector_size(4 * ZC_LANES)));
 typedef int32_t zc_vi __attribute__((vector_size(4 * ZC_LANES)));
 #define ZC_LANES_U(x) ((zc_vu){0} + (uint32_t)(x))
 #define ZC_LANES_I(x) ((zc_vi){0} + (int32_t)(x))
-#if defined(__clang__)
-#define ZC_LANES_LIGHT
+/* gcc takes the target from a pragma: an `optimize` attribute would undo a `target` one. */
+#if defined(ZC_LANES_AVX2_ONLY) && defined(__clang__)
+#define ZC_LANES_TARGET __attribute__((target("avx2")))
 #else
-#define ZC_LANES_LIGHT __attribute__((optimize("O1")))
+#define ZC_LANES_TARGET
 #endif
-/* An x86 binary built for any machine also carries an AVX2 copy of these loops,
- * chosen when it starts. (clang refuses `unused` next to `target_clones`.) */
-#if defined(__x86_64__) && defined(__ELF__) && defined(__GLIBC__) && !defined(__AVX2__)
-#define ZC_LANES_FN __attribute__((target_clones("avx2", "default")))
-#endif
-#else
-#define ZC_LANES_LIGHT
-#endif
-#ifndef ZC_LANES_FN
-#define ZC_LANES_FN ZC_RT_UNUSED
 #endif"""
+
+
+def function(signature: str, body: List[str], long_body: bool) -> str:
+    """One grouped loop as a function of its own, built apart from the rest."""
+    head = ["#ifdef ZC_LANES", "#if !defined(__clang__)", "#pragma GCC push_options"]
+    if long_body:
+        head.append('#pragma GCC optimize("O1")')
+    head += ["#ifdef ZC_LANES_AVX2_ONLY", '#pragma GCC target("avx2")', "#endif", "#endif"]
+    tail = ["}", "#if !defined(__clang__)", "#pragma GCC pop_options", "#endif", "#endif"]
+    return "\n".join(head + [f"static ZC_LANES_TARGET {signature} {{"] + body + tail)
 
 
 class _Unsupported(Exception):
@@ -233,7 +244,8 @@ def lanes_prefix(
     stmt: Any, tc: Any, idx_ty: Any, captures: List[Tuple[str, Any]]
 ) -> Optional[Tuple[List[str], bool]]:
     """C lines that run whole groups of rows of `[zc_lo, zc_hi)` and move `zc_lo`
-    past them, and whether the body is long. `None` when the loop does not fit."""
+    past them (the body of a function of its own), and whether the loop body is
+    long. `None` when the loop does not fit."""
     written: set = set()
     _written_names(stmt.body, written)
     bindings = dict(captures)
@@ -243,7 +255,10 @@ def lanes_prefix(
         if isinstance(vb.ty, SliceTy)
     ]
     scalars = [(name, vb.ty) for name, vb in captures if not isinstance(vb.ty, SliceTy)]
-    plan, _why = plan_vulkan_loop(stmt, tc, SimpleNamespace(arrays=arrays, scalars=scalars), idx_ty)
+    # A 64-bit index is fine while it only indexes: as a value it has no 32-bit group.
+    plan, _why = plan_vulkan_loop(
+        stmt, tc, SimpleNamespace(arrays=arrays, scalars=scalars), idx_ty, (U32_TY, I32_TY, I64_TY, U64_TY)
+    )
     if plan is None:
         return None
 
@@ -266,7 +281,7 @@ def lanes_prefix(
             a, b = bindings[name].c_name, bindings[other].c_name
             checks.append(f"zc_rt_disjoint_ranges({a}.data, (size_t){a}.len * 4u, {b}.data, (size_t){b}.len * 4u)")
 
-    lines = ["#ifdef ZC_LANES", f"    if (zc_hi - zc_lo >= ZC_LANES && {' && '.join(checks)}) {{"]
+    lines = [f"    if (zc_hi - zc_lo >= ZC_LANES && {' && '.join(checks)}) {{"]
     if writer.uses_index:
         lines.append("        zc_vu zl_iota = {0};")
         lines.append("        for (int zl_l = 0; zl_l < ZC_LANES; ++zl_l) zl_iota[zl_l] = (uint32_t)zl_l;")
@@ -274,5 +289,5 @@ def lanes_prefix(
     if writer.uses_index:
         lines.append("            zc_vu zl_index = ZC_LANES_U(zc_lo) + zl_iota;")
     lines += ["    " + text for text in writer.lines]
-    lines += ["        }", "    }", "#endif"]
+    lines += ["        }", "    }", "    return zc_lo;"]
     return lines, len(writer.lines) > 2 * LONG_BODY

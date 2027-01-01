@@ -95,6 +95,18 @@ def main() -> int:
             compare(work, f"{name}_par", source, ns.cc)
             print(f"[PASS] {name}")
 
+        # The usual 64-bit loop over a slice's length.
+        for name, bounds in (
+            ("mix_u32", "0..out.len"), ("stencil_u32", "1..out.len - 1"), ("signed_i32", "0..out.len"),
+            ("partial_store_u32", "0..out.len"), ("compound_u32", "3..out.len"),
+        ):
+            elem, lo, hi, body = HAND_KERNELS[name]
+            source = program(body, elem, lo, hi, size=100003)
+            source = source.replace(f"par(gpu) for i in {lo}..{hi}", f"par for i in {bounds}")
+            source = source.replace("- 1u32]", "- 1]").replace("+ 1u32]", "+ 1]")
+            compare(work, f"{name}_i64", source, ns.cc)
+        print("[PASS] 64-bit loop index")
+
         rng = random.Random(ns.seed)
         for n in range(ns.random):
             source = program(random_kernel(rng), "u32", "0u32", "n", size=100003)
