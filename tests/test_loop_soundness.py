@@ -288,7 +288,73 @@ fn f() -> i64 {
 
 fn main() -> i32 { if f() == 3 { 0 } else { 1 } }
 """,
+    "invariant_broken_only_by_the_last_step": """\
+fn sq(x: i64) -> i64 { x * x }
+
+fn f() -> i64 {
+    k := 0
+    for i in 0..3 invariant(sq(k) < 4) {
+        k = i
+    }
+    k
 }
+
+fn main() -> i32 { if f() == 2 { 0 } else { 1 } }
+""",
+    "invariant_broken_only_by_the_last_inclusive_step": """\
+fn sq(x: i64) -> i64 { x * x }
+
+fn f() -> i64 {
+    k := 0
+    for i in 0..=2 invariant(sq(k) < 4) {
+        k = i
+    }
+    k
+}
+
+fn main() -> i32 { if f() == 2 { 0 } else { 1 } }
+""",
+}
+
+# C calls `fetch` with whatever it likes: no call in ZC can vouch for its `requires`.
+EXPORTED = """\
+pub extern "C" fn fetch(i: u64) -> i32
+    requires(i < 4)
+{
+    t: [i32; 4] := [10, 20, 30, 40]
+    t[i]
+}
+"""
+
+HOST_C = """#include <stdint.h>
+int32_t fetch(uint64_t);
+int main(void) { return fetch(100000000u) != 0; }
+"""
+
+# `pick` can return 9. Its invariant is not proved, so with `--contracts=debug` and
+# `NDEBUG` nothing checks it, and the bounds check that relies on it must stay.
+DEBUG_RELEASE = """\
+extern "C" {
+    fn toupper(v: i32) -> i32
+}
+
+fn pick() -> i32
+    ensures(0 <= result and result < 8)
+{
+    j: i32 := 0
+    i := 0
+    while i < 1 invariant(0 <= j and j < 8) {
+        j = toupper(9)
+        i += 1
+    }
+    j
+}
+
+fn main() -> i32 {
+    t: [i32; 8] := [0; 8]
+    t[pick()]
+}
+"""
 
 # The `defer` was written before the inner `j`, so it writes the outer one.
 DEFER_NAMES = """\
@@ -311,14 +377,46 @@ fn main() -> i32 { if f() == 2 { 0 } else { 1 } }
 """
 
 
-def build_and_run(src: str, d: Path) -> int | None:
-    """Exit status of the program, or None if the compiler rejected it."""
-    (d / "p.zc").write_text(src)
-    cc = subprocess.run([str(ZC), str(d / "p.zc"), "-o", str(d / "p")], capture_output=True, text=True, timeout=180)
+EXE = ".exe" if sys.platform == "win32" else ""
+
+
+def zc(*args: str) -> subprocess.CompletedProcess[str]:
+    # Through the interpreter: Windows cannot execute `bin/zc` itself.
+    return subprocess.run([sys.executable, "-B", str(ZC), *args], capture_output=True, text=True, timeout=180)
+
+
+def run(binary: Path) -> subprocess.CompletedProcess[str]:
+    return subprocess.run([str(binary)], capture_output=True, text=True, timeout=30)
+
+
+def trapped(got: subprocess.CompletedProcess[str]) -> bool:
+    """The program stopped on a ZC check, not on a crash. The exit status of `abort` differs by system."""
+    return got.returncode != 0 and ("zclang assertion failed" in got.stderr or "zclang runtime trap" in got.stderr)
+
+
+def build_and_run(src: str, d: Path) -> subprocess.CompletedProcess[str] | None:
+    """What the program did, or None if the compiler rejected it."""
+    (d / "p.zc").write_text(src, encoding="utf-8")
+    cc = zc(str(d / "p.zc"), "-o", str(d / f"p{EXE}"))
     if cc.returncode != 0:
         assert "E5" in cc.stderr, cc.stderr
         return None
-    return subprocess.run([str(d / "p")], capture_output=True, timeout=30).returncode
+    return run(d / f"p{EXE}")
+
+
+def exported_precondition(d: Path) -> subprocess.CompletedProcess[str]:
+    (d / "e.zc").write_text(EXPORTED, encoding="utf-8")
+    (d / "h.c").write_text(HOST_C, encoding="utf-8")
+    cc = zc(str(d / "e.zc"), str(d / "h.c"), "-o", str(d / f"e{EXE}"))
+    assert cc.returncode == 0, cc.stderr
+    return run(d / f"e{EXE}")
+
+
+def debug_release(d: Path) -> subprocess.CompletedProcess[str]:
+    (d / "d.zc").write_text(DEBUG_RELEASE, encoding="utf-8")
+    cc = zc(str(d / "d.zc"), "--contracts", "debug", "--cflag=-DNDEBUG", "-o", str(d / f"d{EXE}"))
+    assert cc.returncode == 0, cc.stderr
+    return run(d / f"d{EXE}")
 
 
 def main() -> int:
@@ -327,15 +425,25 @@ def main() -> int:
         d = Path(td)
         for name, src in FALSE_CONTRACTS.items():
             got = build_and_run(src, d)
-            # `zc_rt_assert` aborts. Exit 0 or 1 means the false contract went unnoticed.
-            if got not in (None, -6):
-                failed.append(f"{name}: exit {got}")
-        if build_and_run(DEFER_NAMES, d) != 0:
+            # Rejected, or stopped by a check. Anything else means the false contract went unnoticed.
+            if got is not None and not trapped(got):
+                failed.append(f"{name}: exit {got.returncode}")
+        got = exported_precondition(d)
+        if not trapped(got):
+            failed.append(f"exported_precondition: exit {got.returncode}")
+        got = debug_release(d)
+        if not (trapped(got) and "OOB" in got.stderr):
+            failed.append(f"debug_release_bounds_check: {got.stderr.strip()[-200:] or 'no trap'}")
+        got = build_and_run(DEFER_NAMES, d)
+        if got is None or got.returncode != 0:
             failed.append("defer_captures_inner_name")
     for line in failed:
         print("[FAIL]", line)
     if not failed:
-        print(f"[PASS] {len(FALSE_CONTRACTS)} false contracts rejected or trapped, defer names kept")
+        print(
+            f"[PASS] {len(FALSE_CONTRACTS)} false contracts rejected or trapped, exported and "
+            "debug-release guards kept, defer names kept"
+        )
     return 1 if failed else 0
 
 

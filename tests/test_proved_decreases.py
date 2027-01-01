@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -47,9 +48,12 @@ REFUSED = {
 
 def compile_and_run(source: str) -> tuple[subprocess.CompletedProcess, int | None]:
     with tempfile.TemporaryDirectory(prefix="zc_dec_") as td:
-        src, out = Path(td) / "p.zc", Path(td) / "p"
-        src.write_text(source)
-        cc = subprocess.run([str(ROOT / "bin" / "zc"), str(src), "-o", str(out)], capture_output=True, text=True)
+        src, out = Path(td) / "p.zc", Path(td) / ("p.exe" if sys.platform == "win32" else "p")
+        src.write_text(source, encoding="utf-8")
+        # Through the interpreter: Windows cannot execute `bin/zc` itself.
+        cc = subprocess.run(
+            [sys.executable, "-B", str(ROOT / "bin" / "zc"), str(src), "-o", str(out)], capture_output=True, text=True
+        )
         if cc.returncode != 0:
             return cc, None
         return cc, subprocess.run([str(out)], timeout=10).returncode

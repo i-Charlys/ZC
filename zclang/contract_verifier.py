@@ -1958,7 +1958,17 @@ def synthesize_decoupled_potentials_lp(
 
 
 class _ContractVerifier:
-    def __init__(self, prog: Program, tc: TypeCheckResult, *, strict: bool = False) -> None:
+    def __init__(
+        self,
+        prog: Program,
+        tc: TypeCheckResult,
+        *,
+        strict: bool = False,
+        distrusted: Optional[Set[int]] = None,
+    ) -> None:
+        # Clauses that must not be assumed (see `proofs_without_unchecked_clauses`).
+        # When set, a proof that fails without them is RUNTIME_CHECKED, not an error.
+        self._distrusted = distrusted
         self.prog = prog
         self.tc = tc
         self.strict = strict
@@ -1973,6 +1983,7 @@ class _ContractVerifier:
         # declaration must not outlive its block (`env` is keyed by name).
         self._shadowed: Set[str] = set()
         self._stmt_exprs: List[Expr] = []
+        self._call_writes: Dict[int, List[Tuple[Set[str], Set[int]]]] = {}
         self._unstable_cache: Dict[str, Set[str]] = {}
         self.certificates: List[Dict[str, Any]] = []
         self.warnings: List[Diagnostic] = []
@@ -2209,6 +2220,10 @@ class _ContractVerifier:
             status = TIER_RUNTIME
             certs = []
             reason = "path_limit_exceeded"
+        if status == TIER_VIOLATED and self._distrusted is not None:
+            status = TIER_RUNTIME
+            certs, cex = [], None
+            reason = "needs_an_unchecked_clause"
 
         self._total_components_count += components_count
         self._total_pruned_constraints += pruned_constraints
@@ -2335,6 +2350,26 @@ class _ContractVerifier:
         if not contracted:
             return
 
+        for fd in contracted.values():
+            if fd.extern_abi != "C":
+                continue
+            # C calls this one with anything, so its guard stays. Not an error under
+            # `--strict`: no caller can be analysed.
+            for req in fd.requires:
+                self.proved_expr_ids.discard(id(req))
+                self.runtime_expr_ids.add(id(req))
+                self.records.append(
+                    ContractCheckRecord(
+                        fn_name=fd.name,
+                        kind="contract_requires",
+                        expr_id=id(req),
+                        obligation_text=f"{fd.name}: requires({format_expr_short(req)})",
+                        status=TIER_RUNTIME,
+                        span=req.span,
+                        reason="exported_to_c",
+                    )
+                )
+
         def _walk(node: Any, fn_name: str) -> None:
             if isinstance(node, (tuple, list)):
                 for child in node:
@@ -2382,6 +2417,7 @@ class _ContractVerifier:
         declared = [p.name for p in fdef.params] + _declared_names(fdef.body)
         self._shadowed = {n for n in declared if declared.count(n) > 1}
         self._stmt_exprs = []
+        self._call_writes = {}
 
         init_env: Dict[str, _Aff] = self._consts_visible_in(fdef)
         base_premises: List[_Ineq] = []
@@ -2400,6 +2436,10 @@ class _ContractVerifier:
         # Build entry path states from `requires(...)` DNF
         states: List[_PathState] = [_PathState(premises=tuple(base_premises), env=dict(init_env))]
         for req_e in fdef.requires:
+            if self._distrusted is not None and id(req_e) in self._distrusted:
+                self.proved_expr_ids.discard(id(req_e))
+                self.runtime_expr_ids.add(id(req_e))
+                continue
             dnf = _linearize_bool_dnf(req_e, init_env, negated=False, tc=self.tc, premises=base_premises)
             if dnf is None:
                 # Non-linear requires: extract exact degree-<=2 polynomial guards for SOS fallback
@@ -2845,6 +2885,8 @@ class _ContractVerifier:
         out: List[_Ineq] = []
         unstable = self._unstable_params(callee) & {p.name for p in callee.params}
         for ens in callee.ensures:
+            if self._distrusted is not None and id(ens) in self._distrusted:
+                continue
             if _read_names(ens) & unstable:
                 # Proved about the callee's final value, not about what was passed.
                 continue
@@ -2965,9 +3007,19 @@ class _ContractVerifier:
         A call that contains `call` runs after it, so it does not count."""
         out: Set[str] = set()
         for top in self._stmt_exprs:
-            for node in _walk_nodes(top):
-                if isinstance(node, CallExpr) and all(n is not call for n in _walk_nodes(node)):
-                    out |= self._collect_call_mutated_vars(node)
+            writers = self._call_writes.get(id(top))
+            if writers is None:
+                # Once per expression: one with many calls would otherwise cost the cube of its size.
+                writers = self._call_writes[id(top)] = []
+                for node in _walk_nodes(top):
+                    if isinstance(node, CallExpr):
+                        mutated = self._collect_call_mutated_vars(node)
+                        if mutated:
+                            inside = {id(n) for n in _walk_nodes(node) if isinstance(n, CallExpr)}
+                            writers.append((mutated, inside))
+            for mutated, inside in writers:
+                if id(call) not in inside:
+                    out |= mutated
         return out
 
     def _check_calls_in(self, fdef: FnDef, expr: Expr, st: _PathState) -> None:
@@ -3032,7 +3084,7 @@ class _ContractVerifier:
                             poly_env=call_poly_env,
                             quad_premises=st.quad_premises,
                         )
-                        if status == TIER_RUNTIME or (status == TIER_PROVED and self._fn_path_truncated):
+                        if status != TIER_PROVED or self._fn_path_truncated:
                             # Ensure callee retains its C11 runtime `requires` guard!
                             self.proved_expr_ids.discard(id(req))
                             self.runtime_expr_ids.add(id(req))
@@ -4385,6 +4437,8 @@ class _ContractVerifier:
             ind_states = [ps.clone_with(add_premises=synth_ann_invs) for ps in ind_states]
 
         for inv in stmt.invariants:
+            if self._distrusted is not None and id(inv) in self._distrusted:
+                continue
             dnf = _linearize_bool_dnf(inv, base_env, negated=False, tc=self.tc, premises=outer_inv_premises)
             if dnf is not None:
                 nxt_s: List[_PathState] = []
@@ -4773,14 +4827,19 @@ class _ContractVerifier:
 
 
 def _walk_nodes(node: Any) -> Iterator[Any]:
-    """Every AST dataclass under `node`, including `node` itself."""
-    if isinstance(node, (tuple, list)):
-        for child in node:
-            yield from _walk_nodes(child)
-    elif is_dataclass(node) and not isinstance(node, SourceSpan):
-        yield node
-        for f in fields(node):
-            yield from _walk_nodes(getattr(node, f.name))
+    """Every AST dataclass under `node`, including `node` itself, parents first.
+
+    Iterative: a long operator chain nests thousands of nodes deep, and a recursive
+    generator that deep overflows the interpreter's C stack on Windows.
+    """
+    pending: List[Any] = [node]
+    while pending:
+        node = pending.pop()
+        if isinstance(node, (tuple, list)):
+            pending.extend(reversed(node))
+        elif is_dataclass(node) and not isinstance(node, SourceSpan):
+            yield node
+            pending.extend(getattr(node, f.name) for f in reversed(fields(node)))
 
 
 def _bound_names(fdef: FnDef) -> Set[str]:
@@ -4931,6 +4990,24 @@ def verify_contracts(
 # ---------------------------------------------------------------------------
 # Standalone Exact-Integer Proof Certificate Verifier (Bundle v1 & v2)
 # ---------------------------------------------------------------------------
+
+
+def proofs_without_unchecked_clauses(
+    prog: Program, tc: TypeCheckResult, report: ContractVerificationReport
+) -> Set[int]:
+    """Clauses of `report` still proved when no unproved clause is assumed.
+
+    For a build where the unproved ones are not checked (`--contracts=debug` with
+    `NDEBUG`): a bounds check may only go if its proof does not rest on them.
+    """
+    distrusted = set(report.runtime_expr_ids)
+    if not distrusted:
+        return set(report.proved_expr_ids)
+    while True:
+        again = _ContractVerifier(prog, tc, distrusted=set(distrusted)).verify_all()
+        if again.runtime_expr_ids <= distrusted:
+            return set(again.proved_expr_ids) - distrusted
+        distrusted |= again.runtime_expr_ids
 
 
 def _is_int(v: Any) -> bool:
