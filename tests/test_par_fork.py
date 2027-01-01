@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import subprocess
 import sys
@@ -70,6 +71,9 @@ fn main() -> i64 {
 
 
 def main() -> int:
+    if os.name == "nt":
+        print("OK par after fork: skipped (POSIX only)")
+        return 0
     if not sys.platform.startswith(("linux", "darwin")):
         print("OK par fork: skipped (POSIX only)")
         return 0
