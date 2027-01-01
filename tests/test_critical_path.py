@@ -17,6 +17,7 @@ sys.path.insert(0, str(ROOT))
 from zclang import critical_path as cp  # noqa: E402
 from zclang.driver import parse_source  # noqa: E402
 from zclang.errors import ZcError  # noqa: E402
+from zclang.phase_parallel import wave_may_share_cores  # noqa: E402
 from zclang.typecheck import check_program  # noqa: E402
 
 PROGRAM = """
@@ -77,9 +78,12 @@ class TestCriticalPath(unittest.TestCase):
         self.assertEqual((rep.timings[2].es, rep.timings[2].ls, rep.timings[2].lf), (0, 3, 6))
         self.assertEqual(rep.chain, (0, 1, 3))
         self.assertEqual(rep.list_time, 7)
-        self.assertEqual(rep.waves_time, 4 + 2 + 1)
-        # Fewer phases in a wave than threads: the runtime runs them one after the other.
-        self.assertEqual(cp.analyze(steps, cores=4).waves_time, 10)
+        # A few nanoseconds are not worth waking a core: the program stays on one.
+        self.assertEqual(rep.waves_time, 10)
+        self.assertEqual(cp.analyze(steps, cores=2, measured=False).waves_time, 4 + 2 + 1)
+        big = [cp.Step(s.name, s.dur * 100_000, s.preds) for s in steps]
+        self.assertEqual(cp.analyze(big, cores=4).waves_time, 700_000)
+        self.assertEqual(cp.analyze(big, cores=4, may_share=lambda wave: False).waves_time, 1_000_000)
         self.assertEqual(cp.gain_if_instant(rep, 0), 3)  # then C -> D, 4 long
         self.assertEqual(cp.analyze(steps, cores=1).list_time, 10)
 
@@ -101,6 +105,42 @@ class TestCriticalPath(unittest.TestCase):
         msgs = [d.message for d in ctx.exception.diagnostics]
         self.assertIn("phase `Copy` reads undeclared column `T.a` through `copy_a_to_b`", msgs)
         self.assertIn("phase `Copy` writes undeclared column `T.b` through `copy_a_to_b`", msgs)
+
+    def test_waves_that_must_stay_on_one_core(self):
+        src = """
+extern "C" { fn beep() -> i32 }
+table T [cap 8] { a: i64, b: i64 }
+table U [cap 8] { a: i64 }
+fn grow() { _h := U.spawn(1) }
+phase Grow writes(U.a) { grow() }
+phase Look writes(T.a) { for r in T { r.a = U.count() } }
+phase Quiet writes(T.b) { for r in T { r.b = 1 } }
+phase Noise1 reads() { _x := beep() }
+phase Noise2 reads() { _y := beep() }
+fn main() -> i64 { 0 }
+"""
+        tc = check_program(parse_source(src, filename="w.zc"))
+        self.assertTrue(wave_may_share_cores(["Grow", "Quiet"], tc.phase_traits, {}))
+        self.assertTrue(wave_may_share_cores(["Noise1", "Quiet"], tc.phase_traits, {}))
+        self.assertFalse(wave_may_share_cores(["Grow", "Look"], tc.phase_traits, {}))  # rows and count
+        self.assertFalse(wave_may_share_cores(["Noise1", "Noise2"], tc.phase_traits, {}))  # two C calls
+        view = {("T", "Default"): ("V",)}
+        self.assertTrue(wave_may_share_cores(["Grow", "Quiet"], tc.phase_traits, view))
+        self.assertFalse(wave_may_share_cores(["Look", "Quiet"], tc.phase_traits, view))  # one view, two writers
+
+    @unittest.skipUnless(shutil.which("cc") or shutil.which("gcc"), "needs a C compiler")
+    def test_same_result_on_one_core_or_several(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "p.zc"
+            src.write_text(PROGRAM.replace("    0\n}", "    s: i64 := 0\n    for r in T { s = s + r.a * 100 + r.b * 10 + r.c }\n    s\n}"),
+                           encoding="utf-8")
+            codes = []
+            for i, min_ns in enumerate(("0u", "1000000000000u")):
+                exe = Path(tmp) / f"p{i}.exe"
+                subprocess.run([sys.executable, "-B", "-m", "zclang", str(src), f"--cflag=-DZC_PHASE_PAR_MIN_NS={min_ns}",
+                                "-o", str(exe)], cwd=ROOT, check=True)
+                codes.append(subprocess.run([str(exe)]).returncode)
+            self.assertEqual(codes, [71, 71])
 
     @unittest.skipUnless(shutil.which("cc") or shutil.which("gcc"), "needs a C compiler")
     def test_phase_times_then_critical_path(self):

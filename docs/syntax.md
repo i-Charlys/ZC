@@ -610,6 +610,8 @@ pub phase Physics
 
 **Critical path.** Build with `--phase-times` and run the program: it writes each phase's total time to `$ZC_PHASE_TIMES` on exit. Then `zc file.zc --critical-path --durations times.json` prints, for each `run_phases` call, the earliest and latest start of every phase, its slack and the longest chain (PERT / CPM). A phase also answers for the columns the functions it calls touch (`E5401` / `E5402` name the function).
 
+**Several cores.** The phases of a wave run on several cores when that is safe (no shared rows or view, at most one of them calls C, none uses `raw`) and when the last run says it can save at least 50 µs, 500 µs on Windows (`-DZC_PHASE_PAR_MIN_NS=<ns>` changes this). The first run of a wave is in order. Results are the same either way.
+
 ---
 
 ## 12. Toolchain CLI

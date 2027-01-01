@@ -21,10 +21,10 @@ from __future__ import annotations
 
 import json
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 from zclang.phase_scheduler import PhaseSchedulePlan, _effective_reads_writes
-from zclang.typesys import TypeCheckResult
+from zclang.typesys import PHASE_WAVE_MIN_GAIN_NS, TypeCheckResult
 
 
 @dataclass(frozen=True)
@@ -123,7 +123,12 @@ def list_schedule(
     return now, placed
 
 
-def analyze(steps: Sequence[Step], cores: int = 4, measured: bool = True) -> CriticalPathReport:
+def analyze(
+    steps: Sequence[Step],
+    cores: int = 4,
+    measured: bool = True,
+    may_share: Optional[Callable[[Sequence[int]], bool]] = None,
+) -> CriticalPathReport:
     steps = tuple(steps)
     cores = max(1, cores)
     durs = [s.dur for s in steps]
@@ -153,12 +158,12 @@ def analyze(steps: Sequence[Step], cores: int = 4, measured: bool = True) -> Cri
     waves_time = 0
     for w in range(max(depth, default=-1) + 1):
         wave = [i for i, d in enumerate(depth) if d == w]
-        # The runtime pool (`zc_par_dispatch_min`) runs a wave with fewer phases than
-        # it has threads on the calling thread, one phase after the other.
-        if len(wave) < cores:
-            waves_time += sum(durs[i] for i in wave)
-        else:
-            waves_time += list_schedule(steps, cores, wave)[0]
+        # As the compiled program does it: several cores only for a wave that is safe to
+        # share and, once timings exist, where that can save enough to pay for waking them.
+        total = sum(durs[i] for i in wave)
+        pays = not measured or total - max(durs[i] for i in wave) >= PHASE_WAVE_MIN_GAIN_NS
+        shared = len(wave) > 1 and pays and (may_share is None or may_share(wave))
+        waves_time += list_schedule(steps, cores, wave)[0] if shared else total
 
     return CriticalPathReport(
         steps=steps,
@@ -267,7 +272,7 @@ def format_report(rep: CriticalPathReport) -> str:
     lines.append(f"work (one core):                 {_fmt(rep.work, m)}")
     lines.append(f"longest chain (any core count):  {_fmt(rep.span, m)}")
     lines.append(f"chain with data edges only:      {_fmt(rep.data_span, m)}")
-    lines.append(f"{rep.cores} cores, run_phases today:      {_fmt(rep.waves_time, m)}")
+    lines.append(f"{rep.cores} cores, run_phases, wave by wave:  {_fmt(rep.waves_time, m)}")
     lines.append(f"{rep.cores} cores, longest chain first:   {_fmt(rep.list_time, m)}")
     bound = rep.work // rep.cores + rep.span - rep.span // rep.cores
     lines.append(f"{rep.cores} cores, Graham upper bound:    {_fmt(bound, m)}")

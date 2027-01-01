@@ -155,6 +155,7 @@ from zclang.typesys import (
     OptionTy,
     ParamInfo,
     PhaseInfo,
+    PhaseTraits,
     PhaseRefTy,
     PrimTy,
     PtrTy,
@@ -1036,6 +1037,7 @@ class TypeChecker:
         # Table accesses of each function body, so that a phase answers for what it calls.
         self._fn_table_effects: Dict[str, Set[Tuple[str, str, str, str]]] = {}
         self._phase_used_reads: Dict[str, Set[Tuple[str, str, str]]] = {}
+        self._phase_traits: Dict[str, PhaseTraits] = {}
         self._current_fn_node: Optional[FnDef] = None
         self._current_fn_ret_span: Optional[SourceSpan] = None
         self._active_path_guards: List[Tuple[Expr, bool]] = []
@@ -1515,6 +1517,7 @@ class TypeChecker:
             table_apply_calls=self.table_apply_calls,
             table_move_state_calls=self.table_move_state_calls,
             phase_used_reads=self._phase_used_reads,
+            phase_traits=self._phase_traits,
         )
         return TypeCheckResult(typed_program=typed, warnings=tuple(self.warnings))
 
@@ -11200,6 +11203,11 @@ class TypeChecker:
             reads, writes = set(pinfo.reads), set(pinfo.writes)
             trans = set(pinfo.transitions)
             visited: Set[str] = set()
+            structural = {t for t, _, _ in trans}
+            written = {t for t, _, _ in writes} | structural
+            touched = {t for t, _, _ in reads} | written
+            views: Set[str] = set()
+            extern = raw = False
             # (node, call written in the phase that leads to it)
             todo: List[Tuple[Any, Optional[SourceSpan]]] = [(pdef.body, None)]
             while todo:
@@ -11210,10 +11218,22 @@ class TypeChecker:
                 if not is_dataclass(node) or isinstance(node, SourceSpan):
                     continue
                 called: Optional[str] = None
+                if isinstance(node, RawBlockExpr):
+                    raw = True
+                elif isinstance(node, ForEachStmt) and id(node) in self.for_each_info:
+                    touched.add(self.for_each_info[id(node)].table_name)
                 if isinstance(node, CallExpr):
                     ct = self.call_targets.get(id(node))
                     if ct is not None and ct.kind == "fn":
                         called = ct.name
+                    elif ct is not None and ct.kind == "extern":
+                        extern = True
+                    elif ct is not None and ct.kind == "table_method" and ct.enum_name is not None:
+                        touched.add(ct.enum_name)
+                        if ct.name.split(":")[0] not in ("count", "get", "is_valid", "apply"):
+                            structural.add(ct.enum_name)
+                    elif ct is not None and ct.kind == "view_method" and ct.enum_name is not None:
+                        views.add(ct.enum_name)
                 elif isinstance(node, IdentExpr) and isinstance(self.expr_types.get(id(node)), FnTy):
                     called = node.name
                 todo.extend((getattr(node, f.name), site) for f in reversed(fields(node)) if f.name != "span")
@@ -11225,7 +11245,11 @@ class TypeChecker:
                 for kind, table, state, col in sorted(self._fn_table_effects.get(called, ())):
                     if kind == "r":
                         self._phase_used_reads.setdefault(pdef.name, set()).add((table, state, col))
+                    touched.add(table)
+                    if kind != "r":
+                        written.add(table)
                     if kind == "t":
+                        structural.add(table)
                         if (table, state, col) not in trans:
                             self.errors.error(
                                 code="E5404",
@@ -11252,6 +11276,14 @@ class TypeChecker:
                         facts={"phase": pdef.name, "table": table, "state": state, "column": col, "qualified": qual, "callee": called},
                         fixes=(self._make_phase_clause_fix(pdef, clause, qual),),
                     )
+            self._phase_traits[pdef.name] = PhaseTraits(
+                structural=tuple(sorted(structural)),
+                touched=tuple(sorted(touched)),
+                written=tuple(sorted(written)),
+                views=tuple(sorted(views)),
+                extern=extern,
+                raw=raw,
+            )
 
     def _enforce_phase_read(self, table: str, state: str, col: str, span: SourceSpan) -> None:
         if self._active_phase is None:

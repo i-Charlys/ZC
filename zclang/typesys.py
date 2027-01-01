@@ -717,6 +717,26 @@ class IncrementalViewInfo:
     is_pub: bool = False
 
 
+# A wave goes to several cores only if that can save at least this much: waking
+# sleeping workers costs some microseconds.
+PHASE_WAVE_MIN_GAIN_NS = 50_000
+
+
+@dataclass(frozen=True)
+class PhaseTraits:
+    """What a phase does beyond the columns it declares, through its calls too.
+
+    Two phases of a wave share no column, but they may still meet on a table's rows,
+    on an incremental view or in C code."""
+
+    structural: Tuple[str, ...] = ()  # tables whose rows or snapshot buffers it changes
+    touched: Tuple[str, ...] = ()  # every table it uses at all
+    written: Tuple[str, ...] = ()
+    views: Tuple[str, ...] = ()  # views it reads or syncs
+    extern: bool = False  # calls C
+    raw: bool = False
+
+
 @dataclass(frozen=True)
 class PhaseInfo:
     """Resolved `phase` declaration with expanded `(table, state, column)` footprints."""
@@ -804,6 +824,7 @@ class TypedProgram:
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
     # Columns each phase really reads (`reads(...)` may list more, `writes(...)` may hide some).
     phase_used_reads: Dict[str, Set[Tuple[str, str, str]]] = field(default_factory=dict)
+    phase_traits: Dict[str, PhaseTraits] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -858,6 +879,10 @@ class TypeCheckResult:
     @property
     def ident_ctors(self) -> Dict[int, VarPatCtorInfo]:
         return self.typed_program.ident_ctors
+
+    @property
+    def phase_traits(self) -> Dict[str, PhaseTraits]:
+        return self.typed_program.phase_traits
 
     @property
     def phase_used_reads(self) -> Dict[str, Set[Tuple[str, str, str]]]:

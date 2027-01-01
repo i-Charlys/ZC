@@ -2140,6 +2140,7 @@ def _print_critical_path(
     filename: str,
 ) -> None:
     from zclang import critical_path as cp
+    from zclang.phase_parallel import wave_may_share_cores
 
     durations = None
     if durations_path is not None:
@@ -2152,7 +2153,15 @@ def _print_critical_path(
         print("Critical path: (no phases declared)")
         return
     for idx, plan in enumerate(rep_p.schedules, start=1):
-        rep = cp.analyze(cp.steps_of_schedule(plan, tc, durations), cores, measured=durations is not None)
+        subs = analyze_dbsp_views(prog, tc).subscribers if tc.incremental_views else {}
+        rep = cp.analyze(
+            cp.steps_of_schedule(plan, tc, durations),
+            cores,
+            measured=durations is not None,
+            may_share=lambda wave: wave_may_share_cores(
+                [plan.phase_order[i] for i in wave], tc.phase_traits, subs
+            ),
+        )
         print(cp.format_report(rep))
         if svg_path is not None:
             out = Path(svg_path)
