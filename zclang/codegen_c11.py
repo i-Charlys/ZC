@@ -12647,6 +12647,8 @@ class _C11Codegen:
             if not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
+                if self._lanes_are_independent(stmt):
+                    self._emit_line("ZC_IVDEP")
                 self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
                 self._loop_frames.append(frame)
@@ -12663,6 +12665,50 @@ class _C11Codegen:
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _lanes_are_independent(self, stmt: ForStmt) -> bool:
+        """True when iteration `i` only touches element `i` of local arrays and only reads
+        scalars, so no iteration can see another's work. GCC misses this on some loops and
+        then leaves them scalar; `ZC_IVDEP` tells it."""
+
+        def _local_array_elem(e: Expr) -> bool:
+            if not (isinstance(e, IndexExpr) and isinstance(e.target, IdentExpr)):
+                return False
+            if not (isinstance(e.index, IdentExpr) and e.index.name == stmt.var):
+                return False
+            vb = self._lookup_var(e.target.name)
+            # a local array is its own storage: a parameter or a slice could alias another
+            return (
+                vb is not None
+                and isinstance(vb.ty, FixedArrayTy)
+                and not vb.is_fixed_array_ptr
+                and vb.fn_param_idx is None
+            )
+
+        def _pure(e: Expr) -> bool:
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                return isinstance(self.tc.type_of(e), PrimTy)
+            if isinstance(e, IndexExpr):
+                return _local_array_elem(e)
+            if isinstance(e, UnaryExpr):
+                return e.op in ("-", "+", "~", "!") and _pure(e.operand)
+            if isinstance(e, BinExpr):
+                return _pure(e.left) and _pure(e.right)
+            if isinstance(e, CastExpr):
+                return _pure(e.expr)
+            return False
+
+        body = stmt.body
+        return (
+            body.tail_expr is None
+            and bool(body.stmts)
+            and all(
+                isinstance(s, AssignStmt) and _local_array_elem(s.target) and _pure(s.value)
+                for s in body.stmts
+            )
+        )
 
     def _try_emit_pairwise_i64_reduction(
         self,

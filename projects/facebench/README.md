@@ -84,6 +84,30 @@ vaut mieux.
 - Exécutable sans symboles : C 27 Ko, ZC 68 Ko (il embarque son tri), Rust
   470 Ko, Go 1,7 Mo. La mémoire est la même dans les quatre.
 
+## D. Boucle de calcul lourde (`m1/`), et la carte graphique
+
+Le banc de la carte graphique : 8 388 608 entiers, 256 tours de calcul chacun.
+`m1/gen.py` écrit les mêmes calculs en C, Rust, Go et ZC, `m1/run.sh` les
+mesure. Sur la VM (x86 AVX-512, 4 cœurs), ms, même empreinte partout :
+
+| | C | Rust | Go | ZC |
+|---|---:|---:|---:|---:|
+| écrit simplement (un élément après l'autre) | 174 | 175 | 497 | 174 |
+| réécrit à la main (128 éléments de front) | 27 | 27 | 142 | 29 |
+
+- La réécriture donne 6 fois, dans les trois langages compilés par vecteurs. Le
+  compilateur Go ne vectorise pas.
+- En ZC, la version réécrite restait sur un élément à la fois. Le compilateur
+  prévient maintenant gcc quand les tours d'une boucle sont indépendants. En C
+  il faut l'écrire à la main (`#pragma GCC ivdep`).
+- Parts égales et paquets à la demande font le même temps ici (4 cœurs
+  identiques). Sur le M1, qui a 4 cœurs lents et 4 rapides, c'est à mesurer.
+- Sur le M1, le fil de la carte graphique a mesuré la version simple en ZC :
+  149 ms sur 8 cœurs (parts égales), 23,7 ms sur la carte. Les versions
+  ci-dessus n'y ont pas encore tourné : le rapport de 6 entre carte et
+  processeur vaut pour le code simple seulement. Du C avec Vulkan écrit à la
+  main ferait au moins aussi bien que ZC sur la carte.
+
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 
 Deux vues déclarées (`count()` filtré et groupé), 16 470 268 lignes : changer une
