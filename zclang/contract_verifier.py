@@ -23,7 +23,7 @@ import importlib.util
 from itertools import product
 from math import floor, gcd
 from pathlib import Path
-from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     ClosureExpr,
@@ -31,6 +31,7 @@ from zclang.ast import (
     ArrayRepeatExpr,
     AssignStmt,
     BinExpr,
+    BlockYieldStmt,
     Block,
     BreakStmt,
     BytesLitExpr,
@@ -38,8 +39,10 @@ from zclang.ast import (
     CastExpr,
     ChainedCmpExpr,
     ContinueStmt,
+    DeferStmt,
     Expr,
     ExprStmt,
+    ForEachStmt,
     FieldExpr,
     FnDef,
     ForStmt,
@@ -1961,6 +1964,7 @@ class _ContractVerifier:
         self.records: List[ContractCheckRecord] = []
         self.proved_expr_ids: Set[int] = set()
         self.runtime_expr_ids: Set[int] = set()
+        self._loop_exits: List[_LoopExits] = []
         self.certificates: List[Dict[str, Any]] = []
         self.warnings: List[Diagnostic] = []
         self.errors = ErrorCollector(max_errors=50)
@@ -3009,12 +3013,46 @@ class _ContractVerifier:
                 break
         return cur
 
+    def _take_jump(self, stmt: Stmt, states: List[_PathState]) -> Optional[List[_PathState]]:
+        """`break` / `continue`: hand the path to its loop. Code after it does not run."""
+        if not isinstance(stmt, (BreakStmt, ContinueStmt)):
+            return None
+        for frame in reversed(self._loop_exits):
+            if stmt.label is None or frame.label == stmt.label:
+                frame.seen.add(id(stmt))
+                (frame.breaks if isinstance(stmt, BreakStmt) else frame.continues).extend(states)
+                return []
+        return None
+
+    def _forget_hidden_writes(self, stmt: Stmt, states: List[_PathState]) -> List[_PathState]:
+        """Forget variables written where the walk below does not follow the order of
+        execution: `defer`, per-row and parallel loops, blocks used as values, and
+        blocks left early with `=> :label`."""
+        hidden: Set[str] = set()
+        if isinstance(stmt, (ForEachStmt, ParForStmt)):
+            hidden |= _assigned_names(stmt.body)
+        elif isinstance(stmt, (LetStmt, ReturnStmt)):
+            hidden |= _assigned_names(stmt.init if isinstance(stmt, LetStmt) else stmt.value)
+        elif isinstance(stmt, AssignStmt):
+            hidden |= _assigned_names(stmt.value)
+        elif isinstance(stmt, ExprStmt):
+            if any(isinstance(n, DeferStmt) for n in _walk_nodes(stmt.expr)) or any(
+                isinstance(n, BlockYieldStmt) and n.label is not None for n in _walk_nodes(stmt.expr)
+            ):
+                hidden |= _assigned_names(stmt.expr)
+        if not hidden:
+            return states
+        return [self._havoc_vars(ps, hidden) for ps in states]
+
     def _exec_stmt_no_fn(
         self,
         stmt: Stmt,
         states: List[_PathState],
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
+        jumped = self._take_jump(stmt, states)
+        if jumped is not None:
+            return jumped
         if isinstance(stmt, LetStmt) and isinstance(stmt.bind, IdentBind) and stmt.init is not None:
             bty = self.tc.bind_types.get(id(stmt.bind))
             if bty is not None:
@@ -3158,6 +3196,19 @@ class _ContractVerifier:
         return cur
 
     def _exec_stmt(
+        self,
+        fdef: FnDef,
+        stmt: Stmt,
+        states: List[_PathState],
+        return_pairs: List[Tuple[_PathState, Optional[Expr]]],
+    ) -> List[_PathState]:
+        jumped = self._take_jump(stmt, states)
+        if jumped is not None:
+            return jumped
+        out = self._exec_stmt_kind(fdef, stmt, states, return_pairs)
+        return self._forget_hidden_writes(stmt, out)
+
+    def _exec_stmt_kind(
         self,
         fdef: FnDef,
         stmt: Stmt,
@@ -3888,14 +3939,71 @@ class _ContractVerifier:
 
         return base_env, outer_inv_premises, outer_quad_premises, base_poly_env, ind_havocs
 
+    def _give_up_on_loop(
+        self,
+        fdef: FnDef,
+        stmt: Union[WhileStmt, ForStmt],
+        entry_states: List[_PathState],
+        mut_vars: Set[str],
+    ) -> List[_PathState]:
+        """Assume nothing after the loop and leave its contracts to run-time checks."""
+        for clause in (*stmt.invariants, stmt.decreases):
+            if clause is not None:
+                self.proved_expr_ids.discard(id(clause))
+                self.runtime_expr_ids.add(id(clause))
+        havoc_states = [self._havoc_vars(ps, mut_vars) for ps in entry_states]
+        self._loop_exits.append(_LoopExits(stmt.label))
+        try:
+            for hs in havoc_states:
+                self._check_block_calls_only(fdef, stmt.body, hs)
+        finally:
+            self._loop_exits.pop()
+        return havoc_states
+
     def _verify_while_loop(
         self,
         fdef: FnDef,
         stmt: WhileStmt,
         entry_states: List[_PathState],
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
+        *,
+        latch: Optional[Stmt] = None,
     ) -> List[_PathState]:
-        mut_vars = _collect_mutated_vars(stmt.body, self.tc) | self._collect_call_mutated_vars(stmt.cond)
+        """`invariant and not cond` holds after a loop only on the paths where the
+        condition ended it, so the paths that left with `break` are added back."""
+        mut_vars = (
+            _collect_mutated_vars(stmt.body, self.tc)
+            | _assigned_names(stmt.body)
+            | self._collect_call_mutated_vars(stmt.cond)
+        )
+        if stmt.cond_inits:
+            mut_vars |= {ci.name for ci in stmt.cond_inits}
+            return self._give_up_on_loop(fdef, stmt, entry_states, mut_vars)
+        jumps = _loop_jumps(stmt.body, stmt.label)
+        frame = _LoopExits(stmt.label)
+        self._loop_exits.append(frame)
+        try:
+            exits = self._verify_while_states(fdef, stmt, entry_states, return_pairs, mut_vars, frame, latch)
+        finally:
+            self._loop_exits.pop()
+        if jumps - frame.seen:
+            # A jump the walk never reached (inside an expression, a per-row loop):
+            # nothing proved about this loop can be trusted.
+            return self._give_up_on_loop(fdef, stmt, entry_states, mut_vars)
+        if stmt.invariants or stmt.decreases is not None:
+            exits = exits + frame.breaks
+        return self._cap_states(exits)
+
+    def _verify_while_states(
+        self,
+        fdef: FnDef,
+        stmt: WhileStmt,
+        entry_states: List[_PathState],
+        return_pairs: List[Tuple[_PathState, Optional[Expr]]],
+        mut_vars: Set[str],
+        frame: _LoopExits,
+        latch: Optional[Stmt],
+    ) -> List[_PathState]:
         if not stmt.invariants and stmt.decreases is None:
             # No loop contracts: still check calls inside body on havoc'd states
             havoc_states: List[_PathState] = []
@@ -4213,6 +4321,12 @@ class _ContractVerifier:
         for idx_g, gs in enumerate(guard_states):
             pre_aff = pre_dec_vals[idx_g][1] if idx_g < len(pre_dec_vals) else None
             post_list = self._exec_block(fdef, stmt.body, [gs], return_pairs, exec_tail=True)
+            if frame.continues:
+                # `continue` starts the next iteration too, after the `for` step if any.
+                skipped, frame.continues = frame.continues, []
+                if latch is not None:
+                    skipped = self._exec_stmt(fdef, latch, skipped, return_pairs)
+                post_list = post_list + skipped
             for ps_post in post_list:
                 post_states.append((ps_post, pre_aff))
 
@@ -4409,7 +4523,13 @@ class _ContractVerifier:
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
         """Desugar `for v in start..end` into equivalent init/step/decreases check."""
-        mut_vars = _collect_mutated_vars(stmt.body, self.tc) | {stmt.var}
+        body_writes = _collect_mutated_vars(stmt.body, self.tc) | _assigned_names(stmt.body)
+        mut_vars = body_writes | {stmt.var}
+        if stmt.invariants or stmt.decreases is not None:
+            # The range is fixed on entry; the desugaring below would re-read `end`.
+            end_reads = {n.name for n in _walk_nodes(stmt.end) if isinstance(n, IdentExpr)}
+            if end_reads & mut_vars or self._collect_call_mutated_vars(stmt.end):
+                return self._give_up_on_loop(fdef, stmt, entry_states, mut_vars)
         if not stmt.invariants and stmt.decreases is None:
             havoc_states: List[_PathState] = []
             for ps in entry_states:
@@ -4417,7 +4537,11 @@ class _ContractVerifier:
                 # Inside the body the loop variable is within its range; after
                 # the loop nothing is assumed about it.
                 in_body = hs.clone_with(add_premises=self._for_range_premises(fdef, stmt, ps, hs))
-                self._check_block_calls_only(fdef, stmt.body, in_body)
+                self._loop_exits.append(_LoopExits(stmt.label))
+                try:
+                    self._check_block_calls_only(fdef, stmt.body, in_body)
+                finally:
+                    self._loop_exits.pop()
                 havoc_states.append(hs)
             return havoc_states
 
@@ -4458,7 +4582,11 @@ class _ContractVerifier:
         )
         # Temporarily inject `lo <= i` into entry states as premise
         _ = lo_in_cond
-        return self._verify_while_loop(fdef, synth_while, for_entry, return_pairs)
+        exits = self._verify_while_loop(fdef, synth_while, for_entry, return_pairs, latch=step_inc)
+        if stmt.inclusive:
+            # shortcut: nothing assumed after `a..=b`, model the last step when a proof needs it
+            return [self._havoc_vars(ps, mut_vars) for ps in for_entry]
+        return exits
 
 
 def _walk_nodes(node: Any) -> Iterator[Any]:
@@ -4486,6 +4614,46 @@ def _bound_names(fdef: FnDef) -> Set[str]:
             elif isinstance(value, tuple):
                 names.update(v for v in value if isinstance(v, str))
     return names
+
+
+def _assigned_names(node: Any) -> Set[str]:
+    """Every variable written by a statement anywhere under `node`."""
+    out: Set[str] = set()
+    for child in _walk_nodes(node):
+        if isinstance(child, AssignStmt):
+            out.update(_extract_lvalue_base_names(child.target)[0])
+    return out
+
+
+def _loop_jumps(body: Block, label: Optional[str]) -> Set[int]:
+    """Ids of the `break` / `continue` statements that leave or restart this loop."""
+    found: Set[int] = set()
+
+    def _walk(node: Any, nested: bool) -> None:
+        if isinstance(node, (tuple, list)):
+            for child in node:
+                _walk(child, nested)
+            return
+        if not is_dataclass(node) or isinstance(node, (SourceSpan, ClosureExpr)):
+            return
+        if isinstance(node, (BreakStmt, ContinueStmt)):
+            if node.label == label and label is not None or (node.label is None and not nested):
+                found.add(id(node))
+            return
+        inner = nested or isinstance(node, (WhileStmt, ForStmt, ForEachStmt))
+        for f in fields(node):
+            _walk(getattr(node, f.name), inner)
+
+    _walk(body, False)
+    return found
+
+
+@dataclass
+class _LoopExits:
+    label: Optional[str]
+    breaks: List[_PathState] = field(default_factory=list)
+    continues: List[_PathState] = field(default_factory=list)
+    seen: Set[int] = field(default_factory=set)
 
 
 def _has_unchecked_return(body: Block, checked: Sequence[Optional[Expr]]) -> bool:
