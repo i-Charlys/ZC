@@ -44,11 +44,29 @@ def check(name, data, what):
                 f.seek(off)
                 assert f.read(70000) == want[off:off + 70000], (what, rule, "pread", off)
 
+# find/TEXT/NAME against `grep -abF TEXT`, on the file kept beside the mount.
+words = random.Random(5)
+def find(name, data, what, extra=()):
+    with open(f"{work}/plain", "wb") as f: f.write(data)
+    at = words.randrange(max(len(data), 1))
+    piece = data[at:at + words.randrange(1, 40)].split(b"\n")[0].split(b"\0")[0]
+    for text in [piece, b"GET /", b"zzqqxxjj", words.choice([b"5", b" 5", b" 503 ", b"behind", b"10.0.", b"/new"]), *extra]:
+        if not text or text in (b".", b".."): continue
+        escaped = text.replace(b"%", b"%25").replace(b"/", b"%2F")
+        if len(escaped) > 255: continue
+        want = subprocess.run([b"grep", b"-abF", b"-e", text, os.fsencode(f"{work}/plain")], capture_output=True,
+                              env={**os.environ, "LC_ALL": "C"}).stdout
+        p = os.fsencode(f"{mnt}/find/") + escaped + b"/" + os.fsencode(name)
+        size = os.stat(p).st_size
+        got = open(p, "rb").read()
+        assert got == want and size == len(want), (what, "find", text, len(got), len(want), size)
+
 rng = random.Random(3)
 data = bytearray(open(sample, "rb").read())
 path = f"{mnt}/in/check.log"
 open(path, "wb").write(data)
 check("check.log", bytes(data), "fresh")
+find("check.log", bytes(data), "fresh")
 for step in range(120):
     kind = rng.choice(["overwrite", "insert", "delete", "append", "truncate", "newline", "behind", "rename"])
     at = rng.randrange(max(len(data), 1))
@@ -81,9 +99,11 @@ for step in range(120):
         open(tmp, "wb").write(data)
         os.rename(tmp, path)
     check("check.log", bytes(data), f"step {step} {kind}")
+    find("check.log", bytes(data), f"step {step} {kind}")
 for name, d in (("empty.log", b""), ("one.log", b"a b c d 500 e"), ("long.log", b"x" * 700000 + b"\n a b c d 503\n"), ("bin.log", os.urandom(900000))):
     open(f"{mnt}/in/{name}", "wb").write(d)
     check(name, d, name)
+    find(name, d, name, extra=(d[-5:].split(b"\n")[-1].split(b"\0")[0], b"x" * 200, d[450000:450012].split(b"\n")[0].split(b"\0")[0]))
 # The fingerprint: against its definition, and the same for the same bytes
 # whatever blocks they went through.
 def fingerprint(name):
@@ -104,7 +124,7 @@ with open(f"{mnt}/in/copy.log", "r+b") as f:
     f.seek(len(data) // 2)
     f.write(bytes([data[len(data) // 2] ^ 1]))
 assert fingerprint("check.log") != fingerprint("copy.log")
-print("all views match a full pass: 120 changes")
+print("all views and searches match a full pass: 120 changes")
 subprocess.run(["fusermount3", "-u", mnt], check=True)
 daemon.wait()
 print(open(store + "/last-run.txt").read().strip())

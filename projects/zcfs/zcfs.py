@@ -3,6 +3,7 @@
 
 MOUNTPOINT/in/NAME is an ordinary file, kept in STORE/in.
 MOUNTPOINT/RULE/NAME is what RULE makes of it, computed when read.
+MOUNTPOINT/find/TEXT/NAME is what `grep -abF TEXT` prints for it ("%2F" for "/").
 
 The signature of a rule says what it does:
   fn keep(line: const u8[]) -> bool              keep the lines it accepts
@@ -52,7 +53,7 @@ def find_rules(path: Path):
         if type(item).__name__ != "FnDef" or not getattr(item, "is_pub", False):
             continue
         kind = KINDS.get(signature(source, item.name))
-        if item.name in ("in", "fingerprint"):
+        if item.name in ("in", "find", "fingerprint"):
             sys.exit(f"zcfs: `{item.name}` names a directory of its own")
         if kind is None:
             sys.exit(f"zcfs: `{item.name}` has no rule signature (see `zcfs.py --help`)")
