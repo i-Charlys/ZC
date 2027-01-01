@@ -3374,6 +3374,8 @@ class _C11Codegen:
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
         lines.append('#include "zclang_rt.h"')
+        if self._sandbox_mask() is not None:
+            lines.append('#include "zc_sandbox.h"')
         if self.uses_dag_wire_validator:
             lines.append('#include "zc_zerocopy_validator_gen.h"')
         if self.uses_gpu_runtime:
@@ -4141,6 +4143,9 @@ class _C11Codegen:
             lines.append("    zc_std_env_init(argc, argv);")
         else:
             lines.append("int main(void) {")
+        sandbox = self._sandbox_mask()
+        if sandbox is not None:
+            lines.append(f"    zc_sandbox_enter({sandbox}u);")
 
         emitted_code = "\n".join(self._helper_defs) + "\n" + "\n".join(self._fn_defs)
         needs_rstack = self.uses_fbip_aux_tuples or any(
@@ -21194,6 +21199,17 @@ class _C11Codegen:
         self._zc20_phase_defs.append(
             f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n{body_code}\n}}"
         )
+
+    def _sandbox_mask(self) -> Optional[int]:
+        """`#[sandbox]` on main: the `ZC_SANDBOX_*` bits its `#[caps]` grants."""
+        for item in self.prog.items:
+            if isinstance(item, FnDef) and item.name == "main":
+                attrs = {a.name: a for a in item.attrs}
+                if "sandbox" not in attrs:
+                    return None
+                granted = {arg.value for arg in attrs["caps"].args}
+                return sum(bit for cap, bit in (("net", 1), ("fs", 2), ("ffi", 4)) if cap in granted)
+        return None
 
     def _views_may_read(self, tname: str, sname: str, col: str) -> bool:
         """False when no incremental view can change if `col` of `tname.sname` is written."""

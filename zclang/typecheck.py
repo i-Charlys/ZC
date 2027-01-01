@@ -10327,6 +10327,17 @@ class TypeChecker:
                             kind="unknown_capability",
                             facts={"fn": item.name, "attribute": attr.name},
                         )
+                if attr.name == "sandbox" and not (
+                    item.name == "main" and any(a.name == "caps" for a in item.attrs)
+                ):
+                    self.errors.error(
+                        code="E5302",
+                        message=f"`#[sandbox]` goes on `main`, next to `#[caps(...)]`, not on `{item.name}`",
+                        span=attr.span,
+                        hint="`#[caps(...)]` on `main` says what the kernel must allow",
+                        kind="capability_not_declared",
+                        facts={"fn": item.name},
+                    )
                 if attr.name == "deterministic":
                     self._check_fn_caps(item, frozenset({"stdout"}), deterministic=True)
                 elif attr.name == "caps":

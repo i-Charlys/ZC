@@ -532,6 +532,8 @@ fn convert(path: const u8[]) -> i32 { ... }
 
 Capabilities: `fs`, `net`, `time`, `env` (arguments, CPU topology, pinning), `stdin`, `stdout` (stderr too) and `ffi` (`raw { ... }` and any other C function; libm and `mem*` are free). A limited function cannot take a function value as a parameter, even inside a struct, unless it declares `ffi`.
 
+`#[sandbox]` on `main`, next to its `#[caps]`, makes the kernel enforce the same list (Linux seccomp, x86-64 and AArch64): without `net` no socket can be opened, without `fs` no file, without `ffi` no `execve`, including from `raw {}` and C code the compiler cannot check. It is a deny list, descriptors already open stay usable, and it limits the whole process, so code that needs different rights goes in different processes.
+
 A project can limit code it did not write, without editing it, under `[caps]` in `zc.toml`:
 
 ```toml

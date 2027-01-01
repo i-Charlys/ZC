@@ -121,6 +121,39 @@ def check_manifest_grants(work: pathlib.Path) -> None:
     assert rc == 0, out
 
 
+def check_kernel_sandbox(work: pathlib.Path) -> None:
+    """`#[sandbox]`: C code the compiler cannot check gets EPERM from the kernel."""
+    (work / "probe.c").write_text(
+        "#include <errno.h>\n#include <fcntl.h>\n#include <stdint.h>\n#include <sys/socket.h>\n#include <unistd.h>\n"
+        "int32_t probe_net(void) { int fd = socket(AF_INET, SOCK_STREAM, 0); return fd >= 0 ? 0 : errno; }\n"
+        "int32_t probe_fs(void) { int fd = open(\"/dev/null\", O_RDONLY); return fd >= 0 ? 0 : errno; }\n",
+        encoding="utf-8",
+    )
+    # exit code: bit 0 = socket refused with EPERM, bit 1 = open refused with EPERM
+    for attrs, want in (
+        ("#[caps(ffi)]", 0),
+        ("#[sandbox]\n#[caps(ffi)]", 3),
+        ("#[sandbox]\n#[caps(ffi, net)]", 2),
+        ("#[sandbox]\n#[caps(ffi, fs)]", 1),
+    ):
+        (work / "s.zc").write_text(
+            'extern "C" {\n    fn probe_net() -> i32\n    fn probe_fs() -> i32\n}\ncsource "probe.c"\n'
+            f"{attrs}\nfn main() -> i32 {{\n    code: i32 := 0\n    if probe_net() == 1 {{ code += 1 }}\n"
+            "    if probe_fs() == 1 { code += 2 }\n    code\n}\n",
+            encoding="utf-8",
+        )
+        res = subprocess.run(
+            [sys.executable, str(ROOT / "bin" / "zc"), str(work / "s.zc"), "--run"],
+            capture_output=True, text=True, cwd=work,
+        )
+        assert res.returncode == want, f"{attrs}: exit {res.returncode}, wanted {want}\n{res.stdout}{res.stderr}"
+    (work / "s.zc").write_text("#[sandbox]\nfn main() -> i32 { 0 }\n", encoding="utf-8")
+    res = subprocess.run(
+        [sys.executable, str(ROOT / "bin" / "zc"), "--check-only", str(work / "s.zc")], capture_output=True, text=True
+    )
+    assert res.returncode != 0 and "E5302" in res.stderr, res.stderr
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory(prefix="zc_proj_") as proj:
         check_manifest_grants(pathlib.Path(proj))
@@ -135,7 +168,12 @@ def main() -> int:
             # The error points into the restricted program, not into the standard library.
             where = re.search(r"^(\S+?\.zc):\d+:\d+: error", text, re.M)
             assert where is not None and where.group(1).endswith("t.zc"), text
-    print(f"OK capabilities: {len(REJECTED)} rejections, zc.toml grants")
+    sandboxed = ""
+    if sys.platform == "linux":
+        with tempfile.TemporaryDirectory(prefix="zc_sandbox_") as box:
+            check_kernel_sandbox(pathlib.Path(box))
+        sandboxed = ", kernel sandbox"
+    print(f"OK capabilities: {len(REJECTED)} rejections, zc.toml grants{sandboxed}")
     return 0
 
 
