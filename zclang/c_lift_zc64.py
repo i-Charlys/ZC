@@ -23,7 +23,8 @@ from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_ast import (
     CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
-    CBaseTypeNode, CInitList, CIntLit, CPtrNode, CStmtExpr, CStrLit, CLiftUnit, CMember, CReturn, CStmt, CTernary, CType,
+    CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
+    CStmtExpr, CStrLit, CTernary, CType,
     CUnaryOp, CVarDecl, CWhile,
 )
 
@@ -136,6 +137,59 @@ def _walk(node):
     yield node
     for f in fields(node):
         yield from _walk(getattr(node, f.name))
+
+
+def _static_truth(e) -> Optional[bool]:
+    """Truth of a condition known without running anything, else None."""
+    if isinstance(e, (CIntLit, CCharLit)):
+        return e.value != 0
+    if isinstance(e, CUnaryOp) and e.op == "!":
+        v = _static_truth(e.operand)
+        return None if v is None else not v
+    if isinstance(e, CCall) and isinstance(e.callee, CIdent):
+        if e.callee.name == "__builtin_constant_p" and len(e.args) == 1:
+            return isinstance(e.args[0], (CIntLit, CCharLit))
+        if e.callee.name == "__builtin_expect" and len(e.args) == 2:
+            return _static_truth(e.args[0])
+    if isinstance(e, CBinOp) and e.op in ("&&", "||"):
+        stop = e.op == "||"
+        a = _static_truth(e.left)
+        if a is stop:
+            return stop
+        # An unknown left side still has to run, whatever the right side says.
+        return None if a is None else _static_truth(e.right)
+    return None
+
+
+def _prune(node):
+    """Drop the branches C never takes: GCC emits nothing for them either.
+
+    A branch holding a label or a `case` stays, since a jump can still enter it.
+    """
+    if isinstance(node, (tuple, list)):
+        return type(node)(_prune(item) for item in node)
+    if not isinstance(node, (CExpr, CStmt)) or not is_dataclass(node):
+        return node
+    changes = {}
+    for f in fields(node):
+        old = getattr(node, f.name)
+        new = _prune(old)
+        if new is not old and new != old:
+            changes[f.name] = new
+    if changes:
+        node = replace(node, **changes)
+    if isinstance(node, (CIf, CTernary)):
+        v = _static_truth(node.cond)
+        if v is not None:
+            if isinstance(node, CIf):
+                taken, dropped = node.then_branch, node.else_branch
+            else:
+                taken, dropped = node.then_expr, node.else_expr
+            if not v:
+                taken, dropped = dropped, taken
+            if not any(isinstance(n, (CLabel, CCase)) for n in _walk(dropped)):
+                return taken if taken is not None else CEmptyStmt(span=node.span)
+    return node
 
 
 def _ident(name: str) -> str:
@@ -813,7 +867,7 @@ class Translator:
         self.unit = unit
         self.source_lines = source.splitlines()
         self.directives = _extract_kernel_directives(source)[1]
-        self.defined = {f.name: f for f in unit.functions if f.body is not None}
+        self.defined = {f.name: replace(f, body=_prune(f.body)) for f in unit.functions if f.body is not None}
         self.structs = {s.name: s for s in unit.structs if not s.is_forward and s.name}
         self.used_structs: Dict[str, Dict[str, Ty]] = {}
         self._seq = 0
@@ -1035,8 +1089,9 @@ class Translator:
             if _is_defined(g) and (not g.is_static or g.link_section):
                 self.use_global(name)
         live = self.live_functions()
-        for fn in self.unit.functions:
-            if fn.body is not None and fn.name in live:
+        for name in dict.fromkeys(f.name for f in self.unit.functions if f.body is not None):
+            if name in live:
+                fn = self.defined[name]
                 self.check_linkage(fn)
                 if self.emits_symbol(fn):
                     _require_symbol(fn.name)

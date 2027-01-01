@@ -276,6 +276,18 @@ class TestNative64Zc(unittest.TestCase):
         for op in ("+%", "*%", "-%"):
             self.assertIn(op, zc)
 
+    def test_branches_c_never_takes_are_not_translated(self) -> None:
+        source = (
+            "static int unused_helper(int x) { int a[2][2]; return a[x][x]; }\n"
+            "static inline int pick(int n) {\n"
+            "    if (__builtin_constant_p(n) && n) return unused_helper(n);\n"
+            "    return n + 1;\n"
+            "}\n"
+            "int entry(int n) { return pick(n); }\n"
+        )
+        zc = translate_unit(parse_c_source(source), source=source)
+        self.assertNotIn("unused_helper", zc)
+
     def test_mutable_global_needs_raw(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             res = _compile_zc(
