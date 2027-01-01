@@ -1028,6 +1028,13 @@ class TestNative64Zc(unittest.TestCase):
     def test_struct_parameters_stay_copies_and_const_members_stay_const(self) -> None:
         self._same_output(STRUCT_VALUE_C, STRUCT_VALUE_C, STRUCT_VALUE_MAIN_C)
 
+    def test_plain_char_follows_the_unsigned_char_option(self) -> None:
+        source = "typedef char name_t; int f(name_t *p, signed char *q) { return *p + *q; }\n"
+        signed = translate_unit(parse_c_source(source), source=source)
+        self.assertIn("fn f(p: *i8, q: *i8)", signed)
+        unsigned = translate_unit(parse_c_source(source, unsigned_char=True), source=source)
+        self.assertIn("fn f(p: *u8, q: *i8)", unsigned)
+
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
         source = (

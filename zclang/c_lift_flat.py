@@ -15064,6 +15064,7 @@ def prune_dead_static_inlines_with_stats(
         unions=kept_unions,
         globals=kept_globals,
         functions=kept_funcs,
+        plain_char_unsigned=unit.plain_char_unsigned,
     )
     stats: Dict[str, int] = {
         "funcs_before": len(unit.functions),

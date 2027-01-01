@@ -1556,6 +1556,9 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
     parser.add_argument("-D", "--define", action="append", default=[], dest="defines", help="Preprocessor define")
     parser.add_argument("--no-prune", action="store_true", help="Disable prune_dead_static_inlines()")
     parser.add_argument(
+        "--funsigned-char", action="store_true", help="Plain `char` is unsigned, as in the Linux kernel"
+    )
+    parser.add_argument(
         "--posix-zero-syscall",
         action="store_true",
         default=False,
@@ -1580,6 +1583,7 @@ def _main(argv: Optional[Sequence[str]] = None) -> int:
             preprocess=args.preprocess,
             defines=args.defines,
             include_dirs=args.include_dirs,
+            unsigned_char=args.funsigned_char,
         )
         if args.no_prune:
             pruned_unit = unit
