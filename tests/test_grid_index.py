@@ -12,8 +12,6 @@ from pathlib import Path
 ZC = Path(__file__).resolve().parent.parent / "bin" / "zc"
 EXE = "p.exe" if sys.platform == "win32" else "p"  # binary name
 MAX = 9223372036854775807
-# MinGW ships no sanitizer runtime; there the ZC checks alone are tested.
-SANITIZE = [] if sys.platform == "win32" else ["--sanitize", "ubasan"]
 
 PRODUCT = """
 pub extern "C" fn matmul(c: f64[], a: const f64[], b: const f64[], n: i64) {
@@ -81,13 +79,16 @@ def test_tested_loop_has_no_checks() -> None:
 
 
 def test_needed_checks_stay() -> None:
+    # Without sanitizers too: they silence the warnings of the C compiler. MinGW ships no libasan.
+    builds = [[]] if sys.platform == "win32" else [[], ["--sanitize", "ubasan"]]
     for name, (body, w, lo, hi, stops) in CASES.items():
-        with tempfile.TemporaryDirectory(prefix="zc_grid_") as td:
-            d = Path(td)
-            build(d, RUN.format(body=body, w=w, lo=lo, hi=hi), "-o", str(d / EXE), *SANITIZE)
-            got = subprocess.run([str(d / EXE)], capture_output=True, text=True, timeout=30)
-            assert "runtime error:" not in got.stderr and "Sanitizer" not in got.stderr, (name, got.stderr)
-            assert (got.returncode != 0) == stops, (name, got.returncode, got.stderr)
+        for sanitize in builds:
+            with tempfile.TemporaryDirectory(prefix="zc_grid_") as td:
+                d = Path(td)
+                build(d, RUN.format(body=body, w=w, lo=lo, hi=hi), "-o", str(d / EXE), *sanitize)
+                got = subprocess.run([str(d / EXE)], capture_output=True, text=True, timeout=30)
+                assert "runtime error:" not in got.stderr and "Sanitizer" not in got.stderr, (name, got.stderr)
+                assert (got.returncode != 0) == stops, (name, got.returncode, got.stderr)
 
 
 if __name__ == "__main__":
