@@ -21,7 +21,7 @@ def wave_may_share_cores(
         return False
     if sum(t.extern for t in picked) > 1:  # two C calls at once: nothing says they may
         return False
-    fed = [{v for (table, _), vs in subscribers.items() if table in t.written for v in vs} for t in picked]
+    fed = [{v for (table, _), vs in subscribers.items() if table in t.written or table in t.structural for v in vs} for t in picked]
     for i, a in enumerate(picked):
         for j, b in enumerate(picked):
             if i == j:

@@ -18,6 +18,7 @@ from zclang import critical_path as cp  # noqa: E402
 from zclang.driver import parse_source  # noqa: E402
 from zclang.errors import ZcError  # noqa: E402
 from zclang.phase_parallel import wave_may_share_cores  # noqa: E402
+from zclang.typesys import PhaseTraits  # noqa: E402
 from zclang.typecheck import check_program  # noqa: E402
 
 PROGRAM = """
@@ -127,6 +128,8 @@ fn main() -> i64 { 0 }
         view = {("T", "Default"): ("V",)}
         self.assertTrue(wave_may_share_cores(["Grow", "Quiet"], tc.phase_traits, view))
         self.assertFalse(wave_may_share_cores(["Look", "Quiet"], tc.phase_traits, view))  # one view, two writers
+        gone = {"T": PhaseTraits(structural=("T",), touched=("T",)), "U": PhaseTraits(touched=("U",), written=("U",))}
+        self.assertFalse(wave_may_share_cores(["T", "U"], gone, {("T", "Default"): ("V",), ("U", "Default"): ("V",)}))
 
     def test_rhythm_mistakes_are_refused(self):
         body = "table T [cap 1] { a: i64 }\nphase P every %s writes(T.a) { for r in T { r.a = 1 } }\n"
