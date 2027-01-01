@@ -20541,17 +20541,25 @@ class _C11Codegen:
         self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
         self._emit_line("(void)zc_ctx;")
         self._unpack_par_loop_captures(captures, include_env=include_env)
-        iv_c = self._fresh_c_var(stmt.var)
-        self._emit_line("for (int64_t zc_gi = zc_lo; zc_gi < zc_hi; zc_gi++) {")
-        self._indent += 1
-        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_gi;")
-        self._push_scope()
-        self._bind_var(_VarBinding(zc_name=stmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
-        for sub_st in stmt.body.stmts:
-            self._emit_stmt(sub_st)
-        self._pop_scope(emit_cleanup=True)
-        self._indent -= 1
-        self._emit_line("}")
+        # Lower the body as an ordinary `for` over [lo, hi), as `par for` does, so that
+        # nothing in it (a trailing `if`, a `defer`) is treated differently.
+        lo_c = self._fresh_tmp("gpu_lo_t")
+        hi_c = self._fresh_tmp("gpu_hi_t")
+        self._emit_line(f"{idx_c_ty} {lo_c} = ({idx_c_ty})zc_lo;")
+        self._emit_line(f"{idx_c_ty} {hi_c} = ({idx_c_ty})zc_hi;")
+        lo_ident = IdentExpr(name="__zc_gpu_lo", span=stmt.span)
+        hi_ident = IdentExpr(name="__zc_gpu_hi", span=stmt.span)
+        for ident, c_name in ((lo_ident, lo_c), (hi_ident, hi_c)):
+            self._bind_var(
+                _VarBinding(zc_name=ident.name, c_name=c_name, ty=idx_ty, mult=Mult.MANY, storage=None)
+            )
+            self.tc.expr_types[id(ident)] = idx_ty
+        synth_for = ForStmt(var=stmt.var, start=lo_ident, end=hi_ident, body=stmt.body, span=stmt.span)
+        try:
+            self._emit_for_stmt(synth_for)
+        finally:
+            self.tc.expr_types.pop(id(lo_ident), None)
+            self.tc.expr_types.pop(id(hi_ident), None)
 
         self._par_loop_defs.append(
             f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
