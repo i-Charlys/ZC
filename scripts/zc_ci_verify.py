@@ -622,7 +622,12 @@ def gate_run_tests_dir(portable_only: bool = False, timeout_s: int = 180) -> boo
                 passed += 1
                 print(f"  [OK]   {tf.name:36s} ({dt:.2f}s)")
             else:
-                tail = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()[-1200:]
+                out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
+                err = (r.stderr or "").strip()
+                # An assertion often quotes a whole source file: its first lines say what failed.
+                at = err.rfind("Traceback (most recent call last)")
+                head = err[at:at + 2500] + "\n[...]\n" if at >= 0 and len(out) > 1200 else ""
+                tail = head + out[-1200:]
                 failed.append((tf.name, r.returncode, tail))
                 print(f"  [FAIL] {tf.name:36s} (rc={r.returncode}, {dt:.2f}s)", file=sys.stderr)
         except subprocess.TimeoutExpired:
