@@ -93,6 +93,34 @@ without a change takes 2 to 13 ms.
 The price: writing takes about 1 s more per GiB (copy of the log 2.4 → 3.4 s),
 and the marks take 4 KiB of RAM a block, 7 to 9 % of the text.
 
+## JSON
+
+`json/QUESTION/NAME` answers a question about `in/NAME`, a file of one object
+per line or one array of objects: `sum:FIELD` (sum and number of the integers),
+`count:FIELD=VALUE`, `rows:FIELD=VALUE` (`offset:record`). VALUE is written as
+JSON (`"abc"`, `12`, `null`). The fields are kept as columns under each block's
+SHA-256, made in the background while the file is written; `queries.log` gives,
+for every question, the bytes of the file it had to read.
+
+1 GiB, 28 million lines `{"id":…,"v":…,"name":"abc"}`, 4 cores, file and cache
+in memory, one run each:
+
+| | time | bytes of the file read |
+|---|---:|---:|
+| full pass in C, one thread | 500 ms | 1 GiB |
+| full pass in ZC, one thread | 880 ms | 1 GiB |
+| first question, asked right after the copy | 350 ms | 0 |
+| first question, columns already made | 170 ms | 0 |
+| the same question again | under 1 ms | 0 |
+| after one digit changed, or a line appended | 260 to 300 ms | 0 |
+| `rows:id=…`, one record | 170 ms | 20 KB |
+
+The price is paid while writing: 3.7 to 5.3 s through the mount against 0.25 to
+0.6 s for a plain copy, and 400 MB of columns for this file. The bytes are still
+read once, from memory, by the process that makes the columns. A file that
+arrives behind the mount's back is read when first asked. `./check_json.py`
+compares every answer with a full pass while it changes the files.
+
 ## Limits
 
 - A file changed in the store, not through the mount, is computed in full at the

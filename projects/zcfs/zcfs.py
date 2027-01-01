@@ -53,7 +53,7 @@ def find_rules(path: Path):
         if type(item).__name__ != "FnDef" or not getattr(item, "is_pub", False):
             continue
         kind = KINDS.get(signature(source, item.name))
-        if item.name in ("in", "find", "fingerprint"):
+        if item.name in ("in", "find", "json", "fingerprint", "col", "grp"):
             sys.exit(f"zcfs: `{item.name}` names a directory of its own")
         if kind is None:
             sys.exit(f"zcfs: `{item.name}` has no rule signature (see `zcfs.py --help`)")
