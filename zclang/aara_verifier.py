@@ -4873,17 +4873,18 @@ class _FnBodyWalker:
         Each candidate is tried as if the programmer had written it. Only a full
         proof counts, so inference never adds a run-time check or a new trap.
         """
-        from zclang.contract_verifier import verify_contracts
+        from zclang.contract_verifier import _ContractVerifier
 
         for cand in _variant_candidates(stmt.cond):
             # The AST is frozen; the clause is set only for the duration of the proof.
             object.__setattr__(stmt, "decreases", cand)
             try:
-                proved = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
-            except ZcError:
-                continue  # the candidate is false
+                # Only the enclosing function: nothing else decides this loop.
+                verifier = _ContractVerifier(self.v.prog, self.tc, strict=False)
+                verifier._verify_fn(self.fdef)
             finally:
                 object.__setattr__(stmt, "decreases", None)
+            proved = verifier.proved_expr_ids
             if all(id(e) in proved for e in (cand, *stmt.invariants)):
                 return True
         return False
