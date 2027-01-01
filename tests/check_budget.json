@@ -1,0 +1,18 @@
+{
+ "examples/01_enum_fbip_shape.zc": 13,
+ "examples/02_vararray_coloring.zc": 60,
+ "examples/03_vm_lane_large.zc": 8,
+ "examples/04_parallel_chan.zc": 12,
+ "examples/05_aara_extern_c.zc": 11,
+ "examples/06_closures_regions.zc": 18,
+ "examples/07_zcrudp_simd_ffi.zc": 6,
+ "examples/08_udp_fbip_generics.zc": 10,
+ "examples/09_syntax_tour.zc": 2,
+ "examples/10_comptime_cimport.zc": 10,
+ "examples/11_soa_simd_magic_div.zc": 59,
+ "examples/12_neural_synth_64kb.zc": 127,
+ "probe/counted_loop_over_array": 1,
+ "probe/counter_from_zero_over_slice": 0,
+ "probe/index_bounded_by_refinement": 0,
+ "probe/index_from_guarded_parameter": 1
+}
