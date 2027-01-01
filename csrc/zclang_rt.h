@@ -18,6 +18,10 @@
       (__GNUC__ == 14 && __GNUC_MINOR__ < 2)
 #    pragma GCC optimize ("no-ipa-modref")
 #  endif
+/* A hoisted loop runs unchecked only after its interval test. GCC reads that body even when
+ * the test is always false, warns about iterations that never run, and `-Werror` rejects a
+ * program that would have stopped on its own check. */
+#  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
 #endif
 
 #if !defined(_WIN32)

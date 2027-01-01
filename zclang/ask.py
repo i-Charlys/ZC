@@ -224,6 +224,8 @@ def run_variants(target: Target, mutants: Sequence[str], inputs: Sequence[Tuple[
     variant the results that differ (``None`` for a crash), and the variants the
     contract itself catches at run time.
     """
+    if os.name == "nt":  # a variant that never ends is stopped by a POSIX timer
+        raise AskError("zc ask needs Linux or macOS")
     name, params, ret = target.name, target.params, target.ret
     sig = ", ".join(f"{n}: {t}" for n, t in params)
     reqs = " and ".join(f"({target.text(e)})" for e in target.fn.requires) or "true"

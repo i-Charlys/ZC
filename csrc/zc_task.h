@@ -17,7 +17,11 @@
 
 static inline int64_t zc_task_now_ms(void) { return (int64_t)GetTickCount64(); }
 static inline void zc_task_clear(int64_t set) { (void)set; }
-static inline void zc_task_await(int64_t set, int64_t fd, int64_t key) { (void)set; (void)fd; (void)key; abort(); }
+static inline void zc_task_await(int64_t set, int64_t fd, int64_t key) {
+    (void)set; (void)fd; (void)key;
+    fputs("zc: waiting on a descriptor needs POSIX\n", stderr);
+    abort();
+}
 static inline int64_t zc_task_next(int64_t set) { (void)set; return -1; }
 static inline void zc_task_idle(int64_t set, int64_t until_ms) {
     (void)set;

@@ -34,6 +34,10 @@ def test_ask() -> None:
         src = d / "ring.zc"
         src.write_text(RING, encoding="utf-8")
         r = run_zc(["ask", "ring.zc", "ring_advance", "--answers", "a", "--save"], d)
+        if sys.platform == "win32":
+            assert r.returncode != 0 and "needs Linux or macOS" in r.stdout + r.stderr, r.stdout + r.stderr
+            print("[PASS] zc ask says it needs Linux or macOS")
+            return
         assert r.returncode == 0, r.stdout + r.stderr
         assert "6 by a contract proof" in r.stdout and "3 need an answer" in r.stdout, r.stdout
         assert "Question 1/1: ring_advance(head=0, cap=2)" in r.stdout, r.stdout

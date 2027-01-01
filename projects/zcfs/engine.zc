@@ -55,16 +55,16 @@ const KIND_PRINT := 5u32
 
 const MIN_BLOCK := 16384u64
 const MAX_BLOCK := 262144u64
-const LINE_LIMIT := 33554432u64        // 32 MiB
-const OUT_LIMIT := 67637248u64         // 2 * LINE_LIMIT + 4096 and some
+const LINE_LIMIT := 33554432u64 // 32 MiB
+const OUT_LIMIT := 67637248u64 // 2 * LINE_LIMIT + 4096 and some
 const EARLY := 8388608u64
 const WORKERS := 4u64
 const PRINT_P := 2305843009213693951u64
 
 const MAX_INPUTS := 256u64
 const MAX_BLOCKS := 32768u64
-const MAX_DIRS := 10u64                // "in", up to 8 rules, "fingerprint"
-const MAX_COUNTS := 16u64              // counted views alive at once
+const MAX_DIRS := 10u64 // "in", up to 8 rules, "fingerprint"
+const MAX_COUNTS := 16u64 // counted views alive at once
 
 // A table of keys and counts: [used u64][keys_len u64] slots(u32) records(32 B) keys.
 const T_SLOTS := 2097152u64
@@ -76,46 +76,46 @@ const T_KEY_AT := 16u64 + 2097152u64 * 4u64 + 1048576u64 * 32u64
 const T_SIZE := 16u64 + 2097152u64 * 4u64 + 1048576u64 * 32u64 + 33554432u64
 
 // Regions, one after the other.
-const G := 0u64                                    // counters and settings
-const IDS := 4096u64                               // store, identity
-const INPUTS := 16384u64                           // 256 x 512 B
+const G := 0u64 // counters and settings
+const IDS := 4096u64 // store, identity
+const INPUTS := 16384u64 // 256 x 512 B
 const INPUT_SIZE := 512u64
-const VIEWS := 16384u64 + 256u64 * 512u64          // 2560 x 64 B
+const VIEWS := 16384u64 + 256u64 * 512u64 // 2560 x 64 B
 const VIEW_SIZE := 64u64
 const FH := 16384u64 + 256u64 * 512u64 + 2560u64 * 64u64
-const PATHS := FH + 4096u64                        // 8 paths of 4 KiB
+const PATHS := FH + 4096u64 // 8 paths of 4 KiB
 const MSG_IN := PATHS + 32768u64
-const MSG_LIMIT := 1114112u64                      // 1 MiB of data and its headers
+const MSG_LIMIT := 1114112u64 // 1 MiB of data and its headers
 const MSG_OUT := MSG_IN + MSG_LIMIT
-const BLOCKS := MSG_OUT + MSG_LIMIT                // 256 x 32768 x 64 B
+const BLOCKS := MSG_OUT + MSG_LIMIT // 256 x 32768 x 64 B
 const BLOCKS_STRIDE := 32768u64 * 64u64
 const NEW_BLOCKS := BLOCKS + 256u64 * 32768u64 * 64u64
-const ENDS := NEW_BLOCKS + 32768u64 * 64u64        // 2560 x 32768 x 8 B
+const ENDS := NEW_BLOCKS + 32768u64 * 64u64 // 2560 x 32768 x 8 B
 const ENDS_STRIDE := 32768u64 * 8u64
-const IO := ENDS + 2560u64 * 32768u64 * 8u64       // a block being read
-const OUT := IO + 33554432u64 + 8192u64            // its answer
-const PART := OUT + OUT_LIMIT                      // one block's table
-const COUNTS := PART + T_SIZE                      // 16 x (hashes, table, text)
+const IO := ENDS + 2560u64 * 32768u64 * 8u64 // a block being read
+const OUT := IO + 33554432u64 + 8192u64 // its answer
+const PART := OUT + OUT_LIMIT // one block's table
+const COUNTS := PART + T_SIZE // 16 x (hashes, table, text)
 const C_HASHES := 32768u64 * 32u64
 const C_TEXT := 65536u64
 const C_STRIDE := C_HASHES + T_SIZE + C_TEXT
 // Search. For each block, 32768 bits telling which runs of three bytes are in it.
-const MARK_SLOTS := 262144u64                      // blocks that can be marked (about 17 GiB)
+const MARK_SLOTS := 262144u64 // blocks that can be marked (about 17 GiB)
 const MARK_SIZE := 4096u64
 const NO_MARK := 262144u64
-const SLOTS := COUNTS + 16u64 * C_STRIDE           // 256 x 32768 x u32: mark slot + 1, or 0
+const SLOTS := COUNTS + 16u64 * C_STRIDE // 256 x 32768 x u32: mark slot + 1, or 0
 const SLOTS_STRIDE := 32768u64 * 4u64
 const NEW_SLOTS := SLOTS + 256u64 * 32768u64 * 4u64
-const MARK_STACK := NEW_SLOTS + 32768u64 * 4u64    // freed slots
+const MARK_STACK := NEW_SLOTS + 32768u64 * 4u64 // freed slots
 const MARKS := MARK_STACK + 262144u64 * 4u64
-const NEEDLES := MARKS + 262144u64 * 4096u64       // 256 x 512 B: name, length, generation
-const FOUND := NEEDLES + 256u64 * 512u64           // 256 x 256 x 32 B: version, size, generation
-const NEEDLE := FOUND + 256u64 * 256u64 * 32u64    // the text being searched
+const NEEDLES := MARKS + 262144u64 * 4096u64 // 256 x 512 B: name, length, generation
+const FOUND := NEEDLES + 256u64 * 512u64 // 256 x 256 x 32 B: version, size, generation
+const NEEDLE := FOUND + 256u64 * 256u64 * 32u64 // the text being searched
 const TOTAL := NEEDLE + 4096u64
 
 const MAX_NEEDLES := 256u64
-const NEEDLE_BASE := 1048576u64                    // node of find/TEXT: this + its slot
-const FOUND_BASE := 2097152u64                     // node of find/TEXT/NAME: this + slot * 4096 + input
+const NEEDLE_BASE := 1048576u64 // node of find/TEXT: this + its slot
+const FOUND_BASE := 2097152u64 // node of find/TEXT/NAME: this + slot * 4096 + input
 
 // Counters and settings, by offset in G.
 const G_COMPUTED := 0u64
@@ -126,19 +126,19 @@ const G_CACHE_LIMIT := 32u64
 const G_STORE_LEN := 40u64
 const G_NINPUTS := 48u64
 const G_COUNTS := 56u64
-const G_RULE_IN := 64u64                            // 10 x u64
-const G_RULE_OUT := 144u64                          // 10 x u64
-const G_LIVE := 240u64                              // processes working ahead
-const G_OPENED := 384u64                           // blocks a search read
-const G_SKIPPED := 392u64                          // blocks their marks ruled out
+const G_RULE_IN := 64u64 // 10 x u64
+const G_RULE_OUT := 144u64 // 10 x u64
+const G_LIVE := 240u64 // processes working ahead
+const G_OPENED := 384u64 // blocks a search read
+const G_SKIPPED := 392u64 // blocks their marks ruled out
 const G_MARK_NEXT := 400u64
 const G_MARK_FREE := 408u64
-const G_NEEDLES := 416u64                          // needles ever named
-const G_OWNERS := 256u64                            // 16 x u64
-const G_POWERS := 512u64                            // r^0 .. r^32
+const G_NEEDLES := 416u64 // needles ever named
+const G_OWNERS := 256u64 // 16 x u64
+const G_POWERS := 512u64 // r^0 .. r^32
 
 // Input record.
-const I_NAME := 0u64                                // 256 B, NUL terminated
+const I_NAME := 0u64 // 256 B, NUL terminated
 const I_NAMELEN := 256u64
 const I_SIZE := 264u64
 const I_COUNT := 272u64
@@ -149,7 +149,7 @@ const I_DIRTY_LO := 304u64
 const I_DIRTY_HI := 312u64
 const I_VERSION := 320u64
 const I_FRESH := 328u64
-const I_KNOWN := 336u64                             // 1 once it was cut
+const I_KNOWN := 336u64 // 1 once it was cut
 const I_GEN := 344u64
 const I_MNSEC := 352u64
 const I_CNSEC := 360u64
@@ -159,7 +159,7 @@ const V_VERSION := 0u64
 const V_SIZE := 8u64
 const V_NPARTS := 16u64
 const V_SHOWN := 24u64
-const V_COUNT := 32u64                              // counted slot + 1, or 0
+const V_COUNT := 32u64 // counted slot + 1, or 0
 
 const NONE := 0xFFFFFFFFFFFFFFFFu64
 
@@ -520,7 +520,7 @@ fn refresh(m: u8[], i: u64) -> u32 {
     known := g64(m, a + I_KNOWN) == 1u64
     old_size := g64(m, a + I_SIZE)
     same := known and old_size == size and g64(m, a + I_INO) == ino and g64(m, a + I_MTIME) == mt
-        and g64(m, a + I_MNSEC) == mns and g64(m, a + I_CTIME) == ct and g64(m, a + I_CNSEC) == cns
+    and g64(m, a + I_MNSEC) == mns and g64(m, a + I_CTIME) == ct and g64(m, a + I_CNSEC) == cns
     dirty_lo := g64(m, a + I_DIRTY_LO)
     written := dirty_lo != NONE
     if same and not written => return 0u32
