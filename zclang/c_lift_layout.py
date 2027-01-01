@@ -9,9 +9,11 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 import os
+import platform
 import re
 import shutil
 import subprocess
+import sys
 from typing import Dict, List, Tuple
 
 _PROBE = "zc_layout_probe__"
@@ -26,17 +28,29 @@ def _compile(text: str) -> str:
     if not cc:
         raise LayoutError("a C compiler is needed to lay out structs")
     failure = ""
+    target = []
+    if sys.platform == "darwin":
+        # What follows reads ELF assembly. The same CPU's Linux target, which is what
+        # kernel code is built for, lays aggregates out the same way.
+        arch = "aarch64" if platform.machine() in ("arm64", "aarch64") else "x86_64"
+        target = [f"--target={arch}-linux-gnu"]
     # Kernel headers hold asm that only assembles without PIE.
     for extra in (["-mcmodel=kernel"], []):
         run = subprocess.run(
-            [cc, "-S", "-O1", "-w", "-fno-pie", "-fno-common", *extra, "-x", "cpp-output", "-", "-o", "-"],
+            [cc, *target, "-S", "-O1", "-w", "-fno-pie", "-fno-common", *extra, "-x", "cpp-output", "-", "-o", "-"],
             input=text, capture_output=True, text=True, timeout=120,
         )
         if run.returncode == 0:
-            return run.stdout
+            return _uncommented(run.stdout)
         failure = run.stderr
     first = next((line for line in failure.splitlines() if "error" in line), failure[:200])
     raise LayoutError(f"the C compiler could not lay out the struct: {first.strip()}")
+
+
+def _uncommented(asm: str) -> str:
+    """`asm` without the `#` (x86) or `//` (arm) comments clang puts after directives."""
+    code = re.compile(r'(?:"(?:\\.|[^"\\])*"|[^"#/]|/(?!/))*')
+    return "\n".join(code.match(line).group().rstrip() for line in asm.splitlines())
 
 
 def ask(source: str, expressions: List[str]) -> List[int]:
@@ -105,10 +119,13 @@ def read_object(asm: str, name: str) -> DataObject:
     if found is None or size is None:
         raise LayoutError(f"the compiler emitted no data for `{name}`")
     obj = DataObject(size, where, bytearray())
+    widths = {".quad": 8, ".long": 4, ".value": 2, ".short": 2, ".word": 2, ".byte": 1}
+    if re.search(r"^\s*\.xword\s", asm, re.M):  # arm64, where a word is four bytes
+        widths.update({".xword": 8, ".hword": 2, ".word": 4})
     for line in lines[found + 1 :]:
         directive, _, operand = line.replace("\t", " ").partition(" ")
         operand = operand.strip()
-        width = {".quad": 8, ".long": 4, ".value": 2, ".short": 2, ".word": 2, ".byte": 1}.get(directive)
+        width = widths.get(directive)
         if width:
             if re.fullmatch(r"-?\d+", operand):
                 obj.data += (int(operand) % (1 << (8 * width))).to_bytes(width, "little")
