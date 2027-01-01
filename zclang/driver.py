@@ -2280,7 +2280,9 @@ def compile_source(
     )
     sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
     contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
-    aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
+    aara = verify_aara_bounds(
+        prog, tc, qr, elided_let_ids=elided_lets, static_memory_asked=ram_budget is not None
+    )
     dbsp_rep: Optional[DbspPlanReport] = (
         analyze_dbsp_views(prog, tc) if tc.incremental_views else None
     )

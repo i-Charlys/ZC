@@ -490,9 +490,11 @@ fn sum_to(n: i64) -> i64
 - `requires`, `ensures`, `invariant`, `decreases`, `result` are contextual (not reserved keywords).
 - A `while` must be shown to end. In order of preference:
   - no clause, when the counter's updates or a measure read off the condition (`hi - lo`, `x`) settle it statically (a counter that doubles counts too, once it is proved positive). An unsigned counter that is not obviously safe is checked at run time: it must keep moving in one direction (`loop counter progress failed`);
+  - no clause either for Euclid's shape: a statement of the loop body sets `b` to a remainder by `b` (`t := a % b ... b = t`), nothing else writes `b`, and no `next` can skip it;
   - a condition that assigns a variable (`while (v := ch.try_recv())`) is accepted to drain a stream, with warning `W5001`; `#[may_not_end]` above the loop says this is intended;
   - `decreases(e)`: proved, or else checked at each iteration (`loop decreases failed`);
   - `decreases(_)`: no measure. Allowed when the loop changes only integer and `bool` variables, makes no call and has no inner `while`; it traps (`loop repeats a state`) exactly when it would never end, with no bound on how long that takes to notice. Memory the loop reads must not be written by another thread.
+- A function may call itself on an index it reads from a slice (a tree or a list stored by index) with no depth parameter, when it changes nothing but its own integers and booleans, passes every other argument unchanged, reads `S[p]` before each self-call and has no `#[memo]`. It then ends only if it never comes back to an index it is visiting, so it is at most `S.len` calls deep or stops there (`recursion comes back to an index it is visiting`). As with any linear recursion, a very deep one can exhaust the stack, and it is refused under a stack or RAM budget.
 - The solver knows integer constants, the range of a `for` variable whose bounds do not change in the body, what a callee's `ensures` says about its result, and unsigned `%`, `&`, `>>`, `/` by a constant and `min`. Constant bounds from `ensures` also remove array bounds checks at the caller.
 - **`ghost` statements (0 B runtime cost):** `ghost x := ...` and `ghost { ... }` are type-checked normally but completely erased from emitted C11 code.
 
