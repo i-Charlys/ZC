@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import Dict, List, Optional, Set, Tuple, Union
 
 from zclang.ast import (
@@ -121,7 +122,7 @@ from zclang.ast import (
     WildcardPat,
     is_lvalue,
 )
-from zclang.errors import SourceSpan, ZcError
+from zclang.errors import RelatedSpan, SourceSpan, ZcError
 from zclang.lexer import Token, TokenKind, tokenize
 from zclang.typesys import parse_int_prim_name
 
@@ -356,6 +357,12 @@ class Parser:
     # ------------------------------------------------------------------
 
     def parse_program(self) -> Program:
+        try:
+            return self._parse_items()
+        except ZcError as err:
+            raise _with_syntax_help(err, self.tokens, self.idx) from None
+
+    def _parse_items(self) -> Program:
         start_span = self._cur().span
         items: List[TopItem] = []
         while not self._at(TokenKind.EOF):
@@ -5086,6 +5093,83 @@ class Parser:
             message=f"expected expression, found `{tok.lexeme or tok.kind.value}`",
             span=tok.span,
         )
+
+
+# ============================================================================
+# Help on a failed parse: only adds hints to the error, never changes what parses
+# ============================================================================
+
+_C_TYPE_WORDS = frozenset({"int", "float", "double", "char", "long", "unsigned", "var", "auto"})
+_TOP_LEVEL_WORDS = {
+    "def": "functions are written `fn name(a: i64) -> i64 { ... }`",
+    "func": "functions are written `fn name(a: i64) -> i64 { ... }`",
+    "function": "functions are written `fn name(a: i64) -> i64 { ... }`",
+    "class": "there are no classes: declare the data with `struct` and write functions that take it",
+    "let": "top-level values are written `const NAME: i64 := 1`",
+    "var": "top-level values are written `const NAME: i64 := 1`",
+}
+
+
+def _syntax_hint(message: str, tokens: List[Token], idx: int) -> Optional[str]:
+    cur = tokens[idx]
+    prev = tokens[idx - 1] if idx > 0 else cur
+    before = tokens[idx - 2] if idx > 1 else prev
+    if message.startswith("expected top-level item"):
+        return _TOP_LEVEL_WORDS.get(cur.lexeme)
+    if message.startswith("expected `;` or `}`"):
+        if prev.lexeme in _C_TYPE_WORDS:
+            return "declare a variable with `x := value` or `x: i64 := value`"
+        if prev.lexeme == "elif":
+            return "write `else if`"
+    if message.startswith("expected expression") and cur.lexeme == prev.lexeme == "+":
+        return "there is no `++`: write `x += 1`"
+    if message.startswith("expected loop variable") and cur.kind == TokenKind.LPAREN:
+        return "loops are written `for i in 0..n { ... }`"
+    if message.startswith("expected `{`") and prev.kind == TokenKind.RPAREN and cur.lexeme.isidentifier():
+        return "a return type follows `->`"
+    if message.startswith("expected `}` or `,` after struct field") and cur.kind == TokenKind.SEMI:
+        return "separate struct fields with `,`"
+    if message.startswith("expected struct field name") and "loop" in (before.lexeme, prev.lexeme):
+        return "there is no `loop`: use `for i in a..b` or `while cond`"
+    return None
+
+
+def _suspect_open_brace(tokens: List[Token]) -> Optional[Token]:
+    """The first `{` that is never closed, or closed by a `}` indented unlike its own line."""
+    indent: Dict[int, int] = {}
+    for tok in tokens:
+        indent.setdefault(tok.span.start_line, tok.span.start_col)
+    open_braces: List[Token] = []
+    for tok in tokens:
+        if tok.kind == TokenKind.LBRACE:
+            open_braces.append(tok)
+        elif tok.kind == TokenKind.RBRACE and open_braces:
+            lb = open_braces.pop()
+            line = tok.span.start_line
+            if (
+                line != lb.span.start_line
+                and indent[line] == tok.span.start_col
+                and tok.span.start_col != indent[lb.span.start_line]
+            ):
+                return lb
+    return open_braces[-1] if open_braces else None
+
+
+def _with_syntax_help(err: ZcError, tokens: List[Token], idx: int) -> ZcError:
+    diag = err.primary
+    if diag.code != "E1005" or not tokens:
+        return err
+    changes: Dict[str, object] = {}
+    hint = _syntax_hint(diag.message, tokens, min(idx, len(tokens) - 1))
+    if hint is not None and diag.hint is None:
+        changes["hint"] = hint
+    if diag.message == "expected `}` to close block":
+        lb = _suspect_open_brace(tokens)
+        if lb is not None:
+            changes["related"] = (RelatedSpan(lb.span, "this block may be missing its `}`"),)
+    if not changes:
+        return err
+    return ZcError((replace(diag, **changes),) + err.diagnostics[1:], exit_code=err.exit_code)
 
 
 def parse_tokens(tokens: List[Token]) -> Program:
