@@ -302,8 +302,9 @@ static inline void zc_ai_u4_quantize_group_n(
     *out_scale = scale;
     *out_zero = min_v;
 
-    uint8_t qbuf[ZC_AI_U4_GROUP_SIZE];
-    for (uint32_t i = 0u; i < n; ++i) {
+    uint8_t qbuf[ZC_AI_U4_GROUP_SIZE] = {0};
+    /* Second bound is redundant (n is clamped above) but GCC 13 loses the clamp when it splits this function. */
+    for (uint32_t i = 0u; i < n && i < ZC_AI_U4_GROUP_SIZE; ++i) {
         float norm = (src[i] - min_v) * inv_scale;
         int32_t qi = (int32_t)(norm + 0.5f);
         if (qi < 0) {
@@ -313,10 +314,6 @@ static inline void zc_ai_u4_quantize_group_n(
         }
         qbuf[i] = (uint8_t)qi;
     }
-    for (uint32_t i = n; i < ZC_AI_U4_GROUP_SIZE; ++i) {
-        qbuf[i] = 0u;
-    }
-
     for (uint32_t j = 0u; j < ZC_AI_U4_BYTES_PER_GROUP; ++j) {
         dst_q4_16[j] = zc_ai_u4_pack_pair(qbuf[j], qbuf[j + ZC_AI_U4_BYTES_PER_GROUP]);
     }
