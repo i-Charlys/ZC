@@ -1,4 +1,4 @@
-// Three rules, one directory each. See zcfs.py.
+// One directory per rule. See zcfs.py.
 
 // errors/NAME: the lines whose status (fifth word) starts with 5.
 #[caps()]
@@ -17,12 +17,23 @@ pub fn errors(line: const u8[]) -> bool {
 // upper/NAME: the same bytes, letters in capitals.
 #[caps()]
 #[deterministic]
-pub fn upper(input: const u8[], out: u8[]) -> i64 {
+pub fn upper(c: u8) -> u8 {
+    if 'a' <= c and c <= 'z' { c - 32u8 } else { c }
+}
+
+// no_digits/NAME: the same text without its digits.
+#[caps()]
+#[deterministic]
+pub fn no_digits(input: const u8[], out: u8[]) -> i64 {
+    n := 0
     for i in 0..input.len {
         c := input[i]
-        out[i] = if 'a' <= c and c <= 'z' { c - 32u8 } else { c }
+        if c < '0' or c > '9' {
+            out[n] = c
+            n += 1
+        }
     }
-    input.len
+    n
 }
 
 // by_status/NAME: how many lines have each status.

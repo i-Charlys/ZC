@@ -11,7 +11,7 @@ fusermount3 -u /tmp/mnt
 ```
 
 `rules.zc` holds the rules; the signature of each says what it does (filter,
-count by key, rewrite). They must be `#[caps()]` and `#[deterministic]`.
+count by key, rewrite, byte by byte). They must be `#[caps()]` and `#[deterministic]`.
 
 An input is cut into blocks of whole lines at places chosen by the content. Each
 answer is kept under the block's SHA-256 and the hash of the compiled rules, so
@@ -25,22 +25,34 @@ tr use one, so the first read is not a comparison of equals.
 
 | | tool writes a file | zcfs |
 | :-- | --: | --: |
-| errors (filter), first read | 1860 ms | 1489 ms |
-| errors, after 20 bytes changed | 1884 ms | 114 ms |
-| count by status, first read | 2373 ms | 685 ms |
-| count by status, after 20 bytes changed | 2374 ms | 15 ms |
-| capitals (output as big as input), first read | 1285 ms | 1204 ms |
-| capitals, after 20 bytes changed | 1258 ms | 706 ms |
-| errors, after the file was rewritten with one line more | 1858 ms | 933 ms |
-| one 4 KiB page of a view already read | 2 ms | 2 ms |
-| reading again an unchanged result | 5 to 118 ms | 2 to 661 ms |
-| reading the input itself (FUSE alone) | 110 ms | 604 ms |
+| copying the input in | 643 ms | 3746 ms |
+| errors (filter), first read | 1860 ms | 130 ms |
+| errors, after 20 bytes changed | 1869 ms | 129 ms |
+| count by status, first read | 2398 ms | 89 ms |
+| count by status, after 20 bytes changed | 2379 ms | 18 ms |
+| capitals (a byte rule), one page never read | 1249 ms | 3 ms |
+| capitals, the whole of it | 1249 ms | 623 ms |
+| reading again an unchanged result | 2 to 123 ms | 2 to 339 ms |
+| reading the input itself (FUSE alone) | 107 ms | 590 ms |
 
-The cache held 1.3 GB, most of it the capitals copy.
+The work does not vanish: it is done while the file is written, which is why the
+copy takes 3 s longer and the first read is short. The reads after a change are
+timed once the daemon has done the write's work. The cache held 795 MB.
+
+Three things make limits of the first version useful:
+
+- **Same input, same pages.** Linux keeps a view's pages in its own cache, so
+  reading it again does not go through zcfs.
+- **Byte rules** (`fn(u8) -> u8`) keep the size, so nothing is computed until a
+  page is asked for, and nothing is stored.
+- **Answers during the write.** Every 8 MiB appended, and at close, the other
+  rules run on the blocks that arrived.
 
 ## Limits
 
-- The first `stat` or read of a view computes all of it: `stat` needs the size.
+- A file changed in the store, not through the mount, is computed in full at the
+  first `stat` or read of a view: `stat` needs the size.
+- Every rule runs on what is written, read or not.
 - Write through `in/`. A change made straight in `store/in` is noticed by the
   file's size and dates, which is not a proof.
 - A rule that traps (overflow, index out of range) ends the mount.

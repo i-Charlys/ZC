@@ -44,6 +44,7 @@ typedef struct Input {
     ino_t ino;
     int64_t dirty_lo, dirty_hi;   /* written through us since then */
     uint64_t version;
+    size_t fresh;                 /* first block no rule has answered yet */
 } Input;
 
 /* ---------------------------------------------------------------- counts */
@@ -89,6 +90,7 @@ static void table_add(Table *t, const char *key, uint32_t len, int64_t count) {
     t->slots[i].count += count;
 }
 
+
 static void table_free(Table *t) {
     for (size_t i = 0; i < t->cap; i++) free(t->slots[i].key);
     free(t->slots);
@@ -116,7 +118,11 @@ typedef struct View {
     Part *parts;      /* sorted by hash */
     size_t nparts;
     char *text;       /* COUNT: the answer */
+    uint64_t shown;   /* the state of the input when last opened */
 } View;
+
+/* Written so much at the end of a file, its blocks are answered at once. */
+#define EARLY (8 * 1024 * 1024)
 
 static const ZcfsRule *rules;
 static char store[PATH_MAX], identity[64];
@@ -245,6 +251,7 @@ static int refresh(Input *in) {
     }
     free(buf);
     close(fd);
+    if (keep < in->fresh) in->fresh = keep;
     free(in->blocks);
     in->blocks = blocks;
     in->count = count;
@@ -397,7 +404,8 @@ static void bound_cache(void) {
 }
 
 typedef struct {
-    const View *v;
+    const ZcfsRule *rule;
+    const Input *in;
     size_t next;
 } Job;
 
@@ -405,13 +413,32 @@ static void *worker(void *arg) {
     Job *job = arg;
     for (;;) {
         size_t i = __atomic_fetch_add(&job->next, 1, __ATOMIC_RELAXED);
-        if (i >= job->v->in->count) return NULL;
+        if (i >= job->in->count) return NULL;
         char path[PATH_MAX];
-        cache_path(path, job->v->rule, job->v->in->blocks[i].hash);
+        cache_path(path, job->rule, job->in->blocks[i].hash);
         if (access(path, F_OK) == 0) continue;
         size_t len;
-        free(compute(job->v->rule, job->v->in, &job->v->in->blocks[i], &len));
+        free(compute(job->rule, job->in, &job->in->blocks[i], &len));
     }
+}
+
+/* Answer the blocks from `from` on that the cache does not have, in parallel. */
+static void answer_all(const ZcfsRule *r, const Input *in, size_t from) {
+    Job job = {r, in, from};
+    pthread_t threads[THREADS];
+    int n = in->count - from < 2 ? 0 : THREADS;
+    for (int i = 0; i < n; i++) pthread_create(&threads[i], NULL, worker, &job);
+    if (!n) worker(&job);
+    for (int i = 0; i < n; i++) pthread_join(threads[i], NULL);
+}
+
+/* Do the rules' work on what has arrived, before anyone asks. */
+static void ahead(Input *in) {
+    if (refresh(in)) return;
+    for (const ZcfsRule *r = rules; r->name; r++)
+        if (r->kind != ZCFS_BYTE) answer_all(r, in, in->fresh);
+    in->fresh = in->count;
+    if (cache_bytes > cache_limit) bound_cache();
 }
 
 static int by_hash(const void *a, const void *b) { return memcmp(a, b, 32); }
@@ -464,10 +491,7 @@ static int build(View *v) {
     if (err) return err;
     if (v->version == v->in->version) return 0;
     const Input *in = v->in;
-    Job job = {v, 0};
-    pthread_t threads[THREADS];
-    for (int i = 0; i < THREADS; i++) pthread_create(&threads[i], NULL, worker, &job);
-    for (int i = 0; i < THREADS; i++) pthread_join(threads[i], NULL);
+    answer_all(v->rule, in, 0);
 
     if (v->rule->kind != ZCFS_COUNT) {
         v->ends = realloc(v->ends, (in->count + 1) * sizeof *v->ends);
@@ -598,7 +622,7 @@ static int view_open(const ZcfsRule *r, const char *name, View **out) {
         views = v;
     }
     *out = v;
-    return build(v);
+    return r->kind == ZCFS_BYTE ? 0 : build(v);
 }
 
 static int fs_getattr(const char *path, struct stat *st, struct fuse_file_info *fi) {
@@ -622,8 +646,8 @@ static int fs_getattr(const char *path, struct stat *st, struct fuse_file_info *
         View *v;
         int err = view_open(r, name, &v);
         if (err) return err;
-        st->st_size = v->size;
-        st->st_blocks = (v->size + 511) / 512;
+        if (r->kind != ZCFS_BYTE) st->st_size = v->size; /* else: the input's */
+        st->st_blocks = (st->st_size + 511) / 512;
         st->st_mode &= ~0222u; /* derived: read only, never more open than its input */
     }
     return 0;
@@ -661,8 +685,20 @@ static int fs_open(const char *path, struct fuse_file_info *fi) {
         if ((fi->flags & O_ACCMODE) != O_RDONLY) return -EACCES;
         View *v;
         int err = view_open(r, name, &v);
+        if (err) return err;
         fi->fh = (uint64_t)(uintptr_t)v;
-        return err;
+        /* Same input as last time: Linux may serve its own cached pages,
+         * without asking us. */
+        char back[PATH_MAX];
+        struct stat st;
+        in_path(back, name);
+        if (stat(back, &st)) return -errno;
+        int64_t state[6] = {st.st_ino, st.st_size, st.st_mtim.tv_sec, st.st_mtim.tv_nsec,
+                            st.st_ctim.tv_sec, st.st_ctim.tv_nsec};
+        uint64_t now = fnv(state, sizeof state) | 1;
+        fi->keep_cache = v->shown == now;
+        v->shown = now;
+        return 0;
     }
     char back[PATH_MAX];
     in_path(back, name);
@@ -692,6 +728,18 @@ static int fs_read(const char *path, char *buf, size_t size, off_t off, struct f
     if (split(path, &r, &name) != 2) return -EISDIR;
     if (r) {
         View *v = (View *)(uintptr_t)fi->fh;
+        if (r->kind == ZCFS_BYTE) {
+            char back[PATH_MAX];
+            in_path(back, name);
+            int fd = open(back, O_RDONLY);
+            if (fd < 0) return -errno;
+            uint8_t *raw = malloc(size ? size : 1);
+            int64_t n = read_full(fd, raw, (int64_t)size, off);
+            close(fd);
+            r->fn(raw, n, (uint8_t *)buf, n);
+            free(raw);
+            return (int)n;
+        }
         int err = build(v);
         return err ? err : (int)view_read(v, buf, (int64_t)size, off);
     }
@@ -709,6 +757,8 @@ static int fs_write(const char *path, const char *buf, size_t size, off_t off, s
     ssize_t n = pwrite((int)fi->fh, buf, size, off);
     if (n < 0) return -errno;
     touched(name, off < st.st_size ? off : st.st_size, off + n);
+    Input *in = input_get(name);
+    if (in->dirty_lo >= (in->size > 0 ? in->size : 0) && in->dirty_hi - in->dirty_lo >= EARLY) ahead(in);
     return (int)n;
 }
 
@@ -727,7 +777,11 @@ static int fs_truncate(const char *path, off_t size, struct fuse_file_info *fi) 
 static int fs_release(const char *path, struct fuse_file_info *fi) {
     const ZcfsRule *r;
     const char *name;
-    if (split(path, &r, &name) == 2 && !r) close((int)fi->fh);
+    if (split(path, &r, &name) == 2 && !r) {
+        close((int)fi->fh);
+        Input *in = input_get(name);
+        if (in->dirty_lo != INT64_MAX) ahead(in); /* written: get the answers ready */
+    }
     return 0;
 }
 

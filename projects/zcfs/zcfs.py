@@ -8,6 +8,8 @@ The signature of a rule says what it does:
   fn keep(line: const u8[]) -> bool              keep the lines it accepts
   fn key(line: const u8[]) -> const u8[]         count lines by key, 10 largest
   fn change(input: const u8[], out: u8[]) -> i64 rewrite whole lines
+  fn byte(c: u8) -> u8                           change each byte: same size,
+                                                 so only what is read is computed
 Every rule is `#[caps()]` and `#[deterministic]`: the compiler then checks that
 its answer depends on its arguments only, so it may be reused.
 """
@@ -29,6 +31,7 @@ KINDS = {
     ("const u8[]", "bool"): "FILTER",
     ("const u8[]", "const u8[]"): "COUNT",
     ("const u8[]", "u8[]", "i64"): "MAP",
+    ("u8", "u8"): "BYTE",
 }
 
 
@@ -76,7 +79,9 @@ def build(rules_zc: Path, build_dir: Path):
             sys.exit(f"zcfs: cannot find `{name}` in the compiled rules")
         types = [p.strip().split()[0] for p in proto.group(2).split(",")]
         arg = f"({types[0]}){{ .data = in, .len = (uint32_t)n }}"
-        if kind == "FILTER":
+        if kind == "BYTE":
+            body = f"(void)cap; for (int64_t i = 0; i < n; i++) out[i] = zc_fn_{name}(in[i]); return n;"
+        elif kind == "FILTER":
             body = f"(void)out; (void)cap; return zc_fn_{name}({arg}) ? 1 : 0;"
         elif kind == "COUNT":
             body = (f"{proto.group(1)} key = zc_fn_{name}({arg}); (void)cap;\n"

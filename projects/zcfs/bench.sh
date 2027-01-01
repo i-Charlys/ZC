@@ -20,6 +20,8 @@ t "cp through the mount" "cp $w/big.log $m/in/big.log"
 errors="awk '\$5 ~ /^5/' $p/big.log > $p/errors"
 upper="tr a-z A-Z < $p/big.log > $p/upper"
 status="awk 'NF>4 && length(\$5)>2 {c[substr(\$5,1,3)]++} END {for (k in c) print c[k], k}' $p/big.log | sort -k1,1nr -k2,2 | head > $p/status"
+echo "== one 4 KiB page of a view nobody has read"
+t "upper: zcfs" "dd if=$m/upper/big.log bs=4096 skip=100000 count=1 status=none"
 echo "== first read"
 for v in errors upper status; do eval cmd=\$$v; r=$v; [ $v = status ] && r=by_status
   t "$v: tool writes the file, then cat" "$cmd && cat $p/$v"

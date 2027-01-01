@@ -29,10 +29,11 @@ def expected(data):
         parts = l.split(b" ", 4)
         if len(parts) == 5 and len(parts[4]) >= 3: counts[parts[4][:3]] += 1
     top = sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:10]
-    return b"".join(err), data.upper(), b"".join(b"%d %s\n" % (c, k) for k, c in top)
+    count = b"".join(b"%d %s\n" % (c, k) for k, c in top)
+    return b"".join(err), data.upper(), count, data.translate(None, b"0123456789")
 
 def check(name, data, what):
-    for rule, want in zip(("errors", "upper", "by_status"), expected(data)):
+    for rule, want in zip(("errors", "upper", "by_status", "no_digits"), expected(data)):
         p = f"{mnt}/{rule}/{name}"
         size = os.stat(p).st_size
         got = open(p, "rb").read()
