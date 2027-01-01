@@ -99,6 +99,7 @@ from zclang.typecheck import (
     _WIRE_WRITE_BUILTINS,
 )
 from zclang.phase_parallel import wave_may_share_cores
+from zclang.prefetch import MIN_BYTES as PREFETCH_MIN_BYTES, CArray, Renderer, plan_loop
 from zclang.typesys import (
     PHASE_WAVE_MIN_GAIN_NS,
     BOOL_TY,
@@ -757,6 +758,7 @@ class _C11Codegen:
         emit_gpu: Optional[str] = None,
         gpu_bundles_sink: Optional[List[Any]] = None,
         dbsp_report: Optional[Any] = None,
+        prefetch: bool = True,
         phase_report: Optional[Any] = None,
         phase_times: bool = False,
         ram_budget_rep: Optional[Any] = None,
@@ -809,6 +811,7 @@ class _C11Codegen:
         self.uses_zc20_dbsp = bool(getattr(tc, "incremental_views", None))
         self.uses_zc20_phases = bool(getattr(tc, "phases", None))
         self._dbsp_report = dbsp_report
+        self._prefetch = prefetch
         self._phase_report = phase_report
         self._ram_budget_rep = ram_budget_rep
         if self.uses_zc20_dbsp and self._dbsp_report is None:
@@ -13000,8 +13003,13 @@ class _C11Codegen:
             elif checked or not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
+                pf_before, pf_body = self._prefetch_lines(stmt, c_var)
+                for line in pf_before:
+                    self._emit_line(line)
                 self._emit_line(f"for ({init}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
+                for line in pf_body:
+                    self._emit_line(line)
                 _body()
                 self._indent -= 1
                 self._emit_line("}")
@@ -13010,6 +13018,78 @@ class _C11Codegen:
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _prefetch_lines(self, stmt: ForStmt, c_var: str) -> Tuple[List[str], List[str]]:
+        """Ask for this loop's indirect reads a few rows ahead (see `prefetch.py`).
+
+        Returns the lines before the loop and the lines at the top of its body.
+        """
+        if not self._prefetch:
+            return [], []
+
+        def _array(name: str) -> Optional[Tuple[_VarBinding, Type]]:
+            vb = self._lookup_var(name)
+            if vb is None:
+                return None
+            if isinstance(vb.ty, SliceTy):
+                if vb.is_pointer_param or vb.unboxed_view_mode is not None:
+                    return None
+                return vb, vb.ty.elem
+            if isinstance(vb.ty, FixedArrayTy) and self._soa_struct_of(vb.ty) is None:
+                return vb, vb.ty.elem
+            return None
+
+        def _field(name: str, field: str) -> Optional[Type]:
+            found = _array(name)
+            if found is None or not isinstance(found[1], StructTy):
+                return None
+            sinfo = self.tc.structs.get(found[1].name)
+            if sinfo is None or sinfo.layout in ("packed", "bitpacked", "soa") or field not in sinfo.field_map:
+                return None
+            return sinfo.field_map[field].ty
+
+        def _scalar(name: str) -> bool:
+            vb = self._lookup_var(name)
+            return vb is not None and is_int_type(vb.ty)
+
+        def _c_array(name: str) -> CArray:
+            found = _array(name)
+            assert found is not None
+            vb, elem = found
+            if isinstance(vb.ty, SliceTy):
+                data, length = f"{vb.c_name}.data", f"(uint64_t){vb.c_name}.len"
+            else:
+                data = vb.c_name if vb.is_fixed_array_ptr else f"{vb.c_name}.data"
+                length = f"UINT64_C({vb.ty.size})"
+            return CArray(f"((const unsigned char *){data})", length, self._c_val_type(elem))
+
+        def _c_scalar(name: str) -> str:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            return f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
+
+        def _fits_in_cache(name: str) -> bool:
+            found = _array(name)
+            assert found is not None
+            vb, elem = found
+            if not isinstance(vb.ty, FixedArrayTy):
+                return False
+            return vb.ty.size * max(1, c_size_estimate(elem, self.tc.enums, self.tc.structs)) < PREFETCH_MIN_BYTES
+
+        plan = plan_loop(
+            stmt,
+            type_of=self.tc.type_of,
+            indexable=lambda n: n != stmt.var and _array(n) is not None,
+            scalar=_scalar,
+            consts={n: c.const_int for n, c in self.tc.consts.items() if c.const_int is not None},
+            fns={it.name: it for it in self.prog.items if isinstance(it, FnDef)},
+            array_field=_field,
+        )
+        plan = [a for a in plan if not _fits_in_cache(a.array)]
+        if not plan:
+            return [], []
+        renderer = Renderer(_c_array, _c_scalar, self._c_val_type, lambda _a, f: _mangle_ident(f), self._fresh_tmp)
+        return renderer.render(plan, c_var)
 
     def _try_emit_pairwise_i64_reduction(
         self,
@@ -22231,6 +22311,7 @@ def emit_c11(
     phase_report: Optional[Any] = None,
     phase_times: bool = False,
     ram_budget_rep: Optional[Any] = None,
+    prefetch: bool = True,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
     return _C11Codegen(
@@ -22253,6 +22334,7 @@ def emit_c11(
         phase_report=phase_report,
         phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
+        prefetch=prefetch,
     ).generate()
 
 

@@ -569,6 +569,19 @@ s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // deterministic associati
 | Integer unordered (commutative monoid) | Associative + commutative + identity | Arbitrary worker completion order | Bit-exact only if no intermediate overflow traps or operator is explicitly wrapping/bitwise |
 | Floating-point (`f32` / `f64`) | Non-associative IEEE 754 | Fixed canonical pairwise tree (or sequential) | Reproducible across runs with the same tile/tree shape; never assumed associative under `E5102` |
 
+### Indirect reads are asked for ahead of time
+
+In `acc = f(acc ^ tab[idx[i]])` each row waits on RAM, and `tab[idx[i]]` is only requested once the row before has finished computing. The compiler requests it 16 rows earlier, so the wait overlaps the work (`zclang/prefetch.py`). This is a hint: results, traps and row order are unchanged.
+
+It applies to a `for` or `par for` loop over `a..b` when all of these hold:
+
+- the index can be computed ahead: from the loop variable, integer values the loop does not change, reads of slices or arrays it does not write, and arithmetic (including a helper made only of arithmetic, such as a hash);
+- the index is not simply `a*i + b`, which the processor already follows;
+- a row is slow to finish: its reads form a chain (`big[mid[idx[i]]]`), or it has a nested loop or calls a function that loops;
+- at run time, the table read is larger than 4 MiB (`-DZC_PF_MIN_BYTES=...` to change it).
+
+It does not apply when the next index depends on the row before (`j = next[j]`), nor to `while` loops or table scans. Turn it off with `--no-prefetch`; measure with `python3 benchmarks/prefetch_bench.py`.
+
 ---
 
 ## 11. Relational Tables, Incremental Views & Phases
@@ -641,7 +654,7 @@ pub phase Physics
 | `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
 | `zc lsp` / `--diag=human\|ai\|json\|sarif` | Language Server Protocol & structured diagnostics |
 
-Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
+Common compiler flags: `--emit-c <path>`, `--emit-lib`, `--emit-header <path>`, `--emit-gpu=wgsl|msl|opencl|all`, `--stats`, `--dump-fusion`, `--dump-dbsp`, `--dump-phases`, `--no-prefetch`, `--phase-times`, `--critical-path [--durations <json>] [--cores <n>]`, `--critical-svg <path>`, `--ram-budget <bytes>`, `--tiny`, `--cc auto|gcc|clang|zig|ccomp`, `--backend c11|compcert`, `--target <triple>`, `-g`, `--strict-syntax`.
 
 ---
 
