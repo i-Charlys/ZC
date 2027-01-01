@@ -102,13 +102,25 @@ mesure. Sur la VM (x86 AVX-512, 4 cœurs), ms, même empreinte partout :
 - En ZC, la version réécrite restait sur un élément à la fois. Le compilateur
   prévient maintenant gcc quand les tours d'une boucle sont indépendants. En C
   il faut l'écrire à la main (`#pragma GCC ivdep`).
-- Parts égales et paquets à la demande font le même temps ici (4 cœurs
-  identiques). Sur le M1, qui a 4 cœurs lents et 4 rapides, c'est à mesurer.
-- Sur le M1, le fil de la carte graphique a mesuré la version simple en ZC :
-  149 ms sur 8 cœurs (parts égales), 23,7 ms sur la carte. Les versions
-  ci-dessus n'y ont pas encore tourné : le rapport de 6 entre carte et
-  processeur vaut pour le code simple seulement. Du C avec Vulkan écrit à la
-  main ferait au moins aussi bien que ZC sur la carte.
+
+Sur le Mac mini M1 (4 cœurs rapides, 4 lents, 8 fils, médianes de 9, deux
+passes concordantes sauf mention, rustc 1.95.0, gcc 15.2.1, Go 1.27.5), ms :
+
+| | C | Rust | Go | ZC |
+|---|---:|---:|---:|---:|
+| simple, parts égales | 147 | 152 | 564 | 147 |
+| simple, paquets à la demande | 120 | 125 | 492 | 120 |
+| par voies, parts égales | 46 | 57 | 158 | 47 |
+| par voies, paquets à la demande | 27 | 34 à 38 | 130 | 30 |
+
+- ZC est 11 % derrière le C écrit par voies (30 contre 27 ms), et à égalité en
+  code simple. Sur les 4 cœurs rapides seuls : 36,5 contre 34,6.
+- La carte graphique du M1 fait le même calcul en 23,7 ms (ZC, mesure du fil
+  de la carte) : 1,25 fois mieux que ZC par voies, et non 6 fois comme face au
+  code simple en parts égales (149 ms). Du C avec Vulkan écrit à la main ferait
+  au moins aussi bien que ZC sur la carte.
+- Reste à prendre : que le compilateur fasse ce regroupement par voies depuis le
+  code simple (120 ms vers 30). gcc et rustc ne le font pas sur ce programme.
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 
