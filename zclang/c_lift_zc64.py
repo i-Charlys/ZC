@@ -19,6 +19,7 @@ from dataclasses import dataclass, fields, is_dataclass
 import re
 from typing import Dict, List, Optional, Set, Tuple
 
+from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_ast import (
     CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
@@ -650,7 +651,9 @@ class _Fn:
             self.scope[p.name] = ty
             params.append(f"{'mut ' if p.name in assigned else ''}{_ident(p.name)}: {ty.zc()}")
         ret = "" if self.ret.base == "void" and not self.ret.ptr else f" -> {self.ret.zc()}"
-        vis = "" if fn.is_static else 'pub extern "C" '
+        vis = 'pub extern "C" ' if self.tr.emits_symbol(fn) else ""
+        if fn.link_section:
+            self.emit(f'#[link_section(section = "{fn.link_section}")]')
         self.emit(f"{vis}fn {_ident(fn.name)}({', '.join(params)}){ret} {{")
         self.depth += 1
         self.emit("raw {")
@@ -661,9 +664,18 @@ class _Fn:
         return self.out
 
 
+# Attributes that change what the linker or loader does with a function.
+_LINKAGE_ATTR_RE = re.compile(
+    r"__attribute(?:__)?\s*\(\s*\(\s*(?:__)?(weak|weakref|alias|ifunc|constructor|destructor|naked|visibility)\b"
+)
+_USED_ATTR_RE = re.compile(r"__attribute(?:__)?\s*\(\s*\([^;{]*?\b(?:__)?used(?:__)?\b")
+
+
 class Translator:
-    def __init__(self, unit: CLiftUnit) -> None:
+    def __init__(self, unit: CLiftUnit, source: str = "") -> None:
         self.unit = unit
+        self.source_lines = source.splitlines()
+        self.directives = _extract_kernel_directives(source)[1]
         self.defined = {f.name: f for f in unit.functions if f.body is not None}
         self.structs = {s.name: s for s in unit.structs if not s.is_forward and s.name}
         self.used_structs: Dict[str, Dict[str, Ty]] = {}
@@ -688,8 +700,18 @@ class Translator:
             self.used_structs[name] = out
         return self.used_structs[name]
 
+    def check_linkage(self, fn) -> None:
+        """Fail on a linkage attribute that the ZC output would silently lose."""
+        match = _LINKAGE_ATTR_RE.search(self.header_of(fn.span))
+        if match:
+            raise ZC64Error(f"attribute `{match.group(1)}` on `{fn.name}` is not supported yet")
+
     def exported(self) -> List[str]:
         """Symbols the C source passed to `EXPORT_SYMBOL*`."""
+        return self.addressable()
+
+    def addressable(self) -> List[str]:
+        """Functions named by `__ADDRESSABLE`, which is what `EXPORT_SYMBOL` expands to."""
         names: List[str] = []
         for g in self.unit.globals:
             if g.name.startswith("__UNIQUE_ID___addressable_"):
@@ -698,16 +720,61 @@ class Translator:
                         names.append(node.name)
         return names
 
+    def header_of(self, span) -> str:
+        """Source text of a definition up to its body, for attributes the AST drops."""
+        first = max(0, span.line - 3)
+        header = "\n".join(self.source_lines[first : span.line + 3]).split("{", 1)[0]
+        return header.split(";")[-1]
+
+    def emits_symbol(self, fn) -> bool:
+        """False for `static`, and for GNU89 `extern inline` which never makes one."""
+        if fn.is_static:
+            return False
+        return not (fn.is_extern and fn.is_inline and "gnu_inline" in self.header_of(fn.span))
+
+    def live_functions(self) -> Set[str]:
+        """Functions the object file needs: external ones and what they reach."""
+        todo = [
+            name for name, f in self.defined.items()
+            if self.emits_symbol(f) or _USED_ATTR_RE.search(self.header_of(f.span))
+        ]
+        todo += self.addressable()
+        live: Set[str] = set()
+        while todo:
+            name = todo.pop()
+            if name not in live:
+                live.add(name)
+                todo += [
+                    n.name for n in _walk(self.defined[name].body)
+                    if isinstance(n, CIdent) and n.name in self.defined
+                ]
+        return live
+
+    def check_module_level(self) -> None:
+        """Only functions are translated: fail on anything else the object would lose."""
+        for g in self.unit.globals:
+            if g.name.startswith("__UNIQUE_ID___addressable_") or g.is_register or g.asm_reg:
+                continue  # export marker, or a name for a CPU register: no storage
+            defined = g.init is not None or not g.is_extern
+            if defined and (not g.is_static or g.link_section):
+                raise ZC64Error(f"global variable `{g.name}` is not supported yet")
+        if any(".initcall" in line for line in self.source_lines):
+            raise ZC64Error("initcalls are not supported yet")
+
     def translate(self) -> str:
         bodies: List[str] = []
+        self.check_module_level()
+        live = self.live_functions()
         for fn in self.unit.functions:
-            if fn.body is not None:
+            if fn.body is not None and fn.name in live:
+                self.check_linkage(fn)
                 bodies.extend(_Fn(self, fn).translate())
                 bodies.append("")
         head = [
             "// Generated by zclang.c_lift_zc64 from C (--abi=native64).",
             "// Faithful translation: same symbols and ABI, bodies are `raw` like the C they come from.",
         ]
+        head += [f"// {macro}({args})" for macro, args in self.directives]
         head += [f"// export: {name}" for name in self.exported()]
         head.append("")
         for name, struct_fields in self.used_structs.items():
@@ -722,5 +789,5 @@ class Translator:
         return "\n".join(head + bodies).rstrip() + "\n"
 
 
-def translate_unit(unit: CLiftUnit) -> str:
-    return Translator(unit).translate()
+def translate_unit(unit: CLiftUnit, *, source: str = "") -> str:
+    return Translator(unit, source).translate()

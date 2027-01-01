@@ -135,6 +135,46 @@ class TestNative64Zc(unittest.TestCase):
         for name in ("do_cmp", "swap_bytes", "isort"):
             self.assertIn(f"fn {name}(", zc)
 
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_exported_symbol_keeps_its_section(self) -> None:
+        src = '__attribute__((section(".text.fast"))) unsigned long id(unsigned long x) { return x; }\n'
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(src), source=src), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            build = subprocess.run(
+                [CC, "-std=gnu11", "-O2", "-S", f"-I{REPO_ROOT / 'csrc'}", "-o", "-", str(work / "m.c")],
+                capture_output=True, text=True, timeout=120, check=True,
+            )
+        public = build.stdout.split("\nid:", 1)[0]
+        self.assertIn(".text.fast", public.rsplit(".globl", 1)[0].rsplit(".size", 1)[-1])
+
+    def test_linkage_attribute_is_not_dropped(self) -> None:
+        src = "void __attribute__((weak)) f(void) { }\n"
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(src), source=src)
+
+    def test_unreachable_header_function_is_not_translated(self) -> None:
+        src = (
+            "static inline void never(void) { __asm__(\"nop\"); }\n"
+            "static int helper(int x) { return x; }\n"
+            "int api(int x) { return helper(x); }\n"
+        )
+        zc = translate_unit(parse_c_source(src), source=src)
+        self.assertNotIn("never", zc)
+        self.assertIn("fn helper(", zc)
+
+    def test_gnu_extern_inline_makes_no_symbol(self) -> None:
+        src = (
+            "extern inline __attribute__((__gnu_inline__)) int never(void) { return 1; }\n"
+            "int api(void) { return 2; }\n"
+        )
+        self.assertNotIn("never", translate_unit(parse_c_source(src), source=src))
+
+    def test_global_definition_is_not_dropped(self) -> None:
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source("const unsigned char table[2] = { 1, 2 };"))
+
     def test_unsupported_construct_fails_loudly(self) -> None:
         with self.assertRaises(ZC64Error):
             translate_unit(parse_c_source("int g; int f(void) { return g; }"))

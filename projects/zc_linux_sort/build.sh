@@ -25,7 +25,8 @@ cp "$work/sort_zc_gen.c" "$zc_root/projects/zc_linux_sort/zclang_rt.h" "$linux/l
 	echo '#define uint64_t unsigned long'
 	echo '#define int64_t long'
 	echo '#include "sort_zc_gen.c"'
-	sed -n 's|^// export: \(.*\)|EXPORT_SYMBOL(\1);|p' "$work/sort.zc"
+	# From the original, so that EXPORT_SYMBOL_GPL stays GPL.
+	grep '^EXPORT_SYMBOL' "$linux/lib/sort.c.orig"
 } > "$linux/lib/sort.c"
 echo "ZC source: $work/sort.zc"
 echo "installed: $linux/lib/sort.c (original in lib/sort.c.orig)"

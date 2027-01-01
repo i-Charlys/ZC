@@ -168,8 +168,8 @@ NOKPROBE_SYMBOL(bsearch);
         zc_out = lift_c_flat_source(src, abi="native64")
         self.assertNotIn("ZcMmuArena", zc_out)
         self.assertNotIn("_m:", zc_out)
-        self.assertIn("pub fn bsearch(", zc_out)
-        self.assertIn('#[link_section(".text.fast")]', zc_out)
+        self.assertIn('pub extern "C" fn bsearch(', zc_out)
+        self.assertIn('#[link_section(section = ".text.fast")]', zc_out)
         self.assertIn("EXPORT_SYMBOL(bsearch)", zc_out)
         self.assertIn("NOKPROBE_SYMBOL(bsearch)", zc_out)
         self.assertIn("*u8", zc_out)
@@ -691,7 +691,7 @@ int clamp_pos(int x, int hi) {
 }
 """
         zc_out = lift_c_native64_source(src, emit="zc", prune=True)
-        self.assertIn("pub fn clamp_pos(", zc_out)
+        self.assertIn('pub extern "C" fn clamp_pos(', zc_out)
         self.assertIn("return 0", zc_out)
         self.assertNotIn("// return", zc_out)
         self.assertNotIn("// if", zc_out)

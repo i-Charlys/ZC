@@ -4380,7 +4380,14 @@ class _C11Codegen:
                     else:
                         fwd_args.append(pname)
             p_str = ", ".join(c_params) if c_params else "void"
-            lines.append(f"ZC_LIB_EXPORT {ret_pub} {item.name}({p_str}) {{")
+            # The public symbol is the one callers jump to: it needs the section too.
+            wrap_sec = self._get_link_section_attr(item.attrs)
+            sec_kw = (
+                f"ZC_LINK_SECTION({_c_string_literal(wrap_sec)}) "
+                if (wrap_sec is not None and self.backend != "compcert")
+                else ""
+            )
+            lines.append(f"ZC_LIB_EXPORT {sec_kw}{ret_pub} {item.name}({p_str}) {{")
             if fn_needs_env:
                 lines.append("    ZcRtEnv zc_env;")
                 lines.append("    zc_rt_tls_enter(&zc_env);")

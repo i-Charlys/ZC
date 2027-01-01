@@ -86,7 +86,6 @@ from zclang.c_lift_flat import (
     prune_dead_static_inlines_with_stats,
 )
 from zclang.c_lift_parser import parse_c_file, parse_c_source
-from zclang.c_lift_zc64 import translate_unit
 
 _DIRECTIVE_RE = re.compile(
     r"\b(EXPORT_SYMBOL_NS_GPL|EXPORT_SYMBOL_NS|EXPORT_SYMBOL_GPL|EXPORT_SYMBOL|NOKPROBE_SYMBOL)\s*\(\s*([^)]*?)\s*\)\s*;"
@@ -1475,7 +1474,9 @@ def emit_native64_c(unit: CLiftUnit, *, source: str = "") -> str:
 
 def emit_native64_zc(unit: CLiftUnit, *, source: str = "") -> str:
     """Emit compilable ZC with the same C ABI (see `zclang.c_lift_zc64`)."""
-    return translate_unit(unit)
+    from zclang.c_lift_zc64 import translate_unit  # it imports from this module
+
+    return translate_unit(unit, source=source)
 
 
 def lift_c_native64_unit(
