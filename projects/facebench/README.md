@@ -207,10 +207,11 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
 
 ### Les défaites, de la pire à la moins grave
 
-1. Compilation : 1,8 à 2,0 s, contre 0,1 à 0,5 s en C et Rust. Le compilateur
-   est écrit en Python (environ 0,85 s) et gcc relit 7 800 lignes de C produit
-   (environ 1 s). La corriger demande un compilateur écrit dans un langage
-   compilé.
+1. Compilation : 1,6 à 1,8 s (2,0 s auparavant), contre 0,1 à 0,5 s en C et
+   Rust. Le début du C produit (le runtime) est maintenant compilé d'avance une
+   fois pour gcc, ce qui retire 0,25 s. Restent environ 0,9 s de ZC lui-même,
+   écrit en Python, et 0,9 s de gcc sur 7 800 lignes de C produit, dont le tri
+   et l'analyseur JSON de la bibliothèque, recompilés à chaque fois.
 2. Programmes refusés (les trois ci-dessus).
 3. Sans `--march native` : la somme de produits prend 89 ms contre 45 en C.
 4. Table d'un million de lignes : corrigée sur une autre branche, pas fusionnée.

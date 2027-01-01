@@ -1827,6 +1827,66 @@ def _strip_linker_only_flags(flags: Sequence[str]) -> List[str]:
     return out
 
 
+def _precompiled_prologue(
+    c_code: str,
+    *,
+    csrc_dir: Path,
+    cc_kind: str,
+    cc_prefix: Sequence[str],
+    compile_flags: Sequence[str],
+) -> Optional[str]:
+    """Header to `-include` so gcc reads the generated prologue and the runtime already
+    parsed, or None. It is built once per prologue, runtime, flags and compiler."""
+    if cc_kind != "gcc" or not cc_prefix or os.environ.get("ZC_NO_PCH"):
+        return None
+    marker = '#include "zclang_rt.h"\n'
+    end = c_code.find(marker)
+    cache_root = _resolve_rt_cache_dir()
+    if end < 0 or cache_root is None:
+        return None
+    prologue = c_code[: end + len(marker)].encode("utf-8")
+    flags = _strip_linker_only_flags(compile_flags)
+
+    h = hashlib.sha256()
+    h.update(b"zc-pch-v1\0" + prologue)
+    for tok in [*cc_prefix, *flags]:
+        h.update(str(tok).encode("utf-8") + b"\0")
+    try:
+        st = Path(cc_prefix[0]).stat()
+        h.update(f"{st.st_size}:{st.st_mtime_ns}\0".encode("utf-8"))
+    except OSError:
+        return None
+    probe = csrc_dir / "zclang_rt.h"
+    for h_path, h_bytes in _collect_rt_header_deps(probe, probe.read_bytes(), [csrc_dir]):
+        h.update(b"\0H:" + h_path.encode("utf-8") + b"\0" + h_bytes)
+    h.update(probe.read_bytes())
+
+    folder = cache_root / f"pch_{h.hexdigest()[:24]}"
+    header = folder / "zc_prologue.h"
+    built = folder / "zc_prologue.h.gch"
+    if built.is_file():
+        return str(header)
+    tag = f"{os.getpid()}_{threading.get_ident()}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp_header = folder / f".{tag}.h"
+        tmp_header.write_bytes(prologue)
+        os.replace(tmp_header, header)
+        tmp_built = folder / f".{tag}.gch"
+        proc = subprocess.run(
+            [*cc_prefix, *flags, "-x", "c-header", str(header), "-o", str(tmp_built)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if proc.returncode != 0:
+            tmp_built.unlink(missing_ok=True)
+            return None  # the ordinary compilation reports what is wrong
+        os.replace(tmp_built, built)
+    except OSError:
+        return None
+    return str(header)
+
+
 def _get_or_compile_cached_rt_obj(
     src_path: Path,
     *,
@@ -2639,6 +2699,17 @@ def compile_source(
                 csrc_dir=csrc_dir,
                 resolve_in_path=True,
             )
+            # `-include` would reach every C file: only when ours is the only one
+            if not emit_lib and not any(str(x).lower().endswith(".c") for x in src_and_objs):
+                prologue = _precompiled_prologue(
+                    c_code,
+                    csrc_dir=csrc_dir,
+                    cc_kind=cc_kind,
+                    cc_prefix=cc_prefix,
+                    compile_flags=compile_flags,
+                )
+                if prologue is not None and full_cmd[: len(cc_prefix)] == list(cc_prefix):
+                    full_cmd[len(cc_prefix) : len(cc_prefix)] = ["-include", prologue]
 
             proc = subprocess.run(
                 full_cmd,
