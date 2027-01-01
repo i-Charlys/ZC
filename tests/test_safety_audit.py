@@ -186,6 +186,23 @@ fn main() -> i32 {
 }
 """)
 
+    def test_condition_assignment_is_not_proved_away(self) -> None:
+        code = """
+fn sneaky() -> i64
+    ensures(result == 0i64)
+{
+    x := 0i64
+    if (x = 99i64; true) {
+    }
+    x
+}
+fn main() -> i32 { i32(sneaky()) }
+"""
+        res = zc(code, "--contracts=strict", "--run")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("E5205", res.stderr)
+        self.traps(code, "ensures")
+
 
 if __name__ == "__main__":
     unittest.main()

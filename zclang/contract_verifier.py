@@ -1991,6 +1991,7 @@ class _ContractVerifier:
         self.errors = ErrorCollector(max_errors=50)
         self._havoc_id = 0
         self._fn_path_truncated: bool = False
+        self._fn_cond_writes: bool = False
         self._fn_var_types: Dict[str, Type] = {}
         self._fn_addr_taken_vars: Set[str] = set()
         self._total_components_count: int = 0
@@ -2216,6 +2217,12 @@ class _ContractVerifier:
         components_count: int = 1,
         pruned_constraints: int = 0,
     ) -> None:
+        # The path walk does not run `if (x = e; c)`: neither a proof nor a counterexample holds.
+        if status in (TIER_PROVED, TIER_VIOLATED) and self._fn_cond_writes:
+            status = TIER_RUNTIME
+            certs = []
+            cex = None
+            reason = "cond_init_not_modelled"
         # Soundness guard (Fix 3): NEVER emit PROVED_FARKAS when any path was truncated!
         if status == TIER_PROVED and self._fn_path_truncated:
             status = TIER_RUNTIME
@@ -2417,6 +2424,10 @@ class _ContractVerifier:
         self._fn_addr_taken_vars = set()
         declared = [p.name for p in fdef.params] + _declared_names(fdef.body)
         self._shadowed = {n for n in declared if declared.count(n) > 1}
+        self._fn_cond_writes = any(
+            isinstance(n, CondInit) and (n.kind == "assign" or n.name in self._shadowed)
+            for n in _walk_nodes(fdef.body)
+        )
         self._stmt_exprs = []
         self._call_writes = {}
 
@@ -3087,7 +3098,7 @@ class _ContractVerifier:
                             poly_env=call_poly_env,
                             quad_premises=st.quad_premises,
                         )
-                        if status != TIER_PROVED or self._fn_path_truncated:
+                        if status != TIER_PROVED or self._fn_path_truncated or self._fn_cond_writes:
                             # Ensure callee retains its C11 runtime `requires` guard!
                             self.proved_expr_ids.discard(id(req))
                             self.runtime_expr_ids.add(id(req))
