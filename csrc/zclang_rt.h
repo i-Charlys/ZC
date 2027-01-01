@@ -1655,6 +1655,31 @@ typedef struct {
     bool    ok;
 } ZcRtIdxRange;
 
+/* The steps `for k in start..end { if s[p..] == pat { break } p++ }` takes, or
+ * -1 when the search could leave `s` and the loop itself must say where.
+ * Inlined so that `m` is a constant: a short pattern is then one comparison per
+ * position, cheaper than a call to `memchr` for a hit that is a few bytes away. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p, int64_t start, int64_t end,
+                                       const uint8_t *pat, uint64_t m) {
+    if (start >= end)
+        return 0;
+    uint64_t n = (uint64_t)end - (uint64_t)start;
+    if (n > len || (uint64_t)p > len - n || m - 1u > len - n - (uint64_t)p)
+        return -1;
+    const uint8_t *base = s + p;
+    if (m == 1u) {
+        const uint8_t *hit = (const uint8_t *)memchr(base, pat[0], (size_t)n);
+        return hit == NULL ? (int64_t)n : (int64_t)(hit - base);
+    }
+    uint64_t k = 0;
+    while (k < n && memcmp(base + k, pat, (size_t)m) != 0)
+        k++;
+    return (int64_t)k;
+}
+
 static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 /* A recursion that follows indices stored in a slice nests at most once per element:
