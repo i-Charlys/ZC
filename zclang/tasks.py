@@ -20,8 +20,10 @@ Nothing else changes: the generated code is ordinary ZC and is checked as such.
 Waits are `task_sleep(ms)` and `task_readable(fd)`, written in the task itself.
 
 A task may instead receive values, with `task_recv()`. It is then accepted only
-when it can run with no row at all: each value is added where the total would
-have gone, as soon as it arrives, and the only wall left is the end.
+when it can run with no row at all: each value is counted where the total would
+have gone, as soon as it arrives, and the only wall left is the end. Sums,
+counts, `max`, `min`, filters on the value, direct additions into a table by a
+key taken from the value, and a second stage using the same operation qualify.
 
     for _ in 0..n {                   blink_send(id, value) adds the value
         v: i64 := task_recv()    =>   straight into `Out.One.total`;
@@ -516,81 +518,248 @@ def _put(node: Any, values: Dict[str, Any]) -> Any:
     return node
 
 
+def _same(a: Any, b: Any) -> bool:
+    """The same expression, wherever it was written."""
+    if type(a) is not type(b):
+        return False
+    if isinstance(a, (list, tuple)):
+        return len(a) == len(b) and all(map(_same, a, b))
+    if is_dataclass(a) and not isinstance(a, SourceSpan):
+        return all(_same(getattr(a, f.name), getattr(b, f.name)) for f in fields(a) if f.name != "span")
+    return a == b
+
+
+def _stmts(block: Block) -> List[Any]:
+    tail = block.tail_expr
+    return [*block.stmts, *((ExprStmt(expr=tail, span=tail.span),) if tail is not None else ())]
+
+
+def _literal(expr: Any) -> Optional[int]:
+    if isinstance(expr, LitExpr) and expr.kind == "int":
+        return expr.value
+    if isinstance(expr, UnaryExpr) and expr.op == "-":
+        value = _literal(expr.operand)
+        return None if value is None else -value
+    return None
+
+
+def _fold(st: Any, is_place: Any) -> Optional[Tuple[str, Any, Any]]:
+    """`st` as `place = place OP value` with OP in +, max, min: (op, place, value)."""
+    if isinstance(st, AssignStmt) and is_place(st.target):
+        if st.op == "+":
+            return "+", st.target, st.value
+        v = st.value
+        if (st.op is None and isinstance(v, CallExpr) and getattr(v.callee, "name", None) in ("max", "min")
+                and len(v.args) == 2):
+            for place, other in (v.args, v.args[::-1]):
+                if _same(place, st.target):
+                    return v.callee.name, st.target, other
+        return None
+    # `if value > place { place = value }` and its mirror images
+    if isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
+        node = st.expr
+        cond, body = node.cond, _stmts(node.then_block)
+        if node.else_branch is None and not node.cond_inits and isinstance(cond, BinExpr) \
+                and cond.op in ("<", "<=", ">", ">=") and len(body) == 1:
+            set_ = body[0]
+            if isinstance(set_, AssignStmt) and set_.op is None and is_place(set_.target):
+                bigger = cond.op in (">", ">=")
+                if _same(cond.left, set_.value) and _same(cond.right, set_.target):
+                    return "max" if bigger else "min", set_.target, set_.value
+                if _same(cond.left, set_.target) and _same(cond.right, set_.value):
+                    return "min" if bigger else "max", set_.target, set_.value
+    return None
+
+
+def _apply(op: str, place: Any, value: Any, span: SourceSpan) -> AssignStmt:
+    if op == "+":
+        return AssignStmt(target=place, value=value, op="+", span=span)
+    call = CallExpr(callee=IdentExpr(name=op, span=span), args=(place, value), span=span)
+    return AssignStmt(target=place, value=call, span=span)
+
+
+class _Output:
+    """One place a total ends up: a column, or (second stage) another task."""
+
+    def __init__(self, total: str, op: str, loop: ForEachStmt, place: Any) -> None:
+        self.total, self.op, self.loop, self.place = total, op, loop, place
+
+    def statement(self, value: Any, key: Dict[str, Any]) -> ForEachStmt:
+        """`for x in T.S { x.column[..] OP= value }`, with the address replaced."""
+        place = self.place
+        if isinstance(place, IndexExpr):
+            place = replace(place, index=_put(place.index, key))
+        new = _apply(self.op, place, value, self.loop.span)
+        return replace(self.loop, body=replace(self.loop.body, stmts=(new,), tail_expr=None))
+
+    def where(self) -> str:
+        return f"{self.loop.iterable.target.name}.{self.loop.iterable.field}"
+
+
+def _row_place(st: ForEachStmt) -> Any:
+    def is_place(target: Any) -> bool:
+        if isinstance(target, IndexExpr):
+            target = target.target
+        return isinstance(target, FieldExpr) and getattr(target.target, "name", None) == st.var
+
+    return is_place
+
+
 class _Received:
     """The shape of a task that can be replaced by deltas, or the reason it cannot."""
 
-    def __init__(self, fn: FnDef) -> None:
+    def __init__(self, fn: FnDef, senders: Tuple[str, ...] = ()) -> None:
         if not fn.params or getattr(fn.params[0].type_expr, "name", None) != "i64":
             raise _fail("a receiving `#[task]` takes its address first: `(id: i64, ...)`", fn.span)
         self.fn = fn
         self.address = fn.params[0].name
         params = tuple(p.name for p in fn.params)
-        stmts = list(fn.body.stmts)
-        if fn.body.tail_expr is not None:
-            stmts.append(ExprStmt(expr=fn.body.tail_expr, span=fn.body.tail_expr.span))
-        totals: List[str] = []
+        stmts = _stmts(fn.body)
+        self.inits: Dict[str, int] = {}
         while stmts and isinstance(stmts[0], LetStmt):
             st = stmts.pop(0)
+            value = _literal(st.init)
             if not (isinstance(st.bind, IdentBind) and getattr(st.type_expr, "name", None) == "i64"
-                    and isinstance(st.init, LitExpr) and st.init.value == 0):
-                raise _fail("wall: a total must start as `name: i64 := 0`", st.span)
-            totals.append(st.bind.name)
+                    and value is not None):
+                raise _fail("wall: a total must start as `name: i64 := number`", st.span)
+            self.inits[st.bind.name] = value
         if not stmts or not isinstance(stmts[0], ForStmt):
-            raise _fail("wall: a receiving task is its totals, one `for` that receives, then the additions", fn.span)
+            raise _fail("wall: a receiving task is its totals, one `for` that receives, then the totals' use", fn.span)
         loop = stmts.pop(0)
-        if not (isinstance(loop.start, LitExpr) and loop.start.value == 0 and not loop.inclusive):
+        if not (_literal(loop.start) == 0 and not loop.inclusive):
             raise _fail("wall: write the receiving loop as `for _ in 0..n`", loop.span)
         self.count = _pure(loop.end, params, "wall: the number of values must come from the parameters")
-        body = list(loop.body.stmts)
-        if loop.body.tail_expr is not None:
-            body.append(ExprStmt(expr=loop.body.tail_expr, span=loop.body.tail_expr.span))
+        body = _stmts(loop.body)
         first = body.pop(0) if body else None
         if not (isinstance(first, LetStmt) and isinstance(first.bind, IdentBind)
                 and getattr(first.type_expr, "name", None) == "i64" and isinstance(first.init, CallExpr)
                 and getattr(first.init.callee, "name", None) == "task_recv" and not first.init.args):
             raise _fail("wall: the loop must start with `v: i64 := task_recv()`", loop.span)
         self.value = first.bind.name
-        adds: Dict[str, Any] = {}
-        for st in body:
-            if not (isinstance(st, AssignStmt) and st.op == "+" and isinstance(st.target, IdentExpr)
-                    and st.target.name in totals and st.target.name not in adds):
-                raise _fail(
-                    "wall: something other than `total += ...` happens to a value, so it cannot be "
-                    "counted in any order", st.span,
-                )
-            adds[st.target.name] = _pure(
-                st.value, (self.value, self.address),
-                "wall: what is added must come from the value and the address alone",
-            )
-        # (the `for x in Table.State { x.column += total }` that follow)
-        self.outputs: List[Tuple[ForEachStmt, AssignStmt, str]] = []
+        self.ops: Dict[str, str] = {}  # total -> the one operation that fills it
+        # Per value: (conditions, total or None, op, value, the `for` of a direct update)
+        self.steps: List[Tuple[Tuple[Any, ...], Optional[str], str, Any, Optional[_Output]]] = []
+        self.plain = True  # every value goes into one total, unchanged and unfiltered
+        self._take(body, ())
+
+        self.outputs: List[_Output] = []
+        self.sends: List[Tuple[str, Any, str, SourceSpan]] = []  # second stage: task, key, total
         for st in stmts:
-            inner: List[Any] = []
+            self._use(st, senders)
+        used = {o.total for o in self.outputs} | {total for _, _, total, _ in self.sends}
+        if set(self.inits) - used:
+            raise _fail("wall: a total is never put anywhere", fn.span)
+
+    def _take(self, body: List[Any], conds: Tuple[Any, ...]) -> None:
+        names = (self.value, self.address)
+        why = "wall: what is counted must come from the value and the address alone"
+        for st in body:
+            fold = _fold(st, lambda t: isinstance(t, IdentExpr) and t.name in self.inits)
+            if fold is not None:
+                op, place, value = fold
+                if self.ops.setdefault(place.name, op) != op:
+                    raise _fail(f"wall: `{place.name}` is filled by two different operations", st.span)
+                _pure(value, names, why)
+                self.plain &= not conds and getattr(value, "name", None) == self.value
+                self.steps.append((conds, place.name, op, value, None))
+                continue
+            self.plain = False
             if isinstance(st, ForEachStmt):
-                inner = list(st.body.stmts)
-                if st.body.tail_expr is not None:
-                    inner.append(ExprStmt(expr=st.body.tail_expr, span=st.body.tail_expr.span))
-            add = inner[0] if len(inner) == 1 else None
-            if not (isinstance(add, AssignStmt) and add.op == "+" and isinstance(add.value, IdentExpr)
-                    and add.value.name in adds):
-                raise _fail(
-                    "wall: a total is used for something else than `for x in T.S { x.column += total }`",
-                    st.span,
-                )
-            place = add.target
-            if isinstance(place, IndexExpr):
-                _pure(place.index, (self.address,), "wall: where a total goes must come from the address alone")
-                place = place.target
-            if not (isinstance(place, FieldExpr) and getattr(place.target, "name", None) == st.var):
-                raise _fail("wall: a total must be added to a column of the row", add.span)
-            self.outputs.append((st, add, add.value.name))
-        if sorted(name for _, _, name in self.outputs) != sorted(adds):
-            raise _fail("wall: every total must be added to a table exactly once", fn.span)
-        self.adds = adds
+                inner = _stmts(st.body)
+                fold = _fold(inner[0], _row_place(st)) if len(inner) == 1 else None
+                if fold is not None:
+                    op, place, value = fold
+                    if isinstance(place, IndexExpr):
+                        _pure(place.index, names, why)
+                    _pure(value, names, why)
+                    self.steps.append((conds, None, op, value, _Output("", op, st, place)))
+                    continue
+            elif isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
+                node = st.expr
+                if node.else_branch is None and not node.cond_inits:
+                    cond = _pure(node.cond, names, "wall: the choice depends on more than this value")
+                    self._take(_stmts(node.then_block), (*conds, cond))
+                    continue
+            raise _fail(
+                "wall: something happens to a value that depends on the order, or on values not yet "
+                "arrived", st.span,
+            )
+
+    def _use(self, st: Any, senders: Tuple[str, ...]) -> None:
+        """A statement after the loop: where a total goes."""
+        if isinstance(st, ForEachStmt):
+            inner = _stmts(st.body)
+            fold = _fold(inner[0], _row_place(st)) if len(inner) == 1 else None
+            if fold is not None and isinstance(fold[2], IdentExpr) and fold[2].name in self.inits:
+                op, place, value = fold
+                if self.ops.setdefault(value.name, op) != op:
+                    raise _fail(f"wall: `{value.name}` is filled with one operation and used with another", st.span)
+                if isinstance(place, IndexExpr):
+                    _pure(place.index, (self.address,), "wall: where a total goes must come from the address alone")
+                self.outputs.append(_Output(value.name, op, st, place))
+                return
+        call = st.expr if isinstance(st, ExprStmt) else None
+        name = getattr(getattr(call, "callee", None), "name", "") if isinstance(call, CallExpr) else ""
+        if name.endswith("_send") and name[: -len("_send")] in senders and len(call.args) == 2:
+            key, total = call.args
+            if isinstance(total, IdentExpr) and total.name in self.inits:
+                _pure(key, (self.address,), "wall: where a total goes must come from the address alone")
+                self.sends.append((name[: -len("_send")], key, total.name, st.span))
+                return
+        raise _fail(
+            "wall: a total is used for something else than `x.column += total` (or max, min), "
+            "so it must be complete first", st.span,
+        )
+
+    def check_inits(self) -> None:
+        for total, value in self.inits.items():
+            if self.ops.get(total, "+") == "+" and value != 0:
+                raise _fail(f"wall: the sum `{total}` must start at 0", self.fn.span)
 
 
-def _lower_received(fn: FnDef) -> List[Any]:
-    shape = _Received(fn)
+def _calls(node: Any, name: str) -> int:
+    own = int(isinstance(node, CallExpr) and getattr(node.callee, "name", None) == name)
+    return own + sum(_calls(c, name) for c in _children(node))
+
+
+def _shapes(prog: Program) -> Dict[str, Any]:
+    """Every receiving task: its shape, or the `ZcError` that says why it has none."""
+    tasks = {it.name: it for it in prog.items
+             if isinstance(it, FnDef) and _capacity(it) is not None and _receives(it.body)}
+    out: Dict[str, Any] = {}
+    for name, fn in tasks.items():
+        try:
+            out[name] = _Received(fn, tuple(n for n in tasks if n != name))
+            out[name].check_inits()
+        except ZcError as err:
+            out[name] = err
+    # A second stage is folded into the first one: same operation, nothing else done to a
+    # subtotal, and nobody else sends to it.
+    for name, shape in list(out.items()):
+        if isinstance(shape, ZcError):
+            continue
+        for stage, key, total, span in shape.sends:
+            next_ = out[stage]
+            try:
+                if isinstance(next_, ZcError):
+                    raise next_
+                if next_.sends or not next_.plain or len(next_.steps) != 1:
+                    raise _fail(f"wall: `{stage}` does more than add up what it receives, so each "
+                                f"`{name}` must be complete first", span)
+                if next_.steps[0][2] != shape.ops.get(total, "+"):
+                    raise _fail(f"wall: `{name}` and `{stage}` use different operations, so each "
+                                f"`{name}` must be complete first", span)
+                if _calls(prog.items, f"{stage}_send") != 1:
+                    raise _fail(f"wall: `{stage}` must receive from `{name}` only", span)
+            except ZcError as err:
+                out[name] = err
+    return out
+
+
+def _lower_received(fn: FnDef, shapes: Dict[str, Any]) -> List[Any]:
+    shape = shapes[fn.name]
+    if isinstance(shape, ZcError):
+        raise shape
     holes: List[Any] = []
 
     def hole(node: Any, kind: str = "expr") -> str:
@@ -598,18 +767,45 @@ def _lower_received(fn: FnDef) -> List[Any]:
         return f"zc__{kind}({len(holes) - 1})"
 
     n = fn.name
+    span = fn.span
+    source = next(((name, s) for name, s in shapes.items()
+                   if not isinstance(s, ZcError) and any(t == n for t, *_ in s.sends)), None)
+    address = IdentExpr(name="zc_id", span=span)
+    rename = {shape.address: address, shape.value: IdentExpr(name="zc_value", span=span)}
+
+    def number(value: int) -> LitExpr:
+        return LitExpr(kind="int", value=value, suffix=None, span=span)
+
+    def ends(total: str, op: str, value: Any, key: Dict[str, Any]) -> List[Any]:
+        """Put `value` where the total `total` of this task ends up."""
+        out = [o.statement(value, key) for o in shape.outputs if o.total == total]
+        for stage, where, sent, _ in shape.sends:
+            if sent == total:
+                then = shapes[stage]
+                there = {then.address: _put(where, key)}
+                out += [o.statement(value, there) for o in then.outputs]
+        return out
+
+    deltas: List[Any] = []
+    for conds, total, op, value, direct in shape.steps:
+        value = _put(value, rename)
+        if direct is not None:
+            done = [direct.statement(value, rename)]
+        else:
+            if op != "+":  # the starting number takes part, and taking part twice changes nothing
+                value = CallExpr(callee=IdentExpr(name=op, span=span), args=(number(shape.inits[total]), value), span=span)
+            done = ends(total, op, value, {shape.address: address})
+        for cond in reversed(conds):
+            block = Block(stmts=tuple(done), tail_expr=None, span=span)
+            done = [ExprStmt(expr=IfExpr(cond=_put(cond, rename), then_block=block, else_branch=None, span=span), span=span)]
+        deltas += done
+    # A max or a min of nothing is its starting number. A second stage has its own.
+    starts = [s for total, value in shape.inits.items() if shape.ops.get(total, "+") != "+"
+              for s in ends(total, shape.ops[total], number(value), {})]
     count = hole(shape.count)
-    address = IdentExpr(name="zc_id", span=fn.span)
-    value = IdentExpr(name="zc_value", span=fn.span)
-    deltas = []
-    for loop, add, total in shape.outputs:
-        delta = _put(shape.adds[total], {shape.value: value, shape.address: address})
-        target = add.target
-        if isinstance(target, IndexExpr):
-            target = replace(target, index=_put(target.index, {shape.address: address}))
-        new = replace(add, target=target, value=delta)
-        deltas.append(replace(loop, body=replace(loop.body, stmts=(new,), tail_expr=None)))
-    source = f"""
+    if source is None:
+        empty = f"if {count} == 0 {{\n{hole(tuple(starts), 'stmts')}\n}}" if starts else ""
+        parts = f"""
 table {n}__wall [cap 1] {{
 state One {{
 left: i64
@@ -623,6 +819,7 @@ _ := {n}__wall.spawn_One(0)
 for zc_w in {n}__wall.One {{
 zc_w.left += {count}
 }}
+{empty}
 }}
 
 fn {n}_send(zc_id: i64, zc_value: i64) {{
@@ -641,8 +838,19 @@ zc_left = zc_w.left
 zc_left
 }}
 """
+    else:
+        # Folded into its source: nothing to receive, and complete when the source is.
+        parts = f"""
+fn {n}_spawn() {{
+{hole(tuple(starts), "stmts")}
+}}
+
+fn {n}_pending() -> i64 {{
+{source[0]}_pending()
+}}
+"""
     items = []
-    for item in parse_source(source, filename=f"<task {n}>").items:
+    for item in parse_source(parts, filename=f"<task {n}>").items:
         item = _fill(item, holes)
         if isinstance(item, FnDef):
             if item.name == f"{n}_spawn":
@@ -656,6 +864,7 @@ def walls(prog: Program) -> List[str]:
     """One line per wait of each `#[task]`: is it a wall, and why. Doubt means wall."""
     out: List[str] = []
     waits = found = 0
+    shapes = _shapes(prog)
     for fn in prog.items:
         if not isinstance(fn, FnDef) or _capacity(fn) is None:
             continue
@@ -663,20 +872,26 @@ def walls(prog: Program) -> List[str]:
         def at(span: SourceSpan) -> str:
             return f"{span.file}:{span.start_line}: {fn.name}:"
 
-        if _receives(fn.body):
+        if fn.name in shapes:
             waits += 1
-            try:
-                shape = _Received(fn)
-            except ZcError as err:
-                found += 1
-                d = err.diagnostics[0]
+            found += 1
+            shape = shapes[fn.name]
+            if isinstance(shape, ZcError):
+                d = shape.diagnostics[0]
                 out.append(f"{at(d.span)} {d.message}")
                 continue
-            out.append(f"{at(fn.span)} not a wall: `task_recv` values are added as they arrive, in any order")
-            found += 1
-            where = ", ".join(
-                f"{loop.iterable.target.name}.{loop.iterable.field}" for loop, _, _ in shape.outputs
-            )
+            out.append(f"{at(fn.span)} not a wall: `task_recv` values are counted as they arrive, in any order")
+            stage_of = [n for n, sh in shapes.items()
+                        if not isinstance(sh, ZcError) and any(t == fn.name for t, *_ in sh.sends)]
+            if stage_of:
+                found -= 1
+                out.append(f"{at(fn.span)} no wall of its own: second stage, counted straight from `{stage_of[0]}`")
+                continue
+            ends = [o for o in shape.outputs]
+            for stage, *_ in shape.sends:
+                ends += shapes[stage].outputs
+            ends += [step[4] for step in shape.steps if step[4] is not None]
+            where = ", ".join(dict.fromkeys(o.where() for o in ends))
             out.append(f"{at(fn.span)} wall: the end. {where} is complete only when {fn.name}_pending() == 0")
             continue
 
@@ -709,10 +924,11 @@ def lower_tasks(prog: Program) -> Program:
     ).items[0]
     assert isinstance(clock, ExternBlock)
     items: List[Any] = [replace(clock, cimport_header="zc_task.h")]
+    shapes = _shapes(prog)
     for it in prog.items:
         cap = caps.get(id(it))
         if cap is None:
             items.append(it)
         else:
-            items.extend(_lower_received(it) if _receives(it.body) else _lower(it, cap))
+            items.extend(_lower_received(it, shapes) if it.name in shapes else _lower(it, cap))
     return replace(prog, items=tuple(items), cimport_headers=(*prog.cimport_headers, "zc_task.h"))

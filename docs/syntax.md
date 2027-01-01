@@ -650,6 +650,18 @@ fn source(id: i64, each: i64) {
 }
 ```
 
+Accepted shapes, each for values and totals that are `i64`:
+
+| in the task | as written |
+| :--- | :--- |
+| sum, count | `sum += f(v, id)`, `n += 1`, then `r.column += sum` |
+| maximum, minimum | `best = max(best, v)` or `if v > best { best = v }`, then `r.column = max(r.column, best)` |
+| filter | `if test(v, id) { ... }` around any of the above, without `else` |
+| by a key | `for r in T.S { r.column[key(v, id)] += v }` inside the loop |
+| two stages | `next_send(key(id), sum)` at the end, when `next` only adds up (or only takes the maximum of) what it receives, with the same operation |
+
+A test on a running total, a value compared with another value, or a subtotal that is used any other way is refused: it needs all its values first. Overflow checks may trap in a different order when signs are mixed.
+
 `source_spawn(id, each)` only counts the values expected, `source_send(id, v)` adds `v` into `Out` at once, and `source_pending()` is the number of values still expected. The totals are complete only when it is 0: that is the wall, and reading them earlier sees partial sums. A value is not checked against its own source's count. `zc file.zc --walls` says for each wait whether it is a wall, and why. A table column holds at most 64 bytes.
 
 ## 12. Toolchain CLI
