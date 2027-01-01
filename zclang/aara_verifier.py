@@ -80,7 +80,7 @@ from zclang.ast import (
     VarPat,
     WhileStmt,
 )
-from zclang.errors import RelatedSpan, SourceSpan, ZcError
+from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
 from zclang.qtt_regions import QttRegionReport
 from zclang.typesys import (
     BOOL_TY,
@@ -1167,6 +1167,7 @@ class AaraCertificateReport:
     """Program-wide AARA stack-bound verification report consumed by M4 & `--dump-analysis`."""
 
     functions: Dict[str, FnAaraCertificate]
+    warnings: Tuple[Diagnostic, ...] = ()
 
     def to_json_dict(self) -> Dict[str, Any]:
         return {
@@ -1741,6 +1742,8 @@ class _AaraVerifier:
         self.qr = qr
         self.elided_let_ids: Set[int] = set(elided_let_ids) if elided_let_ids else set()
         self._proved_clauses: Optional[Set[int]] = None
+        # Loops accepted without a termination argument, one warning per source span.
+        self.unended_loops: Dict[SourceSpan, Diagnostic] = {}
         self.fn_defs: Dict[str, FnDef] = {}
         for item in prog.items:
             if isinstance(item, FnDef):
@@ -1788,7 +1791,7 @@ class _AaraVerifier:
         for item in self.prog.items:
             if isinstance(item, FnDef):
                 in_order[item.name] = self.certs[item.name]
-        return AaraCertificateReport(functions=in_order)
+        return AaraCertificateReport(functions=in_order, warnings=tuple(self.unended_loops.values()))
 
     def _infer_size_param(
         self, fdef: FnDef
@@ -3163,6 +3166,46 @@ def _repeat_state(tc: Any, stmt: WhileStmt) -> Optional[Tuple[IdentExpr, ...]]:
     if not _walk(stmt.cond, set()) or not _walk(stmt.body, set()) or not state:
         return None
     return tuple(state.values())
+
+
+def _written_by_calls(tc: Any, node: Any) -> Set[str]:
+    """Integer variables handed to a `&T` parameter somewhere under `node`: the
+    callee may assign them, so nothing read off the caller's code holds for them."""
+    out: Set[str] = set()
+
+    def _name(e: Any) -> Optional[str]:
+        if isinstance(e, UnaryExpr) and e.op in ("&", "&mut"):
+            e = e.operand
+        if not isinstance(e, IdentExpr):
+            return None
+        ty = tc.type_of(e)
+        return e.name if ty is None or is_int_type(ty) else None
+
+    def _walk(n: Any) -> None:
+        if isinstance(n, (tuple, list)):
+            for c in n:
+                _walk(c)
+            return
+        if not is_dataclass(n) or isinstance(n, SourceSpan):
+            return
+        if isinstance(n, UnaryExpr) and n.op in ("&", "&mut") and _name(n) is not None:
+            out.add(_name(n))
+        if isinstance(n, CallExpr):
+            ct = tc.call_targets.get(id(n))
+            finfo = tc.fns.get(ct.name) if ct is not None else None
+            if finfo is not None:
+                args: List[Any] = list(n.args)
+                if len(finfo.params) == len(args) + 1 and isinstance(n.callee, FieldExpr):
+                    args.insert(0, n.callee.target)  # `k.f()` is `f(&k)`
+                for param, arg in zip(finfo.params, args):
+                    name = _name(arg)
+                    if param.by_ref and name is not None:
+                        out.add(name)
+        for f in fields(n):
+            _walk(getattr(n, f.name))
+
+    _walk(node)
+    return out
 
 
 def _variant_candidates(cond: Expr) -> List[Expr]:
@@ -4702,6 +4745,11 @@ class _FnBodyWalker:
             self._invalidate_vars(mut_outer)
             self.pos_vars |= (preserved_pos & mut_outer)
             self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
+        if variant is not None and variant[0] in (
+            {ci.name for ci in stmt.cond_inits}
+            | _written_by_calls(self.tc, (stmt.cond, stmt.cond_inits, stmt.body))
+        ):
+            variant = None  # the condition or a callee may set the counter back
         if stmt.repeat_guard and zero_net_body and not self._runs_on_gpu():
             state = _repeat_state(self.tc, stmt)
             if state is not None:
@@ -4730,6 +4778,8 @@ class _FnBodyWalker:
                 and all(nv.is_zero() for nv in t_cond.net_vecs)
                 and not self._block_has_rec_call(stmt.body)
             ):
+                if not any(a.name == "may_not_end" for a in stmt.attrs):
+                    self._warn_unproved_end(stmt)
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if zero_net_body and stmt.decreases is None and self._can_infer_decreases(stmt):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
@@ -4799,6 +4849,23 @@ class _FnBodyWalker:
 
             self.v._proved_clauses = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
         return all(id(e) in self.v._proved_clauses for e in (stmt.decreases, *stmt.invariants))
+
+    def _warn_unproved_end(self, stmt: WhileStmt) -> None:
+        """A loop whose condition assigns a variable is accepted to drain
+        streams, so nothing shows that it ends: say so."""
+        cond = _format_expr_short(stmt.cond)
+        self.v.unended_loops[stmt.span] = Diagnostic(
+            code="W5001",
+            severity="warning",
+            message=f"nothing proves that `while {cond}` ends (its condition assigns a variable)",
+            span=stmt.span,
+            hint=(
+                "add `decreases(...)`, or write `#[may_not_end]` above the loop "
+                "if it is meant to run as long as the stream does"
+            ),
+            kind="loop_end_unproved",
+            facts={"fn": self.fdef.name},
+        )
 
     def _can_infer_decreases(self, stmt: WhileStmt) -> bool:
         """True iff a variant read off the loop condition is statically proved.
@@ -6764,6 +6831,8 @@ class _FnBodyWalker:
         for a in expr.args:
             ta, _ = self._walk_expr(a)
             acc = acc.seq(ta)
+        # What was known about a variable no longer holds once a callee wrote it.
+        self._invalidate_vars(_written_by_calls(self.tc, expr))
 
         ct = self.tc.call_targets.get(id(expr))
         if ct is None:
