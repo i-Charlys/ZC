@@ -50,7 +50,8 @@
 #    define ZC_CRYPTO_SIMD_AVX2 1
 #  elif defined(__SSE2__) && \
         (!defined(__BYTE_ORDER__) || (__BYTE_ORDER__ == __ORDER_LITTLE_ENDIAN__))
-#    include <immintrin.h>
+     /* SSE2 only here: <immintrin.h> would add 0.2 s to every C build */
+#    include <emmintrin.h>
 #    define ZC_CRYPTO_SIMD_SSE2 1
 #  endif
 #endif

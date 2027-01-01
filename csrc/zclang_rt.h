@@ -42,7 +42,14 @@
 #  include <arm_neon.h>
 #  define ZC_RT_SIMD_NEON 1
 #elif !defined(ZC_RT_FORCE_SCALAR_SIMD) && (defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || defined(__AVX2__))
-#  include <immintrin.h>
+   /* <immintrin.h> costs about 0.2 s of C compile time: a baseline x86-64
+      build only uses SSE2, so take the full header when a flag asks for more. */
+#  if defined(__SSE3__) || defined(__AVX__) || defined(__BMI__) || defined(__BMI2__) || \
+      defined(__POPCNT__) || defined(__LZCNT__) || (defined(_MSC_VER) && !defined(__clang__))
+#    include <immintrin.h>
+#  else
+#    include <emmintrin.h>
+#  endif
 #  define ZC_RT_SIMD_SSE 1
 #else
 #  define ZC_RT_SIMD_SCALAR 1
