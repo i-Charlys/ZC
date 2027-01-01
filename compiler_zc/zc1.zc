@@ -3254,6 +3254,10 @@ fn emit_slice_c_type(out: &OutBuf, ty: TypeRef) {
         BaseType.I32 => out_bytes(&out, b"i32")
         BaseType.U32 => out_bytes(&out, b"u32")
         BaseType.U64 => out_bytes(&out, b"u64")
+        BaseType.Struct => {
+            out_byte(&out, 's')
+            out_u64(&out, u64(ty.sym_idx))
+        }
         _ => out_bytes(&out, b"i64")
     }
 }
@@ -3467,6 +3471,7 @@ fn infer_expr_type(src: const u8[], lex: &LexBuf, syms: &SymTab, ast: &AstArena,
         NodeKind.SubSlice => {
             bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, fuel - 1)
             st := make_type(bt.base)
+            st.sym_idx = bt.sym_idx
             st.sym_idx = bt.sym_idx
             st.tflags = TypeFlags.IsSlice
             if bt.tflags.has(TypeFlags.IsConst) {
@@ -3922,6 +3927,7 @@ fn emit_expr_dispatch(
         NodeKind.SubSlice => {
             bt := infer_expr_type(src, &lex, &syms, &ast, &scope, nd.a, 48)
             st := make_type(bt.base)
+            st.sym_idx = bt.sym_idx
             st.tflags = TypeFlags.IsSlice
             if bt.tflags.has(TypeFlags.IsConst) {
                 st.tflags |= TypeFlags.IsConst
@@ -4972,7 +4978,21 @@ fn emit_top_decls(src: const u8[], lex: &LexBuf, syms: &SymTab, out: &OutBuf) {
         out_byte(&out, '\n')
     }
 
-    // 3. Structs
+    // 3. Structs, after the slice types that point at them
+    for i in 0..min(i64(syms.struct_count), MAX_STRUCTS) {
+        st := syms.structs[i]
+        name := i64(st.name_start)
+        span := i64(st.name_len)
+        out_bytes(&out, b"typedef struct { struct Zt_")
+        out_span(&out, src, name, span)
+        out_bytes(&out, b" *ptr; int64_t len; } ZcSlice_s")
+        out_u64(&out, u64(i))
+        out_bytes(&out, b";\ntypedef struct { const struct Zt_")
+        out_span(&out, src, name, span)
+        out_bytes(&out, b" *ptr; int64_t len; } ZcConstSlice_s")
+        out_u64(&out, u64(i))
+        out_bytes(&out, b";\n")
+    }
     for i in 0..min(i64(syms.struct_count), MAX_STRUCTS) {
         st := syms.structs[i]
         out_bytes(&out, b"typedef struct Zt_")

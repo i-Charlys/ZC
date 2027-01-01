@@ -3315,13 +3315,14 @@ def _remainder_descent(tc: Any, stmt: WhileStmt) -> bool:
             and e.right.name == v
         )
 
-    lets: Dict[str, Expr] = {}
-    stmts = stmt.body.stmts
-    for i, st in enumerate(stmts):
+    # Names that hold one value from here to the end of the pass: a `let` never
+    # reassigned, or a variable with this statement as its only write.
+    held: Dict[str, Expr] = {}
+    for st in stmt.body.stmts:
         if _skips(st, False):
             return False
-        if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind):
-            lets[st.bind.name] = st.init
+        if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind) and not writes.get(st.bind.name):
+            held[st.bind.name] = st.init
         if not isinstance(st, AssignStmt) or st.op not in (None, "=") or not isinstance(st.target, IdentExpr):
             continue
         v = st.target.name
@@ -3329,13 +3330,12 @@ def _remainder_descent(tc: Any, stmt: WhileStmt) -> bool:
         if writes.get(v) != 1 or v in written or v in borrowed or ty is None or not is_int_type(ty):
             continue
         value = st.value
-        if isinstance(value, IdentExpr) and value.name in lets and not writes.get(value.name):
-            value = lets[value.name]
-        # `v` is written nowhere else, so a `let` above still holds a remainder by it.
+        if isinstance(value, IdentExpr) and value.name in held:
+            value = held[value.name]
         if _remainder_by(value, v) and tc.type_of(value) == ty:
             return True
+        held[v] = st.value
     return False
-
 
 def _grown_counters(cond: Expr, body: Block) -> Tuple[Expr, ...]:
     """`v >= 1` for each `v` that the condition bounds from above and the body
