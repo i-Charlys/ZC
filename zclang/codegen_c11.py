@@ -870,6 +870,7 @@ class _C11Codegen:
         self._raw_tables: Set[str] = set()
         self._col_bounded_idx: Set[int] = set()
         self._block_bounded_idx: Set[int] = set()  # indices tested by block (index_blocks.py)
+        self._uses_huge_pages = False
         self._zc20_phase_defs: List[str] = []
         self._phase_times = phase_times
         self._zc20_timed_phases: List[str] = []
@@ -3580,6 +3581,8 @@ class _C11Codegen:
             lines.append("#define ZCLANG_USE_PACKED_COMPACT 1")
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
+        if self._uses_huge_pages:
+            lines.append("#define ZC_RT_HUGE_PAGES 1")
         lines.append('#include "zclang_rt.h"')
         if self._sandbox_mask() is not None:
             lines.append('#include "zc_sandbox.h"')
@@ -7411,8 +7414,11 @@ class _C11Codegen:
             if self._can_use_static_storage():
                 self._emit_line(f"static {maybe_unused}_Alignas(128) {c_ty} {c_name};")
                 data_expr = f"{c_name}.data"
-                if total_bytes >= _HUGE_PAGES_MIN_BYTES:
-                    # before the first touch, which the initialisation below does
+                if total_bytes >= _HUGE_PAGES_MIN_BYTES and not is_uninit:
+                    # Only for an array the initialisation below fills whole: one
+                    # left `uninit` may be written here and there, and each write
+                    # would then hold 2 MB. Before the first touch.
+                    self._uses_huge_pages = True
                     self._emit_line(f"zc_rt_huge_pages({data_expr}, sizeof({data_expr}));")
             elif total_bytes < _NONSTATIC_RSTACK_THRESHOLD:
                 # Safe bounded stack frame (< 16 KB) inside recursive / parallel-reachable functions:

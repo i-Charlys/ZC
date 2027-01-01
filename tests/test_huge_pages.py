@@ -48,6 +48,16 @@ def test_only_large_arrays_ask() -> None:
                 assert c.index("zc_rt_huge_pages(zv_a") < c.index("memset(zv_a"), "before the first touch"
 
 
+def test_an_uninit_array_keeps_small_pages() -> None:
+    # it may be written here and there, and a huge page would hold 2 MB per write
+    with tempfile.TemporaryDirectory(prefix="zc_huge_") as td:
+        d = Path(td)
+        src = "fn main() -> i64 {\n    a: i64[4194304] := uninit\n    a[12345] = 0\n    a[12345]\n}\n"
+        (d / "p.zc").write_text(src, encoding="utf-8")
+        zc(d, "--emit-c", str(d / "p.c"))
+        assert "zc_rt_huge_pages(zv_a" not in (d / "p.c").read_text(encoding="utf-8")
+
+
 def test_large_array_runs() -> None:
     n = 1 << 22
     with tempfile.TemporaryDirectory(prefix="zc_huge_") as td:
@@ -61,5 +71,6 @@ def test_large_array_runs() -> None:
 
 if __name__ == "__main__":
     test_only_large_arrays_ask()
+    test_an_uninit_array_keeps_small_pages()
     test_large_array_runs()
     print("test_huge_pages: OK")
