@@ -341,6 +341,13 @@ class TestNative64Zc(unittest.TestCase):
         with self.assertRaises(ZC64Error):
             translate_unit(parse_c_source(source), source=source)
 
+    def test_raw_only_where_zc_needs_it(self) -> None:
+        source = "int plain(int a, int b) { return a * b + 1; }\nint follow(const int *p) { return *p; }\n"
+        zc = translate_unit(parse_c_source(source), source=source)
+        plain, follow = zc.split("fn follow")
+        self.assertNotIn("raw {", plain.split("fn plain")[1])
+        self.assertIn("raw {", follow)
+
     def test_mutable_global_needs_raw(self) -> None:
         with tempfile.TemporaryDirectory() as d:
             res = _compile_zc(
