@@ -3006,30 +3006,55 @@ class _C11Codegen:
     # Top-level Generation
     # ------------------------------------------------------------------
 
-    def _ordered_struct_names(self) -> List[str]:
-        """Return struct names in topological dependency order (field deps before enclosing struct)."""
-        ordered: List[str] = []
-        visited: Set[str] = set()
+    def _ordered_type_decls(self) -> List[Tuple[str, str]]:
+        """Structs and enums without an underlying type, dependencies first.
+
+        A struct needs the types of its fields, an enum those of its payloads,
+        also through `?T`, `T ! E`, tuples, arrays and slices of an enum.
+        """
+        ordered: List[Tuple[str, str]] = []
+        visited: Set[Tuple[str, str]] = set()
 
         def _visit_ty(ty: Type) -> None:
             if isinstance(ty, StructTy) and ty.name in self.tc.structs:
                 _visit_struct(ty.name)
-            elif isinstance(ty, FixedArrayTy):
+            elif isinstance(ty, EnumTy) and ty.name in self.tc.enums:
+                _visit_enum(ty.name)
+            elif isinstance(ty, (FixedArrayTy, OptionTy)):
                 _visit_ty(ty.elem)
+            elif isinstance(ty, (SliceTy, VarArrayTy, PtrTy)):
+                # a pointer to a struct needs no definition, an enum name does
+                if isinstance(ty.elem, EnumTy):
+                    _visit_ty(ty.elem)
+            elif isinstance(ty, ResultTy):
+                _visit_ty(ty.ok)
+                _visit_ty(ty.err)
             elif isinstance(ty, TupleTy):
                 for el in ty.elems:
                     _visit_ty(el)
 
         def _visit_struct(sname: str) -> None:
-            if sname in visited:
+            if ("struct", sname) in visited:
                 return
-            visited.add(sname)
+            visited.add(("struct", sname))
             for f in self.tc.structs[sname].fields:
                 _visit_ty(f.ty)
-            ordered.append(sname)
+            ordered.append(("struct", sname))
+
+        def _visit_enum(ename: str) -> None:
+            einfo = self.tc.enums[ename]
+            if einfo.underlying_type is not None or ("enum", ename) in visited:
+                return
+            visited.add(("enum", ename))
+            for v in einfo.variants:
+                for pt in v.payload_types:
+                    _visit_ty(pt)
+            ordered.append(("enum", ename))
 
         for sname in self.tc.structs:
             _visit_struct(sname)
+        for ename in self.tc.enums:
+            _visit_enum(ename)
         return ordered
 
     def _intern_bytes_literal(self, data: bytes) -> str:
@@ -3171,11 +3196,11 @@ class _C11Codegen:
         for einfo in self.tc.enums.values():
             if einfo.underlying_type is not None:
                 self._emit_enum_def(einfo)
-        for sname in self._ordered_struct_names():
-            self._emit_struct_def(self.tc.structs[sname])
-        for einfo in self.tc.enums.values():
-            if einfo.underlying_type is None:
-                self._emit_enum_def(einfo)
+        for kind, name in self._ordered_type_decls():
+            if kind == "struct":
+                self._emit_struct_def(self.tc.structs[name])
+            else:
+                self._emit_enum_def(self.tc.enums[name])
 
         # Emit top-level `const` fixed arrays and byte slices as file-scope `static const` data (0 ns runtime init)
         for cname, cinfo in self.tc.consts.items():
@@ -6133,6 +6158,9 @@ class _C11Codegen:
                     if self._type_contains_vararray(tail_ty) and not isinstance(tail_ty, VarArrayTy):
                         self._emit_invalidate_opt_res_vararray(block.tail_expr, tail_ty)
                     res = res_tmp
+                elif val != "0u" and not is_unit_or_void(tail_ty):
+                    # value dropped (`defer { f() }`): C must still see it used
+                    self._emit_line(f"(void)({val});")
         finally:
             if blk_frame is not None:
                 self._block_frames.pop()
