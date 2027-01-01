@@ -26,6 +26,7 @@
  *   ZC_VK_SHARE=0..100  a fixed percent of the rows for Vulkan, or `vary`: another
  *                       way at each loop, so that rows change sides
  *   ZC_VK_MIN=rows      smallest run worth sending (default 65536)
+ *   ZC_VK_WAIT=1        auto mode waits for the device to be set up (for tests)
  *   ZC_VK_DEVICE=N      physical device number (default: best non-CPU, else first)
  *   ZC_VK_THREADS=N     CPU threads for the rows and the copies (default: all cores)
  *   ZC_VK_CHUNK=rows    results come back in pieces of about this many rows while
@@ -155,6 +156,8 @@ typedef struct ZcVkKernel_ {
     uint64_t cap[ZC_VK_MAX_ARGS]; /* bytes */
 #endif
     ZcSplitGroup split[32]; /* what auto mode learned, per size of loop (power of two) */
+    int warm; /* set up on the side: 0 not asked, 1 under way, 2 ready, -1 not usable */
+    uint64_t warm_bytes[ZC_VK_MAX_ARGS]; /* buffer sizes to prepare */
 } ZcVkKernel;
 
 /* `zc_par_for_range` runs on one thread when asked for 0, so the count is explicit. */
@@ -186,11 +189,6 @@ static inline void zc_vk_copy_part(int64_t lo, int64_t hi, uint32_t worker, void
 
 /* Copies are shared between the cores: reading device memory can be very slow
  * per core (about 250 MB/s on an Apple M1). Small ones stay on this thread. */
-static inline void zc_vk_zero_part(int64_t lo, int64_t hi, uint32_t worker, void *ctx) {
-    (void)worker;
-    memset((uint8_t *)ctx + lo, 0, (size_t)(hi - lo));
-}
-
 static inline void zc_vk_copy(void *dst, const void *src, uint64_t bytes) {
     ZcVkCopy c = {(uint8_t *)dst, (const uint8_t *)src};
     zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_copy_part, &c);
@@ -560,9 +558,10 @@ static inline int zc_vk_buffer_locked(ZcVkKernel *k, uint32_t i, uint64_t bytes)
             zc_p_vkMapMemory(zc_vk.dev, k->mem[i], 0, VK_WHOLE_SIZE, 0, &k->map[i]) != VK_SUCCESS) {
             return -1;
         }
-        /* Fresh pages are paid for once, here: a timed run must not meet them. */
+        /* Fresh pages are paid for once, here: a timed run must not meet them.
+         * One thread, so that the rows being computed meanwhile keep their cores. */
         const uint64_t fresh = zc_vk_now();
-        zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_zero_part, k->map[i]);
+        memset(k->map[i], 0, (size_t)bytes);
         if (zc_vk_trace()) {
             fprintf(stderr, "zc-vk: setup: %llu MB of device memory touched in %llu us\n",
                     (unsigned long long)(bytes >> 20), (unsigned long long)((zc_vk_now() - fresh) / 1000u));
@@ -1176,40 +1175,105 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
 #endif
 
 #ifdef ZC_VK_AVAILABLE
-/* The first call of a kernel pays for opening the device and building the shader
- * (tens of milliseconds with some drivers). The CPU threads start on the rows at
- * once while this thread does that; what they have not taken when it is ready
- * goes to auto mode. A short loop is simply done by then. */
+/* ---- Setting up on the side ------------------------------------------------
+ * Opening the device, building the shader and getting the buffers cost tens of
+ * milliseconds. In auto mode a thread of its own does that, and no call waits:
+ * rows run on the CPU until the device is ready. */
+#define ZC_VK_SETUPS 32u
+static pthread_mutex_t zc_vk_setup_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_t zc_vk_setup_threads[ZC_VK_SETUPS];
+static uint32_t zc_vk_setup_count;
+
+/* Called at the end of `main` (and at `exit`): a driver must not be torn down
+ * under a thread that is still inside it. */
+static inline void zc_vk_finish_setup(void) {
+    pthread_mutex_lock(&zc_vk_setup_lock);
+    for (uint32_t i = 0; i < zc_vk_setup_count; ++i) {
+        (void)pthread_join(zc_vk_setup_threads[i], NULL);
+    }
+    zc_vk_setup_count = 0;
+    pthread_mutex_unlock(&zc_vk_setup_lock);
+}
+
+static inline int zc_vk_warm(const ZcVkKernel *k) {
+    return __atomic_load_n(&k->warm, __ATOMIC_ACQUIRE);
+}
+
+static inline void *zc_vk_setup(void *p) {
+    ZcVkKernel *k = (ZcVkKernel *)p;
+    const int ok = zc_vk_prepare(k);
+    if (ok) {
+        pthread_mutex_lock(&zc_vk.lock);
+        for (uint32_t i = 0; i < k->nargs; ++i) {
+            (void)zc_vk_buffer_locked(k, i, k->warm_bytes[i]); /* a failure shows up at the send */
+        }
+        pthread_mutex_unlock(&zc_vk.lock);
+    }
+    __atomic_store_n(&k->warm, ok ? 2 : -1, __ATOMIC_RELEASE);
+    return NULL;
+}
+
+static inline void zc_vk_start_setup(ZcVkKernel *k, const ZcVkArg *args) {
+    pthread_mutex_lock(&zc_vk_setup_lock);
+    if (zc_vk_warm(k) == 0) {
+        static int registered;
+        for (uint32_t i = 0; i < k->nargs; ++i) {
+            k->warm_bytes[i] = args[i].count * 4u;
+        }
+        __atomic_store_n(&k->warm, 1, __ATOMIC_RELEASE);
+        if (!registered) {
+            registered = atexit(zc_vk_finish_setup) == 0;
+        }
+        const int wait = zc_vk_env("ZC_VK_WAIT", 0) != 0;
+        if (wait || !registered || zc_vk_setup_count >= ZC_VK_SETUPS ||
+            pthread_create(&zc_vk_setup_threads[zc_vk_setup_count], NULL, zc_vk_setup, k) != 0) {
+            (void)zc_vk_setup(k); /* here and now */
+        } else {
+            zc_vk_setup_count += 1;
+        }
+    }
+    pthread_mutex_unlock(&zc_vk_setup_lock);
+}
+
+/* The device is not ready yet. The CPU threads take the rows; if the device
+ * becomes ready while many are left, those go to auto mode. */
 static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi) {
     ZcVkRows rows;
     zc_vk_rows_open(&rows, lo, hi, l->fn, l->ctx);
     pthread_t threads[ZC_PAR_MAX_THREADS];
     ZcVkHand hands[ZC_PAR_MAX_THREADS];
     const uint32_t nthreads = zc_vk_threads();
-    const uint32_t started = zc_vk_hands(&rows, nthreads - 1u, threads, hands);
-    const int ready = zc_vk_prepare(l->k);
-    pthread_mutex_lock(&rows.lock);
-    const int64_t first = ready ? rows.front : rows.back;
-    if (ready) {
-        rows.front = rows.back; /* the CPU threads stop after their current run */
+    const uint32_t started = hi - lo > rows.bite ? zc_vk_hands(&rows, nthreads - 1u, threads, hands) : 0u;
+    zc_vk_start_setup(l->k, l->args);
+    int64_t first = hi;
+    for (;;) {
+        pthread_mutex_lock(&rows.lock);
+        const int64_t a = rows.front, b = rows.back - a > rows.bite ? a + rows.bite : rows.back;
+        /* A small remainder is not worth sending, nor timing as a whole call. */
+        const int ready = rows.back - a >= (hi - lo) / 4 && b > a && zc_vk_warm(l->k) == 2;
+        if (ready) {
+            first = a;
+            rows.front = rows.back; /* the CPU threads stop after their current run */
+        } else if (b > a) {
+            rows.front = b;
+        }
+        pthread_mutex_unlock(&rows.lock);
+        if (ready || b <= a) {
+            break;
+        }
+        rows.fn(a, b, ZC_PAR_MAX_THREADS - 1u, rows.ctx);
     }
-    pthread_mutex_unlock(&rows.lock);
     zc_vk_rows_close(&rows, started, threads);
     if (zc_vk_trace()) {
         fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)first,
-                ready ? "ran while the device was set up" : "no usable Vulkan device");
+                zc_vk_warm(l->k) == -1 ? "no usable Vulkan device" : "the device is being set up");
     }
     if (first < hi) {
         zc_vk_auto_split(l, first, hi, hi - lo);
     }
 }
-
-static inline int zc_vk_is_cold(const ZcVkKernel *k) {
-    pthread_mutex_lock(&zc_vk.lock);
-    const int cold = zc_vk.state == 0 || (zc_vk.state == 1 && k->state == 0);
-    pthread_mutex_unlock(&zc_vk.lock);
-    return cold;
-}
+#else
+static inline void zc_vk_finish_setup(void) {}
 #endif
 
 /* One whole loop, on the CPU threads, on Vulkan, or on both. */
@@ -1233,9 +1297,16 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         why = "too few rows to be worth a trip";
     }
     ZcVkLoop loop = {k, args, push, cpu_fn, ctx, (uint64_t)zc_vk_env("ZC_VK_CHUNK", 262144), {0}};
-    if (why == NULL && share == ZC_VK_AUTO && zc_vk_is_cold(k)) {
-        zc_vk_cold_start(&loop, lo, hi);
-        return;
+    if (why == NULL && share == ZC_VK_AUTO && zc_vk_warm(k) != 2) {
+        if (zc_vk_env("ZC_VK_WAIT", 0) != 0) {
+            zc_vk_start_setup(k, args);
+            why = zc_vk_warm(k) == 2 ? NULL : "no usable Vulkan device";
+        } else if (zc_vk_warm(k) == -1) {
+            why = "no usable Vulkan device";
+        } else {
+            zc_vk_cold_start(&loop, lo, hi);
+            return;
+        }
     }
     if (why == NULL && !zc_vk_prepare(k)) {
         why = "no usable Vulkan device";

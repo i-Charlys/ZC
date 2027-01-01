@@ -152,7 +152,7 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
         runs += [(share, "4096") for share in shares if share in ("both", "auto") or share >= 50]
     for share, chunk in runs:
         # A low floor, so that auto mode sends rows even for these small loops.
-        proc = run([vk], ZC_VK_SHARE=str(share), ZC_VK_CHUNK=chunk, ZC_VK_MIN="1024", ZC_VK_TRACE="1")
+        proc = run([vk], ZC_VK_SHARE=str(share), ZC_VK_CHUNK=chunk, ZC_VK_MIN="1024", ZC_VK_WAIT="1", ZC_VK_TRACE="1")
         if proc.returncode != 0:
             raise AssertionError(f"{name} share={share}: exit {proc.returncode}\n{proc.stderr}")
         if want is None:
@@ -165,7 +165,6 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
         # in auto the device may only get its probe, which can be a single piece
         if chunk != "0" and share != "auto" and "came back in" not in proc.stderr:
             raise AssertionError(f"{name} share={share}: expected pieces\n{proc.stderr}")
-        # (a first auto call may be over before the device is even set up)
         if expect_vulkan and share != "auto" and (share == "both" or share >= 50) and "size100003" in name and not used:
             raise AssertionError(f"{name} share={share}: Vulkan was not used\n{proc.stderr}")
         if not expect_vulkan and used:
@@ -282,12 +281,26 @@ def main() -> int:
                         raise AssertionError(f"{name}_big: {cpu.stdout!r} on the CPU, {both.stdout!r} with both\n{both.stderr}")
                     if "vulkan [" not in both.stderr:
                         raise AssertionError(f"{name}_big: Vulkan was not used\n{both.stderr}")
-        moved = run([work / "rounds.vk"], ZC_VK_SHARE="auto", ZC_VK_MIN="256", ZC_VK_TRACE="1")
+        moved = run([work / "rounds.vk"], ZC_VK_SHARE="auto", ZC_VK_MIN="256", ZC_VK_WAIT="1", ZC_VK_TRACE="1")
         if moved.returncode != 0 or moved.stdout != rounds_want:
             raise AssertionError(f"rounds auto: {moved.stdout!r}, expected {rounds_want!r}\n{moved.stderr[-2000:]}")
         if "auto split:" not in moved.stderr or "vulkan [" not in moved.stderr:
             raise AssertionError(f"rounds auto: zc_split never sent rows\n{moved.stderr[-2000:]}")
         print("[PASS] CPU and Vulkan meeting in the middle give the CPU's bits")
+
+        # By default auto sets the device up on the side: same bits, and a program
+        # that ends while that is still going on ends cleanly.
+        mix = program(HAND_KERNELS["mix_u32"][3], "u32", "0u32", "n", size=100003)
+        vk, _ = build(work, "side_setup", mix, vulkan=True)
+        want = run([vk], ZC_VK_SHARE="0").stdout
+        for _ in range(20):
+            proc = run([vk], ZC_VK_MIN="1024")
+            if proc.returncode != 0 or proc.stdout != want:
+                raise AssertionError(f"side setup: exit {proc.returncode}, {proc.stdout!r} for {want!r}\n{proc.stderr}")
+        moved = run([work / "rounds.vk"], ZC_VK_MIN="256")
+        if moved.returncode != 0 or moved.stdout != rounds_want:
+            raise AssertionError(f"side setup rounds: {moved.stdout!r}, expected {rounds_want!r}\n{moved.stderr[-2000:]}")
+        print("[PASS] setting up on the side: same bits, clean exit 21 times")
 
         # Signed `+` traps on overflow, which a shader cannot do: CPU only.
         signed = program("        out[i] = a[i] + 1", "i32", "0u32", "n", size=4096)

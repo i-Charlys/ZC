@@ -4325,6 +4325,8 @@ class _C11Codegen:
             lines.append("    zc_rt_aux_rstack_seal(&zc_fbip_aux);")
         if needs_rstack:
             lines.append("    zc_rt_assert(zc_rstack_pop(&zc_rs, zc_root_reg) == ZC_RD_OK, \"rstack_pop root\");")
+        if self._uses_vk_runtime:
+            lines.append("    zc_vk_finish_setup(); /* no driver teardown under a setup thread */")
         lines.append(f"    return {exit_expr};")
         lines.append("}")
         return lines
