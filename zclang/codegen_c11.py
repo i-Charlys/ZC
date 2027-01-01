@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 import re
 from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
 
@@ -72,6 +72,7 @@ from zclang.ast import (
     TupleIndexExpr,
     TuplePat,
     UnaryExpr,
+    TypeExpr,
     UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
@@ -427,6 +428,8 @@ class _GuardState:
         self.disjoint_pairs: Set[Tuple[str, str]] = set()
         # Inductive loop nonnegativity invariants: c_names proven >= 0 across the active loop body
         self.nonneg_invariants: Set[str] = set()
+        # c_names that no write in the whole function can make negative
+        self.always_nonneg: Set[str] = set()
 
     def copy(self) -> _GuardState:
         g = _GuardState()
@@ -447,6 +450,7 @@ class _GuardState:
         }
         g.disjoint_pairs = set(self.disjoint_pairs)
         g.nonneg_invariants = set(self.nonneg_invariants)
+        g.always_nonneg = set(self.always_nonneg)
         return g
 
     def invalidate_var(self, c_name: str) -> None:
@@ -493,6 +497,13 @@ class _GuardState:
             del self.slice_ranges[k]
         for pair in [p for p in self.disjoint_pairs if c_name in p]:
             self.disjoint_pairs.discard(pair)
+        if c_name in self.always_nonneg:
+            self.mark_always_nonneg(c_name)
+
+    def mark_always_nonneg(self, c_name: str) -> None:
+        self.always_nonneg.add(c_name)
+        self.refine_bound(c_name, 0, None)
+        self.add_poly_le({c_name: -1}, 0)
 
     def add_poly_le(self, coeffs: Dict[str, int], rhs: int) -> None:
         """Record exact linear inequality sum(coeffs[v]*v) <= rhs."""
@@ -4472,6 +4483,7 @@ class _C11Codegen:
         self._cur_tce_ctx = None
         self._fn_hoisted_slices = {}
         self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
+        self._fn_nonneg_names = self._collect_always_nonneg_names(fdef)
 
         self._var_dec_by_var_id = {d.var_id: d for d in fn_sc.decisions.values()}
         self._var_dec_by_ast_id = {}
@@ -6464,6 +6476,8 @@ class _C11Codegen:
             )
             # Record guard facts for newly bound integer / length-alias / slice bindings
             if is_int_type(ty):
+                if stmt.bind.name in self._fn_nonneg_names and not is_unsigned_int_type(ty):
+                    self._guard_state.mark_always_nonneg(c_name)
                 init_range = self._eval_guarded_const_range(stmt.init)
                 if init_range is not None:
                     self._guard_state.refine_bound(c_name, init_range[0], init_range[1])
@@ -12373,6 +12387,8 @@ class _C11Codegen:
                 storage=None,
             )
         )
+        if stmt.var in self._fn_nonneg_names and not is_unsigned_int_type(eff_var_ty):
+            self._guard_state.mark_always_nonneg(c_var)
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
         if const_lo is not None or const_hi is not None:
@@ -16448,6 +16464,225 @@ class _C11Codegen:
 
         _walk(node)
         return out
+
+    def _params_checked_nonneg(self, fdef: FnDef) -> Set[str]:
+        """Parameters known `>= 0` before the first binding of the body.
+
+        From `requires`, and from leading `guard` / `if ... { return }` checks
+        that bind and assign nothing themselves.
+        """
+        params = {p.name for p in fdef.params}
+        found: Set[str] = set()
+
+        def _facts(cond: Expr, holds: bool) -> None:
+            if isinstance(cond, UnaryExpr) and cond.op == "!":
+                _facts(cond.operand, not holds)
+            elif isinstance(cond, ChainedCmpExpr):
+                if holds:
+                    for k, op in enumerate(cond.ops):
+                        _compare(op, cond.operands[k], cond.operands[k + 1], True)
+            elif isinstance(cond, BinExpr):
+                if cond.op == ("&&" if holds else "||"):
+                    _facts(cond.left, holds)
+                    _facts(cond.right, holds)
+                else:
+                    _compare(cond.op, cond.left, cond.right, holds)
+
+        def _compare(op: str, left: Expr, right: Expr, holds: bool) -> None:
+            if isinstance(right, IdentExpr) and right.name in params:
+                op = {"<": ">", "<=": ">=", ">": "<", ">=": "<="}.get(op, op)
+                left, right = right, left
+            if not (isinstance(left, IdentExpr) and left.name in params):
+                return
+            k = self._const_int_expr(right)
+            if k is None or op not in ("<", "<=", ">", ">="):
+                return
+            if not holds:
+                op = {"<": ">=", "<=": ">", ">": "<=", ">=": "<"}[op]
+            if (op == ">=" and k >= 0) or (op == ">" and k >= -1):
+                found.add(left.name)
+
+        for req in fdef.requires:
+            if self._contracts_mode != "debug" or id(req) in self._contract_proved_ids:
+                _facts(req, True)
+        for stmt in fdef.body.stmts:
+            check = stmt.expr if isinstance(stmt, ExprStmt) else None
+            if not isinstance(check, IfExpr) or check.else_branch is not None or check.cond_inits:
+                break
+            leaves = check.must_diverge or (
+                bool(check.then_block.stmts)
+                and check.then_block.tail_expr is None
+                and isinstance(check.then_block.stmts[-1], ReturnStmt)
+            )
+            inside: List[Any] = [check.then_block]
+            while inside:
+                part = inside.pop()
+                if isinstance(part, (LetStmt, AssignStmt)):
+                    leaves = False
+                elif isinstance(part, (tuple, list)):
+                    inside.extend(part)
+                elif is_dataclass(part) and not isinstance(part, SourceSpan):
+                    inside.extend(getattr(part, f.name) for f in fields(part))
+            if not leaves:
+                break
+            _facts(check.cond, False)
+        return found
+
+    def _collect_always_nonneg_names(self, fdef: FnDef) -> Set[str]:
+        """Locals of `fdef` that can never hold a negative value.
+
+        A name qualifies when every binding is a `let` with a value or a `for`
+        variable, it is never borrowed, and every value written to it is
+        non-negative provided the qualifying names are. Signed `+` and `*` trap
+        on overflow, so induction over the writes holds: `i := pos` with
+        `pos >= 0` followed by `i += 1` anywhere stays non-negative.
+        Anything not recognised disqualifies the name.
+        """
+        writes: Dict[str, List[Tuple[Optional[str], Expr]]] = {}
+        banned: Set[str] = set()
+        bound: Set[str] = set()
+
+        counted = 0  # depth of `for` loops with constant bounds
+
+        def _walk(node: Any) -> None:
+            nonlocal counted
+            if isinstance(node, (tuple, list)):
+                for child in node:
+                    _walk(child)
+                return
+            if not is_dataclass(node) or isinstance(node, (SourceSpan, IdentExpr, TypeExpr)):
+                return
+            if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+                if node.init is None or node.is_uninit or isinstance(node.init, UninitExpr):
+                    banned.add(node.bind.name)
+                else:
+                    bound.add(node.bind.name)
+                    writes.setdefault(node.bind.name, []).append((None, node.init))
+                _walk(node.init)
+                return
+            if isinstance(node, ForStmt):
+                bound.add(node.var)
+                writes.setdefault(node.var, []).append((None, node.start))
+                _walk((node.start, node.end, node.invariants, node.decreases))
+                constant = self._const_int_expr(node.start) is not None and self._const_int_expr(node.end) is not None
+                counted += constant
+                _walk(node.body)
+                counted -= constant
+                return
+            if isinstance(node, AssignStmt):
+                if isinstance(node.target, IdentExpr):
+                    writes.setdefault(node.target.name, []).append((node.op, node.value))
+                    if counted:
+                        # accumulators of such loops may be emitted without the
+                        # overflow trap this induction rests on
+                        banned.add(node.target.name)
+                elif not isinstance(node.target, (FieldExpr, IndexExpr)):
+                    stack: List[Any] = [node.target]
+                    while stack:
+                        part = stack.pop()
+                        if isinstance(part, IdentExpr):
+                            banned.add(part.name)
+                        elif isinstance(part, (tuple, list)):
+                            stack.extend(part)
+                        elif is_dataclass(part) and not isinstance(part, SourceSpan):
+                            stack.extend(getattr(part, f.name) for f in fields(part))
+            if isinstance(node, UnaryExpr) and node.op == "&" and isinstance(node.operand, IdentExpr):
+                banned.add(node.operand.name)
+            if isinstance(node, CallExpr):
+                _ban_borrowed_args(node)
+            for f in fields(node):
+                value = getattr(node, f.name)
+                if isinstance(value, str):
+                    banned.add(value)
+                elif isinstance(value, tuple):
+                    banned.update(v for v in value if isinstance(v, str))
+                _walk(value)
+
+        def _ban_borrowed_args(call: CallExpr) -> None:
+            ct = self.tc.call_targets.get(id(call))
+            args = list(call.args)
+            if ct is not None and ct.kind == "builtin" and ct.name in ("min", "max", "clamp", "abs"):
+                return
+            info = None
+            if ct is not None and ct.kind in ("fn", "method"):
+                info = self.tc.fns.get(ct.name) or self.tc.extern_fns.get(ct.name)
+                if ct.kind == "method" and isinstance(call.callee, FieldExpr):
+                    args = [call.callee.target, *args]
+            elif isinstance(call.callee, FieldExpr):
+                args = [call.callee.target, *args]
+            for index, arg in enumerate(args):
+                if not isinstance(arg, IdentExpr):
+                    continue
+                if info is None or index >= len(info.params) or info.params[index].by_ref or info.params[index].is_mut:
+                    banned.add(arg.name)
+
+        _walk(fdef.body)
+        params = {p.name for p in fdef.params}
+        names = {n for n in bound if n not in banned and n not in params}
+        guarded = self._params_checked_nonneg(fdef) - bound - banned - set(writes)
+
+        def _nonneg(e: Expr, depth: int = 0) -> bool:
+            if depth > 12:
+                return False
+            if isinstance(e, LitExpr):
+                return e.kind in ("int", "byte") and isinstance(e.value, int) and e.value >= 0
+            if isinstance(e, CastExpr):
+                src = self.tc.type_of(e.expr)
+                dst = self.tc.type_of(e)
+                if is_unsigned_int_type(dst):
+                    return True
+                return (
+                    is_int_type(src)
+                    and is_int_type(dst)
+                    and self._is_lossless_widening_cast(src, dst)
+                    and _nonneg(e.expr, depth + 1)
+                )
+            ety = self.tc.type_of(e)
+            if is_unsigned_int_type(ety):
+                return True
+            if isinstance(e, IdentExpr):
+                if e.name in names or e.name in guarded:
+                    return True
+                info = self.tc.consts.get(e.name)
+                return (
+                    info is not None and info.const_int is not None and info.const_int >= 0
+                    and e.name not in bound and e.name not in banned
+                )
+            if isinstance(e, TernaryExpr):
+                return _nonneg(e.then_expr, depth + 1) and _nonneg(e.else_expr, depth + 1)
+            if isinstance(e, BinExpr):
+                if e.op in ("+", "*", "|", "^"):
+                    return _nonneg(e.left, depth + 1) and _nonneg(e.right, depth + 1)
+                if e.op in ("/", "%"):
+                    k = self._const_int_expr(e.right)
+                    return k is not None and k >= 1 and _nonneg(e.left, depth + 1)
+                if e.op == ">>":
+                    return _nonneg(e.left, depth + 1)
+                if e.op == "&":
+                    return _nonneg(e.left, depth + 1) or _nonneg(e.right, depth + 1)
+                return False
+            if isinstance(e, CallExpr):
+                ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind == "builtin" and ct.name in ("min", "max"):
+                    each = [_nonneg(a, depth + 1) for a in e.args]
+                    return all(each) if ct.name == "min" else any(each)
+                ens = self._ensures_range(e)
+                return ens is not None and ens[0] >= 0
+            return False
+
+        def _keeps(op: Optional[str], value: Expr) -> bool:
+            if op is None or op in ("+", "*", "|", "^"):
+                return _nonneg(value)
+            if op in ("/", "%"):
+                k = self._const_int_expr(value)
+                return k is not None and k >= 1
+            return op in (">>", "&")
+
+        while True:
+            dropped = {n for n in names if not all(_keeps(op, v) for op, v in writes.get(n, ()))}
+            if not dropped:
+                return names
+            names -= dropped
 
     def _is_nibble_proven_simd(self, expr: Expr) -> bool:
         """Return True iff every byte lane of `expr` (u8x16/u8x32) is statically proven in [0..15]."""
