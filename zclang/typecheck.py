@@ -8869,20 +8869,38 @@ class TypeChecker:
                 return None
             a1, b1 = la
             a2, b2 = ra
+            res: Optional[Tuple[int, int]] = None
             if expr.op in ("+", "+%"):
-                return (a1 + a2, b1 + b2)
-            if expr.op in ("-", "-%"):
-                return (a1 - a2, b1 - b2)
-            if expr.op in ("*", "*%"):
+                res = (a1 + a2, b1 + b2)
+            elif expr.op in ("-", "-%"):
+                res = (a1 - a2, b1 - b2)
+            elif expr.op in ("*", "*%"):
                 if a1 == 0:
-                    return (b1 * a2, b1 * b2)
-                if a2 == 0:
-                    return (a1 * b2, b1 * b2)
-                return None
-            if expr.op == "<<" and a2 == 0 and 0 <= b2 <= 62:
+                    res = (b1 * a2, b1 * b2)
+                elif a2 == 0:
+                    res = (a1 * b2, b1 * b2)
+            elif expr.op == "<<" and a2 == 0 and 0 <= b2 <= 62:
                 scale = 1 << b2
-                return (a1 * scale, b1 * scale)
+                res = (a1 * scale, b1 * scale)
+            if res is not None and self._par_wraps_together(expr, res[0]):
+                return None
+            return res
         return None
+
+    def _par_wraps_together(self, expr: BinExpr, a: int) -> bool:
+        """True if wrapping may send two iterations to one index. An even stride
+        `a` repeats every `2 ** (width - twos)` turns; an odd one never does."""
+        if a == 0 or a % 2:
+            return False
+        ty = self.expr_types.get(id(expr))
+        info = parse_int_prim_name(getattr(ty, "name", ""))
+        if info is None or (info[0] and not expr.op.endswith("%") and expr.op != "<<"):
+            return False  # signed arithmetic traps instead of wrapping
+        period_bits = info[1] - ((a & -a).bit_length() - 1)
+        if self._par_range is None:
+            return period_bits < 48  # more turns than a program can run
+        lo, hi = self._par_range
+        return period_bits < 0 or hi - lo > (1 << period_bits)
 
     def _par_cast_keeps_apart(self, cast: CastExpr, inner: Optional[Tuple[int, int]]) -> bool:
         """True if the cast cannot send two iterations to one index: it does not
@@ -9192,12 +9210,16 @@ class TypeChecker:
                 ra = self._extract_par_affine(tr, loop_var, local_affine)
                 if la is not None and la[0] != 0 and la[1] == 0:
                     s_sym = _is_invariant_sym(tr)
+                    if isinstance(s_sym, int) and self._par_wraps_together(t, la[0] * s_sym):
+                        return None
                     if s_sym is not None and (not isinstance(s_sym, int) or s_sym > 0):
                         if mul_stride is None:
                             mul_stride = (s_sym, sgn * la[0])
                             matched_mul = True
                 elif ra is not None and ra[0] != 0 and ra[1] == 0:
                     s_sym = _is_invariant_sym(tl)
+                    if isinstance(s_sym, int) and self._par_wraps_together(t, ra[0] * s_sym):
+                        return None
                     if s_sym is not None and (not isinstance(s_sym, int) or s_sym > 0):
                         if mul_stride is None:
                             mul_stride = (s_sym, sgn * ra[0])

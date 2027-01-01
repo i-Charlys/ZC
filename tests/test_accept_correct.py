@@ -52,6 +52,7 @@ ACCEPTED = {
     "shift until zero": BITS % 1,
     "write at an offset": PAR % ("half", "t[half + i] = i"),
     "write below an offset": PAR % ("half", "t[i + half] = t[i + half] + 1"),
+    "even stride that fits": PAR % ("100", "t[i64(u32(i) * 2u32)] = i"),
     "narrow cast that fits": PAR % ("16", "t[i64(i as u8)] = i"),
 }
 
@@ -65,6 +66,11 @@ REFUSED = {
     "offset write over the next slot": PAR % ("half - 1", "t[half + i] = t[half + i + 1]"),
     "offset that moves": PAR % ("half", "k := half\n k = k - i\n t[k + i] = i"),
     "narrow cast that wraps": PAR % ("100000", "t[i as u8] = i"),
+    "even stride that wraps": """fn fill(t: i64[]) {
+    par for i in 0u8..200u8 { t[i64(i * 2u8)] = i64(i) }
+}
+fn main() -> i64 { a := [0i64; 512]; fill(a[0..512]); 0 }
+""",
     "write in a deferred block": """fn main() -> i64 {
     total := 0
     par for i in 0..100000 {
