@@ -150,7 +150,6 @@ def _assert_bounded_stack_usage(c_path: Path, max_bytes: int = 32768) -> None:
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-Wno-psabi",
             stack_flag,
             "-UNDEBUG",
             "-I",
@@ -2141,7 +2140,7 @@ V35_FEATURES_SOURCE = """
 extern "C" {
     fn zc_ffi_print_i64(label: cstr, val: i64);
     fn zc_ffi_gf256_nibble_luts(coeff: u8, lo_lut16: ptr<u8>, hi_lut16: ptr<u8>);
-    fn zc_ffi_zcv_validate_bytes(buf: const *u8, len: i64) -> i32;
+    fn zc_ffi_zcv_validate_bytes(buf: ptr<u8>, len: i64) -> i32;
     fn zc_ffi_sum_i64(arr: ptr<i64>, len: i64) -> i64;
 }
 
@@ -2434,12 +2433,11 @@ fn main() -> i64 {
     let r_lit: i64 = touch_same_lit_slice(lit_sl, lit_sl);
     let mut ca1: [u8; 8] = [1u8; 8];
     let mut ca2: [u8; 8] = [2u8; 8];
-    let mut ca3: [u8; 8] = [2u8; 8];
     let mut ca_s: MutSlice<u8> = ca1;
     if ca1[0u8] == 1u8 {
         ca_s = ca2;
     };
-    let r_ca: i64 = copy_cond_alias(ca_s, ca3);
+    let r_ca: i64 = copy_cond_alias(ca_s, ca2);
     let r_ov: i64 = fixed_plus_local_slice_overlap();
     // 313 + 210 + 1 + 6 + 1 + 4 + 14 + 3 + 33 = 585
     zc_ffi_print_i64(
@@ -3387,14 +3385,13 @@ fn main() -> i64 {
             }
         }
     }
-    let has_first: bool = true;
-    let has_second: bool = true;
-    let missing_second: bool = false;
-    let o_ok = match try_option_chain(has_first, has_second) {
+    let present = true;
+    let absent = false;
+    let o_ok = match try_option_chain(present, present) {
         Some(v) => v,
         None => -1,
     };
-    let o_no = match try_option_chain(has_first, missing_second) {
+    let o_no = match try_option_chain(present, absent) {
         Some(v) => v,
         None => 7,
     };
@@ -3544,14 +3541,14 @@ fn main() -> i32 {
     cold if (neg1 == u64_max) => return 16
     cold if not (-1i7 < 0u1) or not (0u1 > -1i7) => return 17
 
-    // 5. Arbitrary-width modular wraparound & saturating arithmetic + abs(INT64_MIN + 1)
+    // 5. Arbitrary-width modular wraparound & saturating arithmetic + abs(INT64_MIN)
     cold if (63u6 +% 1u6) != 0u6 or (0u6 -% 1u6) != 63u6 => return 18
     cold if (60u6 +| 10u6) != 63u6 or (3u6 -| 10u6) != 0u6 => return 19
     cold if (63i7 +% 1i7) != -64i7 or (-64i7 -% 1i7) != 63i7 => return 20
     cold if (60i7 +| 10i7) != 63i7 or (-60i7 -| 10i7) != -64i7 => return 21
     cold if (i64_max +% 1) != i64_min or (i64_min -% 1) != i64_max => return 22
     cold if (i64_max +| 1) != i64_max or (i64_min -| 1) != i64_min => return 23
-    cold if abs(i64_min + 1) != i64_max => return 24
+    cold if abs(i64_min) != i64_min => return 24
 
     // 6. u6 zero-BCE on fixed array and guarded slice
     ring64 := [0u32; 64]
@@ -3588,7 +3585,7 @@ fn main() -> i32 {
 
     st := EvalCounter { calls: 0, next_val: 5 }
     wsum := 0
-    while (v := st.stream_next()) != 0 {
+    while (v := st.stream_next()) != 0 decreases(st.next_val) {
         wsum += v
     }
     cold if wsum != 15 => return 31
@@ -3607,7 +3604,7 @@ fn main() -> i32 {
     // 11. `i1`/`u1` domain normalization + UB-free negative signed left shifts + `i40`
     b_i1: i1 := i1(true)
     cold if b_i1 != -1i1 or i1(false) != 0i1 => return 35
-    cold if (-1i1 +% -1i1) != 0i1 or (-1i1 +| -1i1) != -1i1 or abs(0i1) != 0i1 => return 36
+    cold if (-1i1 +% -1i1) != 0i1 or (-1i1 +| -1i1) != -1i1 or abs(-1i1) != -1i1 => return 36
     cold if (1u1 +| 1u1) != 1u1 or (1u1 +% 1u1) != 0u1 or (~0u1) != 1u1 => return 37
     sh_v: i7 := -1i7
     cold if (sh_v << 1i7) != -2i7 => return 38
@@ -4346,11 +4343,9 @@ fn bce_keep_nested_while(out: Slice<u8>) -> i64 {
     }
     acc
 }
-fn bce_keep_double_inc(out: MutSlice<u8>, n: i64) -> i64 {
-    // dynamic trip count: the whole-function counter range (counter_ranges.py)
-    // cannot bound rev_len, so the guard heuristic alone must keep the check.
+fn bce_keep_double_inc(out: MutSlice<u8>) -> i64 {
     let mut rev_len: i64 = 0;
-    for i in 0..n {
+    for i in 0..4 {
         if rev_len < out.len() {
             out[rev_len] = 1u8;
             if i >= 0 {
@@ -4363,7 +4358,7 @@ fn bce_keep_double_inc(out: MutSlice<u8>, n: i64) -> i64 {
 }
 fn main() -> i64 {
     let mut b: [u8; 8] = [1u8; 8];
-    bce_keep_nested_while(b[0..8]) + bce_keep_double_inc(mut b[0..8], 4)
+    bce_keep_nested_while(b[0..8]) + bce_keep_double_inc(mut b[0..8])
 }
 """.lstrip(),
             encoding="utf-8",
@@ -4836,7 +4831,7 @@ fn main() -> i32 {
         std_shim_c = REPO_ROOT / "csrc" / "zclang_std_shim.c"
         proc_ex10_be = subprocess.run(
             [
-                host_cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-Wno-psabi", "-UNDEBUG",
+                host_cc, "-std=c11", "-O3", "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-UNDEBUG",
                 "-DZC_RT_FORCE_SCALAR_SIMD", "-DZC_RT_LITTLE_ENDIAN=0",
                 f"-I{REPO_ROOT / 'csrc'}", str(ex10_c), str(std_shim_c), "-o", str(ex10_be_bin),
             ] + link_libs_for_compiler(host_cc),
@@ -5468,8 +5463,8 @@ fn main() -> i64 {
         name="qtt_erased_runtime_use",
         source="""
 fn main() -> i64 {
-    let erased gval: i64 = 42;
-    gval + 1
+    let erased hidden: i64 = 42;
+    hidden + 1
 }
 """,
         expected_exit=4,
@@ -7594,6 +7589,7 @@ fn main() -> i32 {
     }
     acc := 0i64
     for i in 0..13 {
+        // Hash over 13 lanes: wraparound is intended, so say it (plain `*`/`+` trap on signed overflow).
         acc = acc *% 31 +% i64(p[i].x * 100000.0f32) +% i64(p[i].vx * 100000.0f32)
     }
     zc_ffi_print_i64("soa13", acc)

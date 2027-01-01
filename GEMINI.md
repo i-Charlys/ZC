@@ -8,7 +8,7 @@
 
 ## ZC Language & Single-Compiler Invariants
 - Keep `zclang/` as the single canonical compiler direction (supporting `--cc zig --target ...` and `--backend compcert`); do not grow divergent parallel frontends.
-- Enforce ZC's single canonical syntax (`:=`, `const T[]`/`T[]`, `T ! E`, `?T`, `*T`, `switch`, `stop`/`next`, `.`): all new or edited `.zc` files must pass `--strict-syntax` (`E4002`) and `zc fmt --check`. Never introduce legacy syntax (`let`, `Slice<T>`, `MutSlice<T>`, `Result<T, E>`, `ptr<T>`, `match`, `break`, `continue`, `::`).
+- Enforce ZC's single canonical syntax (`:=`, `const T[]`/`mut T[]`, `T ! E`, `?T`, `*T`, `switch`, `stop`/`next`, `.`): all new or edited `.zc` files must pass `--strict-syntax` (`E4002`) and `zc fmt --check`. Never introduce legacy syntax (`let`, `Slice<T>`, `MutSlice<T>`, `Result<T, E>`, `ptr<T>`, `match`, `break`, `continue`, `::`).
 - Preserve the zero-borrow-checker safety model (no Rust-style `'a` lifetime annotations): rely on Law of Exclusivity (`E2012`), non-escaping slices (`E3007`), 64-bit MMU virtual address stability (`ZcVmemRegion`), static Farkas disjoint-write proofs (`E5101`/`E5102`), and lock-free `ZcSeqLock`/`ZcTripleBuf`.
 
 ## Hardware-First Data Plane & ARM64 SoC (DMA / UMA)

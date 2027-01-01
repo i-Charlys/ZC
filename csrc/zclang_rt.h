@@ -9,6 +9,21 @@
 #ifndef ZCLANG_RT_H
 #define ZCLANG_RT_H
 
+/* GCC wrong-code: `ipa-modref` can lose the store made by a scalar tail after a vector loop (the
+ * shape of every `soa` loop), so the element reads back as if never written, silently.
+ * Reproduced on 12.4, 13.3 and 14.1; not on 11.4, 12.5, 13.4, 14.2 or 15.2.
+ * Set here rather than on zc's command line so that `--emit-c` output is covered too. */
+#if defined(__GNUC__) && !defined(__clang__)
+#  if (__GNUC__ == 12 && __GNUC_MINOR__ < 5) || (__GNUC__ == 13 && __GNUC_MINOR__ < 4) || \
+      (__GNUC__ == 14 && __GNUC_MINOR__ < 2)
+#    pragma GCC optimize ("no-ipa-modref")
+#  endif
+/* A hoisted loop runs unchecked only after its interval test. GCC reads that body even when
+ * the test is always false, warns about iterations that never run, and `-Werror` rejects a
+ * program that would have stopped on its own check. */
+#  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+#endif
+
 #if !defined(_WIN32)
 #  ifndef _DEFAULT_SOURCE
 #    define _DEFAULT_SOURCE
@@ -31,7 +46,14 @@
 #  include <arm_neon.h>
 #  define ZC_RT_SIMD_NEON 1
 #elif !defined(ZC_RT_FORCE_SCALAR_SIMD) && (defined(__x86_64__) || defined(_M_X64) || defined(__SSE2__) || defined(__AVX2__))
-#  include <immintrin.h>
+   /* <immintrin.h> costs about 0.2 s of C compile time: a baseline x86-64
+      build only uses SSE2, so take the full header when a flag asks for more. */
+#  if defined(__SSE3__) || defined(__AVX__) || defined(__BMI__) || defined(__BMI2__) || \
+      defined(__POPCNT__) || defined(__LZCNT__) || (defined(_MSC_VER) && !defined(__clang__))
+#    include <immintrin.h>
+#  else
+#    include <emmintrin.h>
+#  endif
 #  define ZC_RT_SIMD_SSE 1
 #else
 #  define ZC_RT_SIMD_SCALAR 1
@@ -83,6 +105,17 @@
 #  endif
 #endif
 
+/* Indirect reads asked for a few loop rows ahead (zclang/prefetch.py). A hint only:
+ * tables smaller than ZC_PF_MIN_BYTES are taken to be in cache and left alone. */
+#ifndef ZC_PF_MIN_BYTES
+#  define ZC_PF_MIN_BYTES UINT64_C(4194304)
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)
+#  define ZC_PF(p, w) __builtin_prefetch((const void *)(p), (w), 3)
+#else
+#  define ZC_PF(p, w) ((void)(p))
+#endif
+
 #include "zc_region_dps.h"
 #include "zc_aara_stack.h"
 #define zc_zip_init zc_im_zip_init
@@ -101,7 +134,6 @@
 #  define ZC_MD_LITTLE_ENDIAN ZC_RT_LITTLE_ENDIAN
 #endif
 #include "zc_magic_div_simd.h"
-#include "zc_magic_div_gen.h"
 #include "zc_multi_bipolar.h"
 
 #ifdef ZCLANG_USE_PACKED_COMPACT
@@ -116,11 +148,6 @@
 extern "C" {
 #endif
 
-#if defined(__GNUC__) && !defined(__clang__) && !defined(__COMPCERT__)
-#  pragma GCC diagnostic push
-#  pragma GCC diagnostic ignored "-Wpsabi"
-#endif
-
 /* =========================================================================
  * 0. Runtime Trap / Bounds-Assertion Helpers
  * ========================================================================= */
@@ -130,6 +157,38 @@ _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_trap(const char *msg, 
             msg ? msg : "error",
             (unsigned long long)a,
             (unsigned long long)b);
+    abort();
+}
+
+/* `assert(cond[, "msg"])` failures: source location, then both operands when the
+ * condition is a scalar comparison. */
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_head(const char *where, const char *msg) {
+    fprintf(stderr, "zclang assertion failed at %s%s%s\n", where, msg ? ": " : "", msg ? msg : "");
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail(const char *where, const char *msg) {
+    zc_rt_assert_head(where, msg);
+    abort();
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_i64(const char *where, const char *msg,
+                                                                        int64_t a, int64_t b) {
+    zc_rt_assert_head(where, msg);
+    fprintf(stderr, "  left:  %lld\n  right: %lld\n", (long long)a, (long long)b);
+    abort();
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_u64(const char *where, const char *msg,
+                                                                        uint64_t a, uint64_t b) {
+    zc_rt_assert_head(where, msg);
+    fprintf(stderr, "  left:  %llu\n  right: %llu\n", (unsigned long long)a, (unsigned long long)b);
+    abort();
+}
+
+_Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_f64(const char *where, const char *msg,
+                                                                        double a, double b) {
+    zc_rt_assert_head(where, msg);
+    fprintf(stderr, "  left:  %.17g\n  right: %.17g\n", a, b);
     abort();
 }
 
@@ -206,7 +265,6 @@ static inline uint64_t zc_rt_align32_u64(uint64_t n) {
 
 typedef struct {
     ZcRegionStack *rs;
-    uint8_t       *stack_data; /* non-NULL => promoted directly to CPU hardware stack! */
     ZcDpsCursor    cur;
     uint32_t       elem_size;
     uint32_t       len;
@@ -214,9 +272,7 @@ typedef struct {
 } ZcRtLifoArray;
 
 static inline bool zc_rt_lifo_is_readable(const ZcRtLifoArray *arr) {
-    if (!arr || arr->elem_size == 0u) return false;
-    if (ZC_RT_LIKELY(arr->stack_data != NULL)) return true;
-    if (!arr->rs) return false;
+    if (!arr || !arr->rs || arr->elem_size == 0u) return false;
     if (arr->cur.active) {
         return zc_dps_validate_cursor(arr->rs, &arr->cur) == ZC_RD_OK;
     }
@@ -226,25 +282,6 @@ static inline bool zc_rt_lifo_is_readable(const ZcRtLifoArray *arr) {
     s.start_off = arr->cur.start_off;
     s.len_bytes = arr->cur.cur_off - arr->cur.start_off;
     return zc_dps_validate_slice(arr->rs, s) == ZC_RD_OK;
-}
-
-static inline void zc_rt_lifo_init_stack(
-    ZcRtLifoArray *arr,
-    void *stack_buf,
-    uint32_t cap,
-    uint32_t elem_size
-) {
-    arr->rs            = NULL;
-    arr->stack_data    = (uint8_t *)stack_buf;
-    arr->cur.region    = 0u;
-    arr->cur.gen       = 0u;
-    arr->cur.start_off = 0u;
-    arr->cur.cur_off   = 0u;
-    arr->cur.lim_off   = 0u;
-    arr->cur.active    = false;
-    arr->elem_size     = elem_size;
-    arr->len           = 0u;
-    arr->cap           = cap;
 }
 
 static inline void zc_rt_lifo_init(
@@ -273,90 +310,26 @@ static inline void zc_rt_lifo_init(
     arr->cap       = cap;
 }
 
-static inline void zc_rt_lifo_push_sz(ZcRtLifoArray *arr, const void *elem, size_t esz) {
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        if (ZC_RT_UNLIKELY(arr->len >= arr->cap)) {
-            zc_rt_trap("lifo_push capacity overflow", (uint64_t)arr->len, (uint64_t)arr->cap);
-        }
-        memcpy(arr->stack_data + (size_t)arr->len * esz, elem, esz);
-        arr->len++;
-        return;
-    }
-    if (ZC_RT_UNLIKELY(!arr || !arr->rs || !elem)) {
+static inline void zc_rt_lifo_push(ZcRtLifoArray *arr, const void *elem) {
+    if (!arr || !arr->rs || !elem) {
         zc_rt_trap("lifo_push invalid arg", 0u, 0u);
     }
     ZcRdStatus st = zc_dps_validate_cursor(arr->rs, &arr->cur);
-    if (ZC_RT_UNLIKELY(st != ZC_RD_OK)) {
+    if (st != ZC_RD_OK) {
         zc_rt_trap("lifo_push inactive/stale cursor", (uint64_t)(int64_t)st, 0u);
     }
-    if (ZC_RT_UNLIKELY(arr->len >= arr->cap)) {
+    if (arr->len >= arr->cap) {
         zc_rt_trap("lifo_push capacity overflow", (uint64_t)arr->len, (uint64_t)arr->cap);
     }
     size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
                   (size_t)arr->cur.start_off;
-    size_t off  = base + (size_t)arr->len * esz;
-    memcpy(arr->rs->buf + off, elem, esz);
+    size_t off  = base + (size_t)arr->len * (size_t)arr->elem_size;
+    memcpy(arr->rs->buf + off, elem, (size_t)arr->elem_size);
     arr->len++;
-    arr->cur.cur_off = arr->cur.start_off + arr->len * (uint32_t)esz;
-}
-
-typedef struct {
-    uint8_t *data;
-    uint32_t len;
-    uint32_t cap;
-    bool     valid;
-} ZcRtLifoPushView;
-
-static inline ZcRtLifoPushView zc_rt_lifo_push_begin(ZcRtLifoArray *arr) {
-    ZcRtLifoPushView v;
-    v.data  = NULL;
-    v.len   = 0u;
-    v.cap   = 0u;
-    v.valid = false;
-    if (ZC_RT_UNLIKELY(!arr || arr->elem_size == 0u)) return v;
-    if (ZC_RT_LIKELY(arr->stack_data != NULL)) {
-        v.data  = arr->stack_data;
-        v.len   = arr->len;
-        v.cap   = arr->cap;
-        v.valid = true;
-        return v;
-    }
-    if (ZC_RT_UNLIKELY(!arr->rs)) return v;
-    if (ZC_RT_UNLIKELY(zc_dps_validate_cursor(arr->rs, &arr->cur) != ZC_RD_OK)) return v;
-    size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
-                  (size_t)arr->cur.start_off;
-    v.data  = arr->rs->buf + base;
-    v.len   = arr->len;
-    v.cap   = arr->cap;
-    v.valid = true;
-    return v;
-}
-
-static inline void zc_rt_lifo_push_commit(ZcRtLifoArray *arr, uint32_t new_len) {
-    arr->len = new_len;
-    if (arr->stack_data == NULL) {
-        arr->cur.cur_off = arr->cur.start_off + new_len * arr->elem_size;
-    }
-}
-
-static inline void zc_rt_lifo_push(ZcRtLifoArray *arr, const void *elem) {
-    if (ZC_RT_UNLIKELY(!arr)) {
-        zc_rt_trap("lifo_push invalid arg", 0u, 0u);
-    }
-    zc_rt_lifo_push_sz(arr, elem, (size_t)arr->elem_size);
+    arr->cur.cur_off = arr->cur.start_off + arr->len * arr->elem_size;
 }
 
 static inline void zc_rt_lifo_pop(ZcRtLifoArray *arr, void *out_elem) {
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        if (ZC_RT_UNLIKELY(arr->len == 0u)) {
-            zc_rt_trap("lifo_pop empty array", 0u, 0u);
-        }
-        arr->len--;
-        if (out_elem != NULL) {
-            memcpy(out_elem, arr->stack_data + (size_t)arr->len * (size_t)arr->elem_size, (size_t)arr->elem_size);
-        }
-        return;
-    }
     if (!arr || !arr->rs) {
         zc_rt_trap("lifo_pop invalid arg", 0u, 0u);
     }
@@ -378,13 +351,6 @@ static inline void zc_rt_lifo_pop(ZcRtLifoArray *arr, void *out_elem) {
 }
 
 static inline void zc_rt_lifo_get(const ZcRtLifoArray *arr, uint32_t idx, void *out_elem) {
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        if (ZC_RT_UNLIKELY(idx >= arr->len)) {
-            zc_rt_trap("lifo_get index OOB", (uint64_t)idx, (uint64_t)arr->len);
-        }
-        memcpy(out_elem, arr->stack_data + (size_t)idx * (size_t)arr->elem_size, (size_t)arr->elem_size);
-        return;
-    }
     if (!zc_rt_lifo_is_readable(arr) || !out_elem) {
         zc_rt_trap("lifo_get invalid/stale array", (uint64_t)idx, 0u);
     }
@@ -398,13 +364,6 @@ static inline void zc_rt_lifo_get(const ZcRtLifoArray *arr, uint32_t idx, void *
 }
 
 static inline void zc_rt_lifo_set(ZcRtLifoArray *arr, uint32_t idx, const void *elem) {
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        if (ZC_RT_UNLIKELY(idx >= arr->len)) {
-            zc_rt_trap("lifo_set index OOB", (uint64_t)idx, (uint64_t)arr->len);
-        }
-        memcpy(arr->stack_data + (size_t)idx * (size_t)arr->elem_size, elem, (size_t)arr->elem_size);
-        return;
-    }
     if (!arr || !arr->rs || !elem) {
         zc_rt_trap("lifo_set invalid arg", (uint64_t)idx, 0u);
     }
@@ -430,9 +389,6 @@ static inline uint32_t zc_rt_lifo_cap(const ZcRtLifoArray *arr) {
 }
 
 static inline void zc_rt_lifo_seal(ZcRtLifoArray *arr, ZcPackedSlice *out_slice) {
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        return;
-    }
     if (!arr || !arr->rs) {
         zc_rt_trap("lifo_seal invalid arg", 0u, 0u);
     }
@@ -445,9 +401,6 @@ static inline void zc_rt_lifo_seal(ZcRtLifoArray *arr, ZcPackedSlice *out_slice)
 }
 
 static inline void *zc_rt_lifo_raw_ptr(ZcRtLifoArray *arr) {
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        return (void *)arr->stack_data;
-    }
     if (!zc_rt_lifo_is_readable(arr)) {
         zc_rt_trap("lifo_raw_ptr invalid/stale array", 0u, 0u);
     }
@@ -1483,13 +1436,6 @@ static inline bool zc_rt_disjoint_ranges(
 
 static inline ZcRtConstContigView zc_rt_lifo_view_ro(const ZcRtLifoArray *arr) {
     ZcRtConstContigView v = {0};
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        v.data      = arr->stack_data;
-        v.len       = arr->len;
-        v.elem_size = arr->elem_size;
-        v.valid     = true;
-        return v;
-    }
     if (!zc_rt_lifo_is_readable(arr)) return v;
     size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
                   (size_t)arr->cur.start_off;
@@ -1502,13 +1448,6 @@ static inline ZcRtConstContigView zc_rt_lifo_view_ro(const ZcRtLifoArray *arr) {
 
 static inline ZcRtContigView zc_rt_lifo_view_rw(ZcRtLifoArray *arr) {
     ZcRtContigView v = {0};
-    if (ZC_RT_LIKELY(arr && arr->stack_data != NULL)) {
-        v.data      = arr->stack_data;
-        v.len       = arr->len;
-        v.elem_size = arr->elem_size;
-        v.valid     = true;
-        return v;
-    }
     if (!arr || !arr->rs || arr->elem_size == 0u) return v;
     if (zc_dps_validate_cursor(arr->rs, &arr->cur) != ZC_RD_OK) return v;
     size_t base = (size_t)arr->rs->frames[arr->cur.region].base_off +
@@ -1726,6 +1665,16 @@ static inline ZcRtIdxRange zc_rt_irange_span(int64_t lo, int64_t hi_incl) {
     return r;
 }
 
+/* Values of `for i in lo..hi_excl`; not ok when the loop is empty, so `hi_excl - 1` is never INT64_MIN - 1. */
+static inline ZcRtIdxRange zc_rt_irange_half_open(int64_t lo, int64_t hi_excl) {
+    ZcRtIdxRange r = { 0, 0, false };
+    if (lo >= hi_excl) return r;
+    r.lo = lo;
+    r.hi = hi_excl - 1;
+    r.ok = true;
+    return r;
+}
+
 static inline ZcRtIdxRange zc_rt_irange_u64_span(uint64_t lo, uint64_t hi_excl) {
     ZcRtIdxRange r = { 0, 0, false };
     if (lo >= hi_excl) return r;
@@ -1862,51 +1811,57 @@ static inline int64_t zc_rt_i64_neg_chk(int64_t a) {
 }
 
 static inline int32_t zc_rt_i32_add_chk(int32_t a, int32_t b) {
-#if defined(__GNUC__) || defined(__clang__)
-    int32_t out = 0;
-    if (ZC_RT_UNLIKELY(__builtin_add_overflow(a, b, &out))) {
-        zc_rt_trap("signed i32 overflow in +", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
-    }
-    return out;
-#else
     int64_t s = (int64_t)a + (int64_t)b;
     if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
         zc_rt_trap("signed i32 overflow in +", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
     return (int32_t)s;
-#endif
 }
 
 static inline int32_t zc_rt_i32_sub_chk(int32_t a, int32_t b) {
-#if defined(__GNUC__) || defined(__clang__)
-    int32_t out = 0;
-    if (ZC_RT_UNLIKELY(__builtin_sub_overflow(a, b, &out))) {
-        zc_rt_trap("signed i32 overflow in -", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
-    }
-    return out;
-#else
     int64_t s = (int64_t)a - (int64_t)b;
     if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
         zc_rt_trap("signed i32 overflow in -", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
     return (int32_t)s;
-#endif
 }
 
 static inline int32_t zc_rt_i32_mul_chk(int32_t a, int32_t b) {
-#if defined(__GNUC__) || defined(__clang__)
-    int32_t out = 0;
-    if (ZC_RT_UNLIKELY(__builtin_mul_overflow(a, b, &out))) {
-        zc_rt_trap("signed i32 overflow in *", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
-    }
-    return out;
-#else
     int64_t s = (int64_t)a * (int64_t)b;
     if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
         zc_rt_trap("signed i32 overflow in *", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
     return (int32_t)s;
-#endif
+}
+
+/* Unsigned `/` and `%` wrap nothing, but a zero divisor is C undefined behaviour: trap like signed.
+ * A constant divisor folds the test away, so magic-number division is unchanged. */
+static inline uint32_t zc_rt_u32_div_chk(uint32_t a, uint32_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned division by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a / b;
+}
+
+static inline uint32_t zc_rt_u32_rem_chk(uint32_t a, uint32_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned remainder by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a % b;
+}
+
+static inline uint64_t zc_rt_u64_div_chk(uint64_t a, uint64_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned division by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a / b;
+}
+
+static inline uint64_t zc_rt_u64_rem_chk(uint64_t a, uint64_t b) {
+    if (ZC_RT_UNLIKELY(b == 0u)) {
+        zc_rt_trap("unsigned remainder by zero", (uint64_t)a, (uint64_t)b);
+    }
+    return a % b;
 }
 
 static inline int32_t zc_rt_i32_div_chk(int32_t a, int32_t b) {
@@ -1943,6 +1898,80 @@ static inline int64_t zc_rt_iW_check_range(int64_t val, uint32_t width, const ch
         zc_rt_trap(msg, (uint64_t)val, (uint64_t)width);
     }
     return val;
+}
+
+/* A recursion `return x + f(..)` or `x * f(..)` run as a loop meets its terms in the reverse
+ * of the source order. These accumulators keep what is needed to trap exactly when one of
+ * the partial results of the source would leave [lo, hi]. */
+typedef struct { int64_t hi; uint64_t lo; } zc_rt_wide;
+typedef struct { zc_rt_wide sum, min, max; } zc_rt_accsum;
+
+static inline int zc_rt_wide_less(zc_rt_wide a, zc_rt_wide b) {
+    return a.hi < b.hi || (a.hi == b.hi && a.lo < b.lo);
+}
+
+static inline zc_rt_wide zc_rt_wide_add(zc_rt_wide a, int64_t b) {
+    uint64_t lo = a.lo + (uint64_t)b;
+    a.hi += (b < 0 ? -1 : 0) + (lo < a.lo ? 1 : 0);
+    a.lo = lo;
+    return a;
+}
+
+static inline zc_rt_wide zc_rt_wide_sub(zc_rt_wide a, zc_rt_wide b) {
+    zc_rt_wide r;
+    r.hi = a.hi - b.hi - (a.lo < b.lo ? 1 : 0);
+    r.lo = a.lo - b.lo;
+    return r;
+}
+
+static inline void zc_rt_accsum_push(zc_rt_accsum *a, int64_t term) {
+    a->sum = zc_rt_wide_add(a->sum, term);
+    if (zc_rt_wide_less(a->sum, a->min)) a->min = a->sum;
+    if (zc_rt_wide_less(a->max, a->sum)) a->max = a->sum;
+}
+
+static inline int64_t zc_rt_accsum_finish(const zc_rt_accsum *a, int64_t base, int64_t lo, int64_t hi) {
+    zc_rt_wide total = zc_rt_wide_add(a->sum, base);
+    zc_rt_wide zero = {0, 0};
+    /* The partial results of the source are `total - p` for every prefix sum p of the loop. */
+    if (ZC_RT_UNLIKELY(zc_rt_wide_less(zc_rt_wide_add(zero, hi), zc_rt_wide_sub(total, a->min)) ||
+                       zc_rt_wide_less(zc_rt_wide_sub(total, a->max), zc_rt_wide_add(zero, lo)))) {
+        zc_rt_trap("signed integer overflow in a recursive sum", (uint64_t)base, total.lo);
+    }
+    return (int64_t)total.lo;
+}
+
+/* `mag` and `neg` describe the product of the terms since the last zero. */
+typedef struct { uint64_t mag; int neg, zero, lead_neg; } zc_rt_accprod;
+
+static inline uint64_t zc_rt_sat_mul_mag(uint64_t a, uint64_t b) {
+    return b != 0u && a > UINT64_MAX / b ? UINT64_MAX : a * b;
+}
+
+static inline void zc_rt_accprod_push(zc_rt_accprod *a, int64_t term) {
+    if (term == 0) {
+        a->mag = 1u;
+        a->neg = 0;
+        a->lead_neg = 0;
+        a->zero = 1;
+        return;
+    }
+    a->mag = zc_rt_sat_mul_mag(a->mag, term < 0 ? 0u - (uint64_t)term : (uint64_t)term);
+    a->neg ^= term < 0;
+    if (a->mag == 1u && a->neg) a->lead_neg = 1;
+}
+
+static inline int64_t zc_rt_accprod_finish(const zc_rt_accprod *a, int64_t base, int64_t lo, int64_t hi) {
+    (void)lo; /* always -hi - 1 */
+    if (base == 0) return 0;
+    uint64_t mag = zc_rt_sat_mul_mag(a->mag, base < 0 ? 0u - (uint64_t)base : (uint64_t)base);
+    int neg = a->neg ^ (base < 0);
+    uint64_t top = (uint64_t)hi + 1u;
+    if (ZC_RT_UNLIKELY(mag > top || (mag == top && (!neg || a->lead_neg)))) {
+        zc_rt_trap("signed integer overflow in a recursive product", (uint64_t)base, mag);
+    }
+    if (a->zero) return 0;
+    return (int64_t)(neg ? 0u - mag : mag);
 }
 
 static inline int64_t zc_rt_iW_add_chk(int64_t a, int64_t b, uint32_t width) {
@@ -3368,6 +3397,60 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
 /* =========================================================================
  * 9B. Portable First-Class 256-Bit SIMD Value Types (AVX2 / Dual-NEON / C11)
  * ========================================================================= */
+
+/* The compiler proved that no iteration of the next loop depends on another. */
+#if defined(__GNUC__) && !defined(__clang__)
+#  define ZC_IVDEP _Pragma("GCC ivdep")
+#else
+#  define ZC_IVDEP
+#endif
+
+/* True when `acc` plus or minus `n` products `x*y` cannot leave int64 at any step (n <= 1024).
+ * `bx` and `by` are the OR of `v ^ (v + v)` over each factor: no |v| exceeds the highest
+ * power of two in it (1 when it is zero, so a missing factor is passed as 0).
+ * Without 128-bit integers the caller takes its checked loop. */
+static inline uint64_t zc_rt_mag_bound(uint64_t bits) {
+    bits |= bits >> 1; bits |= bits >> 2; bits |= bits >> 4;
+    bits |= bits >> 8; bits |= bits >> 16; bits |= bits >> 32;
+    uint64_t top = bits - (bits >> 1);
+    return top ? top : 1u;
+}
+
+static inline int zc_rt_i64_sum_fits(int64_t acc, uint64_t bx, uint64_t by, uint64_t n) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 zc_u128;
+    zc_u128 term = (zc_u128)zc_rt_mag_bound(bx) * (zc_u128)zc_rt_mag_bound(by);
+    uint64_t mag = (uint64_t)(acc ^ (acc >> 63)) + 1u;
+    return term <= (zc_u128)INT64_MAX && term * n + mag <= (zc_u128)INT64_MAX;
+#else
+    (void)acc; (void)bx; (void)by; (void)n;
+    return 0;
+#endif
+}
+
+/* 64 trailing zeros for 0, so every input has an answer. */
+static inline uint32_t zc_rt_u64_trailing_zeros(uint64_t x) {
+    if (x == 0u) return 64u;
+#if defined(__GNUC__) || defined(__clang__)
+    return (uint32_t)__builtin_ctzll(x);
+#else
+    uint32_t n = 0u;
+    while ((x & 1u) == 0u) { x >>= 1; ++n; }
+    return n;
+#endif
+}
+/* High half of the 128-bit product; the low half is `a *% b`. */
+static inline uint64_t zc_rt_u64_mul_hi(uint64_t a, uint64_t b) {
+#if defined(__SIZEOF_INT128__)
+    __extension__ typedef unsigned __int128 zc_rt_u128;
+    return (uint64_t)(((zc_rt_u128)a * b) >> 64);
+#else
+    uint64_t al = a & 0xFFFFFFFFu, ah = a >> 32, bl = b & 0xFFFFFFFFu, bh = b >> 32;
+    uint64_t t = ah * bl + ((al * bl) >> 32);
+    uint64_t u = al * bh + (t & 0xFFFFFFFFu);
+    return ah * bh + (t >> 32) + (u >> 32);
+#endif
+}
 
 #if defined(__AVX2__) && !defined(ZC_RT_FORCE_SCALAR_SIMD)
 #  define ZC_RT_SIMD256_AVX2 1
@@ -6803,28 +6886,6 @@ static inline int64_t zc_rt_abs_i64(int64_t x) {
  * 11. Brique 11: Verified Granlund-Montgomery Magic-Div SIMD Runtime Shims
  * ========================================================================= */
 
-static inline uint32_t zc_rt_magic_div_u32_certified(uint32_t x, uint32_t d) {
-    if (ZC_RT_UNLIKELY(d == 0u)) {
-        zc_rt_trap("magic_div_u32_certified division by zero", 0u, 0u);
-    }
-    const ZcMagicGenEntry *gen = zc_magic_gen_lookup(d);
-    if (gen != NULL) {
-        return zc_magic_gen_div_u32(x, *gen);
-    }
-    return zc_magic_u32_div(x, zc_magic_u32_init(d));
-}
-
-static inline uint32_t zc_rt_magic_mod_u32_certified(uint32_t x, uint32_t d) {
-    if (ZC_RT_UNLIKELY(d == 0u)) {
-        zc_rt_trap("magic_mod_u32_certified division by zero", 0u, 0u);
-    }
-    const ZcMagicGenEntry *gen = zc_magic_gen_lookup(d);
-    if (gen != NULL) {
-        return zc_magic_gen_mod_u32(x, *gen);
-    }
-    return zc_magic_u32_mod(x, zc_magic_u32_init(d));
-}
-
 static inline zc_u32x4 zc_rt_u32x4_div_const(zc_u32x4 v, uint32_t d) {
     if (ZC_RT_UNLIKELY(d == 0u)) {
         zc_rt_trap("u32x4_div_const division by zero", 0u, 0u);
@@ -7061,10 +7122,6 @@ static inline zc_f32x8 zc_rt_f32x8_neg(zc_f32x8 a) {
     return r;
 #endif
 }
-
-#if defined(__GNUC__) && !defined(__clang__) && !defined(__COMPCERT__)
-#  pragma GCC diagnostic pop
-#endif
 
 #ifdef __cplusplus
 }

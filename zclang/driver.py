@@ -21,7 +21,6 @@ from zclang.errors import (
     EXIT_C11_BACKEND,
     EXIT_CLI_IO,
     EXIT_OK,
-    EXIT_SYNTAX,
     Diagnostic,
     DiagnosticFix,
     SourceSpan,
@@ -69,7 +68,7 @@ def _load_compiler_imports() -> None:
         TopItem,
         UnaryExpr,
     )
-    from zclang.codegen_c11 import emit_c11, emit_c11_header, emit_rust_ffi
+    from zclang.codegen_c11 import emit_c11, emit_c11_header
     from zclang.comptime import (
         TargetInfo,
         expand_imports_cimports_and_comptime,
@@ -124,7 +123,6 @@ def _load_compiler_imports() -> None:
             "UnaryExpr": UnaryExpr,
             "emit_c11": emit_c11,
             "emit_c11_header": emit_c11_header,
-            "emit_rust_ffi": emit_rust_ffi,
             "TargetInfo": TargetInfo,
             "expand_imports_cimports_and_comptime": expand_imports_cimports_and_comptime,
             "resolve_target_info": resolve_target_info,
@@ -179,7 +177,6 @@ _LAZY_DRIVER_NAMES = frozenset(
         "UnaryExpr",
         "emit_c11",
         "emit_c11_header",
-        "emit_rust_ffi",
         "TargetInfo",
         "expand_imports_cimports_and_comptime",
         "resolve_target_info",
@@ -752,23 +749,6 @@ def _raise_backend_compile_error(
     )
 
 
-def _which_c_compiler(name: str) -> Optional[str]:
-    """Resolve a C compiler on PATH, skipping Lean 4's internal `.elan/toolchains` clang (lacks `<stdalign.h>`)."""
-    first = shutil.which(name)
-    if name == "clang" and first is not None and ".elan/toolchains" in first.replace("\\", "/"):
-        raw_path = os.environ.get("PATH", "")
-        if raw_path:
-            filtered = [
-                entry
-                for entry in raw_path.split(os.pathsep)
-                if ".elan/toolchains" not in entry.replace("\\", "/")
-            ]
-            found = shutil.which("clang", path=os.pathsep.join(filtered))
-            if found is not None:
-                return found
-    return first
-
-
 def detect_c_compiler(preference: str = "auto") -> str:
     """Detect available C11 backend compiler (`gcc`, `clang`, `clang-cl`, `cl`, `zig`, or `ccomp`)."""
     pref = " ".join(preference.strip().split())
@@ -784,7 +764,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
             )
         return path
     if pref_low == "clang":
-        path = _which_c_compiler("clang")
+        path = shutil.which("clang")
         if path is None:
             raise ZcError.single(
                 code="E6002",
@@ -824,7 +804,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
             )
         return path
     for cand in ("gcc", "clang", "cc", "clang-cl", "cl"):
-        path = _which_c_compiler(cand)
+        path = shutil.which(cand)
         if path is not None:
             return path
     raise ZcError.single(
@@ -902,7 +882,7 @@ def resolve_cc_kind_and_prefix(
         zig_path = shutil.which("zig")
         if zig_path is not None:
             return "zig", ([zig_path, "cc"] if resolve_in_path else ["zig", "cc"]), "c11"
-        clang_path = _which_c_compiler("clang")
+        clang_path = shutil.which("clang")
         if clang_path is not None:
             return "clang", ([clang_path] if resolve_in_path else ["clang"]), "c11"
         if is_msvc_target(eff_target):
@@ -923,7 +903,7 @@ def resolve_cc_kind_and_prefix(
 
     if resolve_in_path:
         for cand in ("gcc", "clang", "cc"):
-            auto_bin = _which_c_compiler(cand)
+            auto_bin = shutil.which(cand)
             if auto_bin is not None:
                 stem = Path(auto_bin).stem.lower()
                 kind = "clang" if "clang" in stem else ("gcc" if "gcc" in stem else "cc")
@@ -1004,14 +984,10 @@ def link_libs_for_compiler(compiler: str, *, target: Optional[str] = None) -> Li
             return []
         if "windows" in t_low or "mingw" in t_low:
             return ["-lm"]
-        if "linux" in t_low:
-            return ["-Wl,--as-needed", "-lpthread", "-lm"]
         return ["-lpthread", "-lm"]
     cc_stem = Path(compiler).stem.lower()
     if cc_stem in ("cl", "clang-cl"):
         return []
-    if sys.platform.startswith("linux") and cc_stem != "ccomp":
-        return ["-Wl,--as-needed", "-lpthread", "-lm"]
     return ["-lpthread", "-lm"]
 
 
@@ -1140,7 +1116,7 @@ def build_linker_tail_args(
             tail.extend(["-L", ld])
 
     for lb in deduped_libs:
-        tail.append(lb if lb.startswith("-Wl,") else f"-l{lb}")
+        tail.append(f"-l{lb}")
     return tail
 
 
@@ -1599,13 +1575,22 @@ def build_cc_compile_flags(
             "-Wall",
             "-Wextra",
             "-Werror",
-            "-Wno-type-limits",
-            "-Wno-psabi",
             "-UNDEBUG",
             f"-I{eff_csrc}",
         ]
     )
-    if tiny or (cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0"):
+    # These fire on what the ZC source says (`x == x`, `byte >= 0`, `x = x`), not on a
+    # codegen defect, so under `-Werror` they would reject valid programs.
+    flags.extend(["-Wno-tautological-compare", "-Wno-type-limits"])
+    if cc_kind != "ccomp":
+        # Clang's names. `gcc` and `cc` are Clang on macOS; real GCC ignores an unknown `-Wno-*`.
+        flags.extend(
+            ["-Wno-self-assign", "-Wno-parentheses-equality", "-Wno-tautological-constant-out-of-range-compare"]
+        )
+    if cc_kind in ("clang", "zig"):
+        # One long `a + b + ...` becomes that many parentheses; Clang stops at 256 by default.
+        flags.append("-fbracket-depth=8192")
+    if tiny:
         flags.extend(["-ffunction-sections", "-fdata-sections"])
     if cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0":
         # ZC follows exact non-trapping IEEE-754 semantics (like Rust/LLVM/Zig:
@@ -1613,12 +1598,6 @@ def build_cc_compile_flags(
         # Bit-identical IEEE-754 rounding/NaN/Inf/signed-zero, while unlocking
         # GCC/Clang SIMD if-conversion on FP comparisons and hardware sqrt.
         flags.extend(["-fno-trapping-math", "-fno-math-errno"])
-        if not debug_lines and sanitize == "none":
-            flags.extend(["-fno-asynchronous-unwind-tables", "-fno-unwind-tables", "-fmerge-all-constants"])
-        if eff_opt == "O3" and not tiny:
-            flags.append("-funroll-loops")
-            if cc_kind == "gcc":
-                flags.append("-fvect-cost-model=unlimited")
     if debug_lines:
         flags.append("-g")
     if flto:
@@ -1729,7 +1708,7 @@ def build_cc_command(
             compiler=cc_prefix[0],
             platform_name="win32",
         )
-        if tiny or opt.upper() in ("O2", "O3"):
+        if tiny:
             if "/link" not in tail_cl:
                 tail_cl.append("/link")
             tail_cl.extend(["/OPT:REF", "/OPT:ICF"])
@@ -1744,8 +1723,6 @@ def build_cc_command(
         return cmd
 
     eff_plat = _platform_name_for_target(target)
-    if opt.upper() in ("O2", "O3") and cc_kind in ("gcc", "clang") and not emit_lib and eff_plat == "linux":
-        cmd.append("-fno-plt")
     if emit_lib:
         if eff_plat != "win32" and eff_backend != "compcert":
             cmd.append("-fPIC")
@@ -1763,19 +1740,6 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
-            if eff_plat != "win32":
-                cmd.append("-Wl,--as-needed")
-    if (
-        eff_plat.startswith("linux")
-        and eff_backend != "compcert"
-        and not compile_only
-        and any(
-            fl in ("-fuse-ld=lld", "-fuse-ld=mold")
-            or fl.endswith(("/ld.lld", "/mold"))
-            for fl in compile_flags
-        )
-    ):
-        cmd.append("-Wl,-z,rodynamic")
     if tiny and eff_backend != "compcert" and eff_plat != "darwin":
         if not debug_lines and sanitize == "none":
             cmd.append("-s")
@@ -2166,6 +2130,46 @@ def plan_emit_lib_commands(
     }
 
 
+def _print_critical_path(
+    prog: Any,
+    tc: Any,
+    phase_rep: Optional[Any],
+    durations_path: Optional[str],
+    cores: int,
+    svg_path: Optional[str],
+    filename: str,
+) -> None:
+    from zclang import critical_path as cp
+    from zclang.phase_parallel import wave_may_share_cores
+
+    durations = None
+    if durations_path is not None:
+        try:
+            durations = cp.load_durations(Path(durations_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ZcError.single(code="E5404", message=f"cannot read durations `{durations_path}`: {exc}")
+    rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
+    if not rep_p.schedules:
+        print("Critical path: (no phases declared)")
+        return
+    for idx, plan in enumerate(rep_p.schedules, start=1):
+        subs = analyze_dbsp_views(prog, tc).subscribers if tc.incremental_views else {}
+        rep = cp.analyze(
+            cp.steps_of_schedule(plan, tc, durations),
+            cores,
+            measured=durations is not None,
+            may_share=lambda wave: wave_may_share_cores(
+                [plan.phase_order[i] for i in wave], tc.phase_traits, subs
+            ),
+        )
+        print(cp.format_report(rep))
+        if svg_path is not None:
+            out = Path(svg_path)
+            if len(rep_p.schedules) > 1:
+                out = out.with_name(f"{out.stem}_{idx}{out.suffix}")
+            out.write_text(cp.render_svg(rep, f"Critical path: {Path(filename).name}"), encoding="utf-8")
+
+
 def compile_source(
     source: str,
     *,
@@ -2174,11 +2178,7 @@ def compile_source(
     emit_c_path: Optional[str] = None,
     emit_lib: bool = False,
     emit_header_path: Optional[str] = None,
-    emit_cmake_dir: Optional[str] = None,
-    emit_cargo_dir: Optional[str] = None,
     emit_proof_cert_path: Optional[str] = None,
-    emit_lean_cert_path: Optional[str] = None,
-    verify_lean_cert: bool = False,
     keep_c: bool = False,
     check_only: bool = False,
     dump_analysis: bool = False,
@@ -2210,23 +2210,21 @@ def compile_source(
     no_fusion: bool = False,
     dump_dbsp: bool = False,
     dump_phases: bool = False,
+    phase_times: bool = False,
+    critical_path: bool = False,
+    durations_path: Optional[str] = None,
+    cores: int = 4,
+    critical_svg: Optional[str] = None,
+    dump_situations: bool = False,
+    no_situations: bool = False,
     contracts_mode: str = "check",
-    require_proofs: bool = False,
-    memcheck: bool = False,
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
-    pgo: bool = False,
-    pgo_args: str = "",
-    explain_opt: bool = False,
+    no_prefetch: bool = False,
+    vulkan: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
-    if pgo and (emit_lib or target is not None):
-        raise ZcError.single(
-            code="E0001",
-            message="`--pgo` requires native gcc or clang executable output (not `--emit-lib` or `--target`)",
-            exit_code=EXIT_CLI_IO,
-        )
     _load_compiler_imports()
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
     target_info = resolve_target_info(
@@ -2252,27 +2250,9 @@ def compile_source(
         cimport_preprocess=cimport_preprocess,
         cimport_cc=cimport_cc,
         cimport_defines=defines,
-        strict_syntax=strict_syntax,
     )
     prog = monomorphize_program(prog)
     tc = check_program(prog)
-    from zclang.ast import (
-        Program as _SwarmProgram,
-        SwarmInteractDef as _SwarmInteractDef,
-        SwarmWireDef as _SwarmWireDef,
-    )
-    if any(isinstance(it, (_SwarmInteractDef, _SwarmWireDef)) for it in prog.items):
-        prog = _SwarmProgram(
-            items=tuple(
-                it.to_fn_def() if isinstance(it, _SwarmInteractDef) else it
-                for it in prog.items
-                if not isinstance(it, _SwarmWireDef)
-            ),
-            span=prog.span,
-            cimport_headers=prog.cimport_headers,
-            csource_files=prog.csource_files,
-            link_libs=prog.link_libs,
-        )
     qr = analyze_qtt_regions(prog, tc)
     fusion_rep: Optional[LoopFusionReport] = (
         None
@@ -2283,13 +2263,7 @@ def compile_source(
         fusion_rep.elided_let_ids if fusion_rep is not None and fusion_rep.elided_let_ids else None
     )
     sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
-    contract_rep = verify_contracts(
-        prog,
-        tc,
-        strict=(contracts_mode == "strict" or require_proofs),
-        require_proofs=require_proofs,
-        primary_filename=filename,
-    )
+    contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
     aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
     dbsp_rep: Optional[DbspPlanReport] = (
         analyze_dbsp_views(prog, tc) if tc.incremental_views else None
@@ -2311,7 +2285,7 @@ def compile_source(
         )
 
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     analysis_dict: Optional[Dict[str, Any]] = None
     if dump_analysis:
@@ -2337,38 +2311,54 @@ def compile_source(
         rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
         print(rep_p.format_human())
 
-    if check_only and emit_proof_cert_path is None and emit_lean_cert_path is None and not verify_lean_cert and emit_gpu is None and not print_stats:
+    if critical_path or critical_svg:
+        _print_critical_path(prog, tc, phase_rep, durations_path, cores, critical_svg, filename)
+
+    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
     gpu_bundles: List[Any] = []
-    eff_lib_mode = emit_lib or (emit_cmake_dir is not None) or (emit_cargo_dir is not None)
+    situation_rows: List[Dict[str, Any]] = []
     c_code = emit_c11(
         prog,
         tc,
         qr,
         sc,
         aara,
-        lib_mode=eff_lib_mode,
-        cert_sink=farkas_certs if (emit_proof_cert_path is not None or emit_lean_cert_path is not None or verify_lean_cert or print_stats or memcheck) else None,
-        emit_line_directives=(debug_lines or memcheck),
+        lib_mode=emit_lib,
+        cert_sink=farkas_certs if (emit_proof_cert_path is not None or print_stats) else None,
+        emit_line_directives=debug_lines,
         backend=eff_backend,
         fusion_report=fusion_rep,
         contract_report=contract_rep,
         contracts_mode=contracts_mode,
-        trap_assumes=(contracts_mode == "debug" or opt == "O0" or sanitize != "none" or memcheck),
+        trap_assumes=(contracts_mode == "debug" or opt == "O0" or sanitize != "none"),
         emit_gpu=emit_gpu,
         gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
+        phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
+        prefetch=not no_prefetch,
+        # The cache is static memory: `--tiny` and `--ram-budget` keep the plain loop.
+        situations=not (no_situations or tiny or ram_budget is not None),
+        situation_sink=situation_rows,
+        vulkan=vulkan,
     )
-    if memcheck:
-        mc_inject = '#define ZC_MEMCHECK 1\n#include "zc_memcheck.h"\n#include "zc_memcheck_cpu.h"\n'
-        if "#include <stdlib.h>\n" in c_code:
-            c_code = c_code.replace("#include <stdlib.h>\n", "#include <stdlib.h>\n" + mc_inject, 1)
-        else:
-            c_code = mc_inject + c_code
+
+    if dump_situations:
+        if not situation_rows:
+            print("per-situation loops: no `for e in Table.State` loop looked at")
+        for row in situation_rows:
+            head = f"line {row['line']} `{row['in']}` over {row['table']}:"
+            how = [w for w, on in (("rows left untouched", row["rows_untouched"]), ("results cached", row["cached"])) if on]
+            if how:
+                cols = f"reads {', '.join(row['reads']) or 'nothing'}; writes {', '.join(row['writes'])}"
+                why = f"; not both, because {row['why_not']}" if row["why_not"] else ""
+                print(f"{head} {' and '.join(how)} ({cols}){why}")
+            else:
+                print(f"{head} per row, because {row['why_not']}")
 
     if print_stats:
         from zclang.ast import Block, GhostStmt, IfExpr, ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt, FnDef
@@ -2423,7 +2413,7 @@ def compile_source(
                     print(f"// === GPU KERNEL {b.kernel_name} ({d_name}) ===")
                     print(d_src)
 
-    if emit_proof_cert_path is not None or emit_lean_cert_path is not None or verify_lean_cert:
+    if emit_proof_cert_path is not None:
         all_certs = list(farkas_certs) + list(contract_rep.certificates)
         cert_bundle = {
             "kind": "bundle",
@@ -2431,26 +2421,9 @@ def compile_source(
             "file": filename,
             "certificates": all_certs,
         }
-        if emit_proof_cert_path is not None:
-            cert_path = Path(emit_proof_cert_path)
-            cert_path.parent.mkdir(parents=True, exist_ok=True)
-            cert_path.write_text(json.dumps(cert_bundle, indent=2) + "\n", encoding="utf-8")
-        if emit_lean_cert_path is not None or verify_lean_cert:
-            from .lean_cert import emit_lean_cert_source, verify_lean_cert_file
-            lean_src, n_ob = emit_lean_cert_source(cert_bundle)
-            if emit_lean_cert_path is not None:
-                lp = Path(emit_lean_cert_path)
-                lp.parent.mkdir(parents=True, exist_ok=True)
-                lp.write_text(lean_src, encoding="utf-8")
-            else:
-                lp = Path(tempfile.mkdtemp(prefix="zc_leancert_")) / "ZcCert.lean"
-                lp.write_text(lean_src, encoding="utf-8")
-            if verify_lean_cert:
-                ok_lean, lean_msg = verify_lean_cert_file(lp)
-                if not ok_lean:
-                    raise ZCError(f"Lean 4.36.0 kernel verification failed for {n_ob} Farkas obligations:\n{lean_msg}")
-                if print_stats or check_only:
-                    print(f"[zc --verify-lean] PASS: {n_ob} Farkas obligations kernel-verified by Lean 4.36.0 Core")
+        cert_path = Path(emit_proof_cert_path)
+        cert_path.parent.mkdir(parents=True, exist_ok=True)
+        cert_path.write_text(json.dumps(cert_bundle, indent=2) + "\n", encoding="utf-8")
 
     if check_only:
         return EXIT_OK, None, analysis_dict, warnings
@@ -2472,115 +2445,6 @@ def compile_source(
         resolved_header_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_header_path.write_text(h_code, encoding="utf-8")
 
-    if emit_cmake_dir is not None or emit_cargo_dir is not None:
-        pkg_stem = (
-            Path(filename).stem if filename and filename != "<input>" else "zc_lib"
-        )
-        pkg_ident = "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in pkg_stem)
-        if not pkg_ident or pkg_ident[0].isdigit():
-            pkg_ident = "zc_" + pkg_ident
-        h_code_pkg = emit_c11_header(
-            prog, tc, qr, sc, aara, header_guard=f"ZCLANG_LIB_{pkg_ident.upper()}_H"
-        )
-        csrc_dir_pkg = _repo_csrc_dir()
-
-        def _copy_rt_headers(inc_dir: Path) -> None:
-            inc_dir.mkdir(parents=True, exist_ok=True)
-            for src_h in csrc_dir_pkg.glob("*.h"):
-                if src_h.is_file():
-                    shutil.copyfile(src_h, inc_dir / src_h.name)
-
-        if emit_cmake_dir is not None:
-            cm_dir = Path(emit_cmake_dir)
-            cm_inc = cm_dir / "include"
-            cm_src = cm_dir / "src"
-            _copy_rt_headers(cm_inc)
-            cm_src.mkdir(parents=True, exist_ok=True)
-            (cm_inc / f"{pkg_ident}.h").write_text(h_code_pkg, encoding="utf-8")
-            (cm_src / f"{pkg_ident}.c").write_text(c_code, encoding="utf-8")
-            cm_lists = (
-                "cmake_minimum_required(VERSION 3.16)\n"
-                f"project({pkg_ident}_zc LANGUAGES C)\n\n"
-                f"add_library({pkg_ident} STATIC src/{pkg_ident}.c)\n"
-                f"add_library(zc::{pkg_ident} ALIAS {pkg_ident})\n"
-                f"set_target_properties({pkg_ident} PROPERTIES\n"
-                "  C_STANDARD 11\n"
-                "  C_STANDARD_REQUIRED ON\n"
-                ")\n"
-                f"target_include_directories({pkg_ident} PUBLIC\n"
-                "  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>\n"
-                "  $<INSTALL_INTERFACE:include>\n"
-                ")\n"
-                "if(WIN32)\n"
-                f"  target_link_libraries({pkg_ident} PUBLIC ws2_32)\n"
-                "else()\n"
-                "  find_package(Threads REQUIRED)\n"
-                f"  target_link_libraries({pkg_ident} PUBLIC Threads::Threads m)\n"
-                "endif()\n"
-            )
-            (cm_dir / "CMakeLists.txt").write_text(cm_lists, encoding="utf-8")
-            cm_cfg = (
-                f"# Generated by zclang --emit-cmake\n"
-                f"if(NOT TARGET zc::{pkg_ident})\n"
-                f'  add_subdirectory("${{CMAKE_CURRENT_LIST_DIR}}" "${{CMAKE_CURRENT_BINARY_DIR}}/{pkg_ident}_build" EXCLUDE_FROM_ALL)\n'
-                f"endif()\n"
-            )
-            (cm_dir / f"{pkg_ident}Config.cmake").write_text(cm_cfg, encoding="utf-8")
-
-        if emit_cargo_dir is not None:
-            cg_dir = Path(emit_cargo_dir)
-            cg_inc = cg_dir / "include"
-            cg_csrc = cg_dir / "csrc"
-            cg_rs_src = cg_dir / "src"
-            _copy_rt_headers(cg_inc)
-            cg_csrc.mkdir(parents=True, exist_ok=True)
-            cg_rs_src.mkdir(parents=True, exist_ok=True)
-            (cg_inc / f"{pkg_ident}.h").write_text(h_code_pkg, encoding="utf-8")
-            (cg_csrc / f"{pkg_ident}.c").write_text(c_code, encoding="utf-8")
-            rs_ffi = emit_rust_ffi(prog, tc, qr, sc, aara)
-            (cg_rs_src / "lib.rs").write_text(rs_ffi, encoding="utf-8")
-            crate_name = f"{pkg_ident.replace('_', '-')}-sys"
-            cargo_toml = (
-                "[package]\n"
-                f'name = "{crate_name}"\n'
-                'version = "0.1.0"\n'
-                'edition = "2021"\n'
-                'build = "build.rs"\n'
-            )
-            (cg_dir / "Cargo.toml").write_text(cargo_toml, encoding="utf-8")
-            build_rs = (
-                "use std::env;\n"
-                "use std::path::PathBuf;\n"
-                "use std::process::Command;\n\n"
-                "fn main() {\n"
-                f'    println!("cargo:rerun-if-changed=csrc/{pkg_ident}.c");\n'
-                f'    println!("cargo:rerun-if-changed=include/{pkg_ident}.h");\n'
-                '    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());\n'
-                f'    let obj = out_dir.join("{pkg_ident}.o");\n'
-                f'    let lib = out_dir.join("lib{pkg_ident}.a");\n'
-                '    let cc = env::var("CC").unwrap_or_else(|_| "cc".to_string());\n'
-                '    let status = Command::new(&cc)\n'
-                '        .args(["-std=c11", "-O3", "-fPIC", "-Iinclude", "-c"])\n'
-                f'        .arg("csrc/{pkg_ident}.c")\n'
-                '        .arg("-o")\n'
-                '        .arg(&obj)\n'
-                '        .status()\n'
-                '        .expect("failed to invoke C compiler");\n'
-                '    assert!(status.success(), "C compilation failed");\n'
-                '    let ar = env::var("AR").unwrap_or_else(|_| "ar".to_string());\n'
-                '    let ar_status = Command::new(&ar)\n'
-                '        .arg("rcs")\n'
-                '        .arg(&lib)\n'
-                '        .arg(&obj)\n'
-                '        .status()\n'
-                '        .expect("failed to invoke archiver");\n'
-                '    assert!(ar_status.success(), "ar failed");\n'
-                '    println!("cargo:rustc-link-search=native={}", out_dir.display());\n'
-                f'    println!("cargo:rustc-link-lib=static={pkg_ident}");\n'
-                "}\n"
-            )
-            (cg_dir / "build.rs").write_text(build_rs, encoding="utf-8")
-
     # Determine where to write emitted C11
     resolved_c_path: Optional[Path] = None
     temp_dir_obj: Optional[tempfile.TemporaryDirectory[str]] = None
@@ -2592,9 +2456,6 @@ def compile_source(
         resolved_c_path = Path(f"{out_bin}.c")
         resolved_c_path.parent.mkdir(parents=True, exist_ok=True)
         resolved_c_path.write_text(c_code, encoding="utf-8")
-
-    if explain_opt and (out_bin is None or print_cc_cmd):
-        _emit_explain_opt_report(c_code)
 
     # If neither `-o` nor compilation is requested (e.g. `--emit-c` or `--dump-analysis` alone)
     if out_bin is None and not print_cc_cmd:
@@ -2699,19 +2560,6 @@ def compile_source(
         return EXIT_OK, c_code, analysis_dict, warnings
 
     assert out_bin is not None
-    out_path_check = Path(out_bin)
-    if (
-        not eff_lib_mode
-        and out_path_check.suffix.lower() not in (".o", ".obj", ".a", ".lib", ".so", ".dylib", ".dll")
-        and "main" not in tc.fns
-        and not eff_extra_c_files
-    ):
-        raise ZcError.single(
-            code="E2001",
-            message=f"no `fn main()` entry point defined in `{filename}`",
-            span=prog.span,
-            hint="define `fn main() -> i32 { ... }` or pass `--emit-lib` to build a library",
-        )
     try:
         if resolved_c_path is None:
             temp_dir_obj = tempfile.TemporaryDirectory(prefix="zclang_c_")
@@ -2838,214 +2686,49 @@ def compile_source(
                 target=target,
                 for_shared_lib=bool(emit_lib),
             )
-            if pgo:
-                if emit_lib or target is not None or cc_kind not in ("gcc", "clang"):
-                    raise ZcError.single(
-                        code="E0001",
-                        message="`--pgo` requires native gcc or clang executable output (not `--emit-lib` or `--target`)",
-                        exit_code=EXIT_CLI_IO,
-                    )
-                with tempfile.TemporaryDirectory(prefix="zclang_pgo_") as pgo_tmp:
-                    pgo_dir = Path(pgo_tmp)
-                    prof_dir = pgo_dir / "prof"
-                    prof_dir.mkdir()
-                    gen_bin = pgo_dir / ("pgo_gen.exe" if os.name == "nt" else "pgo_gen")
-                    if cc_kind == "gcc":
-                        gen_cflags = [*extra_cflags, f"-fprofile-generate={prof_dir}"]
-                    else:
-                        profraw = prof_dir / "default.profraw"
-                        profdata = prof_dir / "default.profdata"
-                        gen_cflags = [*extra_cflags, f"-fprofile-instr-generate={profraw}"]
-                    gen_cmd = build_cc_command(
-                        [str(resolved_c_path), *src_and_objs],
-                        str(gen_bin),
-                        cc=cc,
-                        backend=backend,
-                        target=target,
-                        opt=opt,
-                        tiny=tiny,
-                        debug_lines=debug_lines,
-                        flto=flto,
-                        fast_math=fast_math,
-                        extra_cflags=gen_cflags,
-                        march=march,
-                        simd=simd,
-                        sanitize=sanitize,
-                        include_dirs=all_inc_dirs,
-                        defines=defines,
-                        emit_lib=False,
-                        compile_only=False,
-                        static_archives=static_archives,
-                        shared_libs=shared_libs,
-                        lib_dirs=lib_dirs,
-                        libs=eff_libs,
-                        csrc_dir=csrc_dir,
-                        resolve_in_path=True,
-                    )
-                    p_gen = subprocess.run(gen_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-                    if p_gen.returncode != 0:
-                        _raise_backend_compile_error(
-                            compiler_label, cc_kind, p_gen.returncode, (p_gen.stderr or p_gen.stdout or "").strip(), target=target
-                        )
-                    run_env = dict(os.environ)
-                    if cc_kind == "clang":
-                        run_env["LLVM_PROFILE_FILE"] = str(profraw)
-                    run_argv = [str(gen_bin), *(shlex.split(pgo_args) if pgo_args.strip() else [])]
-                    p_run = subprocess.run(run_argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=run_env)
-                    if p_run.returncode != 0:
-                        raise ZcError.single(
-                            code="E0001",
-                            message=f"`--pgo` training run exited with code {p_run.returncode}",
-                            exit_code=EXIT_CLI_IO,
-                        )
-                    if cc_kind == "gcc":
-                        use_cflags = [*extra_cflags, f"-fprofile-use={prof_dir}", "-fprofile-correction"]
-                    else:
-                        prof_tool = shutil.which("llvm-profdata")
-                        if not prof_tool:
-                            raise ZcError.single(
-                                code="E0001",
-                                message="`--pgo` with `--cc clang` requires `llvm-profdata` in PATH",
-                                exit_code=EXIT_CLI_IO,
-                            )
-                        p_mrg = subprocess.run(
-                            [prof_tool, "merge", f"-output={profdata}", str(profraw)],
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            text=True,
-                        )
-                        if p_mrg.returncode != 0:
-                            raise ZcError.single(
-                                code="E0001",
-                                message=f"`llvm-profdata merge` failed: {(p_mrg.stderr or p_mrg.stdout).strip()}",
-                                exit_code=EXIT_CLI_IO,
-                            )
-                        use_cflags = [*extra_cflags, f"-fprofile-instr-use={profdata}"]
-                    full_cmd = build_cc_command(
-                        [str(resolved_c_path), *src_and_objs],
-                        str(gen_bin),
-                        cc=cc,
-                        backend=backend,
-                        target=target,
-                        opt=opt,
-                        tiny=tiny,
-                        debug_lines=debug_lines,
-                        flto=flto,
-                        fast_math=fast_math,
-                        extra_cflags=use_cflags,
-                        march=march,
-                        simd=simd,
-                        sanitize=sanitize,
-                        include_dirs=all_inc_dirs,
-                        defines=defines,
-                        emit_lib=False,
-                        compile_only=False,
-                        static_archives=static_archives,
-                        shared_libs=shared_libs,
-                        lib_dirs=lib_dirs,
-                        libs=eff_libs,
-                        csrc_dir=csrc_dir,
-                        resolve_in_path=True,
-                    )
-                    proc = subprocess.run(
-                        full_cmd,
-                        stdout=subprocess.PIPE,
-                        stderr=subprocess.PIPE,
-                        text=True,
-                    )
-                    if proc.returncode != 0:
-                        err_msg = (proc.stderr or proc.stdout or "").strip()
-                        _raise_backend_compile_error(
-                            compiler_label, cc_kind, proc.returncode, err_msg, target=target
-                        )
-                    shutil.move(str(gen_bin), str(out_path))
-            else:
-                opt_info_flags: List[str] = []
-                if explain_opt:
-                    if cc_kind == "gcc":
-                        opt_info_flags = ["-fopt-info-vec-optimized"]
-                    elif cc_kind == "clang":
-                        opt_info_flags = ["-Rpass=loop-vectorize"]
-                full_cmd = build_cc_command(
-                    [str(resolved_c_path), *src_and_objs],
-                    str(out_path),
-                    cc=cc,
-                    backend=backend,
-                    target=target,
-                    opt=opt,
-                    tiny=tiny,
-                    debug_lines=debug_lines,
-                    flto=flto,
-                    fast_math=fast_math,
-                    extra_cflags=[*extra_cflags, *opt_info_flags],
-                    march=march,
-                    simd=simd,
-                    sanitize=sanitize,
-                    include_dirs=all_inc_dirs,
-                    defines=defines,
-                    emit_lib=emit_lib,
-                    compile_only=False,
-                    static_archives=static_archives,
-                    shared_libs=shared_libs,
-                    lib_dirs=lib_dirs,
-                    libs=eff_libs,
-                    csrc_dir=csrc_dir,
-                    resolve_in_path=True,
-                )
+            full_cmd = build_cc_command(
+                [str(resolved_c_path), *src_and_objs],
+                str(out_path),
+                cc=cc,
+                backend=backend,
+                target=target,
+                opt=opt,
+                tiny=tiny,
+                debug_lines=debug_lines,
+                flto=flto,
+                fast_math=fast_math,
+                extra_cflags=extra_cflags,
+                march=march,
+                simd=simd,
+                sanitize=sanitize,
+                include_dirs=all_inc_dirs,
+                defines=defines,
+                emit_lib=emit_lib,
+                compile_only=False,
+                static_archives=static_archives,
+                shared_libs=shared_libs,
+                lib_dirs=lib_dirs,
+                libs=eff_libs,
+                csrc_dir=csrc_dir,
+                resolve_in_path=True,
+            )
 
-                proc = subprocess.run(
-                    full_cmd,
-                    stdout=subprocess.PIPE,
-                    stderr=subprocess.PIPE,
-                    text=True,
+            proc = subprocess.run(
+                full_cmd,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+            )
+            if proc.returncode != 0:
+                err_msg = (proc.stderr or proc.stdout or "").strip()
+                _raise_backend_compile_error(
+                    compiler_label, cc_kind, proc.returncode, err_msg, target=target
                 )
-                if proc.returncode != 0:
-                    err_msg = (proc.stderr or proc.stdout or "").strip()
-                    _raise_backend_compile_error(
-                        compiler_label, cc_kind, proc.returncode, err_msg, target=target
-                    )
-                if explain_opt:
-                    _emit_explain_opt_report(
-                        c_code, backend_notes=(proc.stderr or proc.stdout or "")
-                    )
     finally:
         if temp_dir_obj is not None:
             temp_dir_obj.cleanup()
 
     return EXIT_OK, c_code, analysis_dict, warnings
-
-
-def _emit_explain_opt_report(c_code: str, *, backend_notes: str = "") -> None:
-    counts = [
-        ("Farkas BCE elided", c_code.count("/* [ZC FARKAS PROVED]")),
-        ("Temporal Register-Blocked SoA", c_code.count("/* Temporal Register-Blocked SoA Loop")),
-        ("Conflict-Free SoA SIMD", c_code.count("/* Brique 8: Conflict-Free SoA")),
-        ("2D L1-Tile", c_code.count("/* [ZC 2D L1-TILE")),
-        ("Stride-Fill 4x", c_code.count("/* [ZC STRIDE-FILL 4x]")),
-        ("Butterfly Radix-8 Register-Tile", c_code.count("/* [ZC BUTTERFLY RADIX-8")),
-        ("StreamCursor Coalesced Reads", c_code.count("/* [ZC CURSOR-COALESCE]")),
-        ("Niche Options (1B)", c_code.count("/* niche-packed Option */")),
-        (
-            "Target Clones (SIMD dispatch)",
-            sum(1 for ln in c_code.splitlines() if ln.startswith("ZC_TARGET_CLONES_SIMD ")) // 2,
-        ),
-        ("Guaranteed Tail Calls (musttail)", max(0, c_code.count("ZC_MUSTTAIL return"))),
-        ("ZC_CONST", c_code.count("ZC_CONST")),
-        ("ZC_PURE", c_code.count("ZC_PURE")),
-        ("ZC_RESTRICT", c_code.count("ZC_RESTRICT")),
-        ("ZC_ASSUME_ALIGNED", c_code.count("ZC_ASSUME_ALIGNED")),
-        ("ZC_RT_UNLIKELY", c_code.count("ZC_RT_UNLIKELY")),
-    ]
-    print("[zc explain-opt] ZC -> C11 optimization markers:", file=sys.stderr)
-    for label, count in counts:
-        print(f"  - {label}: {count}", file=sys.stderr)
-    notes = [line.strip() for line in backend_notes.splitlines() if line.strip()]
-    if notes:
-        print(f"[zc explain-opt] Backend vectorization remarks ({len(notes)}):", file=sys.stderr)
-        for line in notes[:20]:
-            print(f"  {line}", file=sys.stderr)
-        if len(notes) > 20:
-            print(f"  ... ({len(notes) - 20} more)", file=sys.stderr)
 
 
 _OPTIONS_WITH_VALUE = frozenset(
@@ -3125,18 +2808,18 @@ def _split_run_argv(raw_argv: Sequence[str]) -> Tuple[List[str], bool, List[str]
 
 def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Namespace:
     desc = (
-        f"ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
-        f"(commands: `{prog} doctor [--json]`, `{prog} --version`, `{prog} init`, `{prog} build`, `{prog} run [file.zc]`, "
-        f"`{prog} test`, `{prog} clean`, `{prog} verify <file.zc>`, `{prog} bridge <input> [--emit-rust|--emit-header|...]`, "
-        f"`{prog} query <file.zc> <spec>`, `{prog} inspect-fn <file.zc> <fn>`, `{prog} proof-gate <file.zc> [--strict]`, "
-        f"`{prog} diff-contracts <base.zc> <new.zc>`, `{prog} lean <file.zc>`, `{prog} arxiv <file.zc>`, `{prog} devtools <subcmd>`, "
-        f"`{prog} fmt [--check] [--stdout] <files...>`, `{prog} explain <CODE>|--list`, "
-        f"`{prog} fix <file.zc> [--dry-run]`, `{prog} holes <file.zc>`, `{prog} synth <file.zc> [--apply]`, `{prog} agent-loop <file.zc>`, "
-        f"`{prog} pack <input.json> --emit-c <out.h>`, `{prog} mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
-        f"`{prog} audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
-        f"`{prog} lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
-        f"`{prog} selfhost [verify|build|version]`, `{prog} lsp`, "
-        f"or `{prog} <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
+        "ZC -> Certified ISO C11 -> GCC/Clang/Zig/CompCert Compiler "
+        "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
+        "`zc test`, `zc clean`, `zc verify <file.zc>`, `zc bridge <input> [--emit-rust|--emit-header|...]`, "
+        "`zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
+        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc ask <file.zc> <fn>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
+        "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
+        "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
+        "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
+        "`zc selfhost [verify|build|version]`, `zc lsp`, "
+        "or `zc <file.zc> [--check-only|--emit-c <path>|-o <out>|--diag=human|ai|json|sarif]`)"
+        if prog == "zc"
+        else "ZcLang -> C11 -> GCC/Clang -O3 Certified Compiler"
     )
     parser = argparse.ArgumentParser(
         prog=prog,
@@ -3154,11 +2837,13 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument("--emit-c", dest="emit_c", default=None, help="Write emitted C11 source to path")
     parser.add_argument("--emit-lib", action="store_true", help="Compile in library mode (no main required; emits C-ABI exports + .h header)")
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
-    parser.add_argument("--emit-cmake", dest="emit_cmake", default=None, help="Emit self-contained CMake static-library package (CMakeLists.txt, Config.cmake, .h, .c) into directory")
-    parser.add_argument("--emit-cargo", dest="emit_cargo", default=None, help="Emit self-contained Cargo FFI sys-crate (Cargo.toml, build.rs, src/lib.rs, .h, .c) into directory")
     parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
-    parser.add_argument("--emit-lean-cert", dest="emit_lean_cert", default=None, help="Emit Pure Lean 4.36.0 Core (zero Mathlib) proof file certifying all static Farkas obligations")
-    parser.add_argument("--verify-lean", dest="verify_lean", action="store_true", help="Compile emitted Pure Lean 4.36.0 Core Farkas certificates through the Lean 4 kernel")
+    parser.add_argument(
+        "--vulkan",
+        dest="vulkan",
+        action="store_true",
+        help="Run `par(gpu)` loops on the CPU and a Vulkan device together",
+    )
     parser.add_argument(
         "--emit-gpu",
         dest="emit_gpu",
@@ -3185,10 +2870,52 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print ZC 2.0 DBSP algebraic auto-differentiation plan (operators, complexity, invertibility)",
     )
     parser.add_argument(
+        "--walls",
+        action="store_true",
+        help="List every wait of each `#[task]` and whether it is a wall (stops the program) or not",
+    )
+    parser.add_argument(
         "--dump-phases",
         dest="dump_phases",
         action="store_true",
         help="Print ZC 2.0 effect-phase conflict DAG and minimal parallel wave schedule",
+    )
+    parser.add_argument(
+        "--phase-times",
+        dest="phase_times",
+        action="store_true",
+        help="Time every phase; the program writes the totals to $ZC_PHASE_TIMES (or stderr) on exit",
+    )
+    parser.add_argument(
+        "--critical-path",
+        dest="critical_path",
+        action="store_true",
+        help="Print the PERT table of each run_phases call: earliest/latest start, slack, longest chain",
+    )
+    parser.add_argument(
+        "--durations",
+        dest="durations",
+        default=None,
+        help="Phase durations for --critical-path (the file a --phase-times program wrote)",
+    )
+    parser.add_argument("--cores", dest="cores", type=int, default=4, help="Core count for --critical-path")
+    parser.add_argument(
+        "--critical-svg",
+        dest="critical_svg",
+        default=None,
+        help="Draw the critical path chart to this SVG file",
+    )
+    parser.add_argument(
+        "--dump-situations",
+        dest="dump_situations",
+        action="store_true",
+        help="Say which table loops work per distinct row situation instead of per row, and why the others do not",
+    )
+    parser.add_argument(
+        "--no-situations",
+        dest="no_situations",
+        action="store_true",
+        help="Compute every table row, never reuse the result of an identical one",
     )
     parser.add_argument(
         "--no-fusion",
@@ -3202,19 +2929,6 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         choices=["check", "debug", "assume", "strict"],
         default="check",
         help="Wall 4 contract enforcement mode for Tier-3 unproved contracts (`check`, `debug`, `assume`, `strict`)",
-    )
-    parser.add_argument(
-        "--require-proofs",
-        "--ai-proofs",
-        dest="require_proofs",
-        action="store_true",
-        help="AI-proof mode: require every user function to carry statically proved mathematical `requires`/`ensures` contracts (E5206 on missing, E5205 on unproved)",
-    )
-    parser.add_argument(
-        "--memcheck",
-        dest="memcheck",
-        action="store_true",
-        help="Enable embedded Valgrind-style shadow-memory runtime (`zc_memcheck.h`: redzones, shadow V-bits, UAF, double-free, leak summary)",
     )
     parser.add_argument(
         "--ram-budget",
@@ -3268,6 +2982,12 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Tiny executable mode (`-Os -ffunction-sections -fdata-sections` + GC/dead-strip, or MSVC `/O1 /Gw /Gy /OPT:REF /OPT:ICF`)",
     )
     parser.add_argument(
+        "--no-prefetch",
+        dest="no_prefetch",
+        action="store_true",
+        help="Do not ask for a loop's indirect memory reads ahead of time",
+    )
+    parser.add_argument(
         "-g",
         "--debug-lines",
         dest="debug_lines",
@@ -3281,22 +3001,6 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print exact C compiler command argv and exit without invoking the backend compiler",
     )
     parser.add_argument("--flto", action="store_true", help="Enable -flto")
-    parser.add_argument(
-        "--explain-opt",
-        action="store_true",
-        help="Print ZC & C11 backend optimization summary to stderr",
-    )
-    parser.add_argument(
-        "--pgo",
-        action="store_true",
-        help="Run 2-step Profile-Guided Optimization (instrument, run once, recompile with profile)",
-    )
-    parser.add_argument(
-        "--pgo-args",
-        dest="pgo_args",
-        default="",
-        help="Arguments passed to the training run during `--pgo`",
-    )
     parser.add_argument(
         "--fast-math",
         dest="fast_math",
@@ -3633,30 +3337,7 @@ def cmd_fix(argv: Sequence[str], *, prog: str = "zc") -> int:
 
 
 def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Handle `zc verify <file.zc> [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json] [--check-cert c.json] [--receipt out.json]`."""
-    raw_argv = list(argv)
-    if any(a == "--receipt" or a.startswith("--receipt=") for a in raw_argv):
-        from zclang.verify_receipt import main as verify_receipt_main
-
-        rest: List[str] = []
-        i = 0
-        while i < len(raw_argv):
-            tok = raw_argv[i]
-            if tok == "--receipt":
-                if i + 1 < len(raw_argv) and not raw_argv[i + 1].startswith("-"):
-                    rest.extend(["--out", raw_argv[i + 1]])
-                    i += 2
-                    continue
-                i += 1
-                continue
-            if tok.startswith("--receipt="):
-                rest.extend(["--out", tok.split("=", 1)[1]])
-                i += 1
-                continue
-            rest.append(tok)
-            i += 1
-        return verify_receipt_main(rest)
-
+    """Handle `zc verify <file.zc> [--diag=ai|human|json|sarif] [--strict] [--emit-proof-cert out.json] [--check-cert c.json]`."""
     _load_compiler_imports()
     import time
 
@@ -3677,13 +3358,6 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
         "--strict",
         action="store_true",
         help="Reject Tier-3 non-linear/unproved contracts with E5205 instead of W5205",
-    )
-    parser.add_argument(
-        "--require-proofs",
-        "--ai-proofs",
-        dest="require_proofs",
-        action="store_true",
-        help="Require every user function to carry statically proved mathematical contracts (E5206/E5205)",
     )
     parser.add_argument(
         "--strict-syntax",
@@ -3751,7 +3425,6 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
             csrc_dir=_repo_csrc_dir(),
             target=target_info,
             cimport_defines=ns.defines,
-            strict_syntax=ns.strict_syntax,
         )
         ast_prog = monomorphize_program(ast_prog)
         tc = check_program(ast_prog)
@@ -3761,13 +3434,7 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
             fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
         )
         sc = analyze_storage_coloring(ast_prog, tc, qr, elided_let_ids=elided_lets)
-        contract_rep = verify_contracts(
-            ast_prog,
-            tc,
-            strict=(bool(ns.strict) or bool(ns.require_proofs)),
-            require_proofs=bool(ns.require_proofs),
-            primary_filename=str(zc_path),
-        )
+        contract_rep = verify_contracts(ast_prog, tc, strict=bool(ns.strict))
         aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
         dbsp_rep = analyze_dbsp_views(ast_prog, tc) if tc.incremental_views else None
         phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
@@ -3846,7 +3513,7 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
     elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
 
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     if warnings and ns.diag == "human":
         print(
@@ -4980,13 +4647,6 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser.add_argument("--ram-budget", dest="ram_budget", type=int, default=None, help="Enforce static RAM budget in bytes (E5601)")
     parser.add_argument("--emit-cert", "--emit-proof-cert", dest="emit_cert", default=None, help="Write unified v2 Farkas/contract/AARA proof certificate bundle JSON")
     parser.add_argument("--strict", action="store_true", help="Reject Tier-3 non-linear/unproved contracts with E5205")
-    parser.add_argument(
-        "--require-proofs",
-        "--ai-proofs",
-        dest="require_proofs",
-        action="store_true",
-        help="Require every user function (except parameterless main and #[test]) to declare statically proved requires/ensures contracts (E5206 + strict E5205)",
-    )
     parser.add_argument("--strict-syntax", dest="strict_syntax", action="store_true", help="Enforce canonical ZC syntax (E4002)")
     parser.add_argument(
         "--diag",
@@ -5024,7 +4684,6 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
             csrc_dir=_repo_csrc_dir(),
             target=target_info,
             cimport_defines=ns.defines,
-            strict_syntax=ns.strict_syntax,
         )
         ast_prog = monomorphize_program(ast_prog)
         tc = check_program(ast_prog)
@@ -5034,13 +4693,7 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
             fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
         )
         sc = analyze_storage_coloring(ast_prog, tc, qr, elided_let_ids=elided_lets)
-        contract_rep = verify_contracts(
-            ast_prog,
-            tc,
-            strict=(bool(ns.strict) or bool(ns.require_proofs)),
-            require_proofs=bool(ns.require_proofs),
-            primary_filename=str(zc_path),
-        )
+        contract_rep = verify_contracts(ast_prog, tc, strict=bool(ns.strict))
         aara = verify_aara_bounds(ast_prog, tc, qr, elided_let_ids=elided_lets)
         phase_rep = analyze_phase_schedules(ast_prog, tc) if tc.phases else None
         dbsp_rep = analyze_dbsp_views(ast_prog, tc) if tc.incremental_views else None
@@ -5089,7 +4742,7 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
 
     elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     mem_diags = list(mem_rep.diagnostics)
     all_diags = warnings + mem_diags
@@ -5257,53 +4910,6 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     if not c_path.is_file():
         print(f"{prog} lift: error[E0002]: input file not found: `{c_path}`", file=sys.stderr)
         return EXIT_CLI_IO
-
-    if c_path.suffix.lower() == ".rs":
-        from zclang.rust_lift import (
-            RustLiftError,
-            format_rust_lift_report,
-            lift_rust_file,
-            verify_rust_lifted_equivalence,
-        )
-
-        try:
-            rres = lift_rust_file(c_path, allow_raw=bool(ns.allow_raw))
-        except (RustLiftError, OSError) as exc:
-            print(f"{prog} lift: error[E0001]: {exc}", file=sys.stderr)
-            return EXIT_CLI_IO
-
-        if ns.out_zc is not None:
-            out_path = Path(ns.out_zc)
-            try:
-                out_path.parent.mkdir(parents=True, exist_ok=True)
-                out_path.write_text(rres.zc_source, encoding="utf-8")
-            except OSError as exc:
-                print(f"{prog} lift: error[E0002]: cannot write `{out_path}`: {exc}", file=sys.stderr)
-                return EXIT_CLI_IO
-            if ns.report:
-                print(format_rust_lift_report(rres.report))
-        else:
-            sys.stdout.write(rres.zc_source)
-            if ns.report:
-                print(format_rust_lift_report(rres.report), file=sys.stderr)
-
-        if ns.verify:
-            vres = verify_rust_lifted_equivalence(
-                c_path,
-                rres.zc_source,
-                allow_raw=bool(ns.allow_raw),
-            )
-            v_stream = sys.stdout if ns.out_zc is not None else sys.stderr
-            if vres.passed:
-                print(
-                    f"{prog} lift --verify: PASS (`{c_path.name}`: bit-identical rc={vres.zc_rc} vs rustc)",
-                    file=v_stream,
-                )
-                return EXIT_OK
-            for err in vres.errors:
-                print(f"{prog} lift --verify: error: {err}", file=sys.stderr)
-            return EXIT_CLI_IO
-        return EXIT_OK
 
     # Strictly lazy-import `zclang.c_lift` inside `cmd_lift` so `zc --version`/`zc doctor` stay fast!
     from zclang.c_lift import (
@@ -5516,7 +5122,7 @@ def compile_via_selfhost(
         if proc.returncode != 0:
             msg = (proc.stderr.strip() or proc.stdout.strip() or f"zc1 exited with code {proc.returncode}")
             print(msg, file=sys.stderr)
-            return EXIT_SYNTAX
+            return EXIT_PARSE_OR_SYNTAX
         if check_only or (emit_c_path and out_bin is None):
             return EXIT_OK
 
@@ -5536,100 +5142,8 @@ def compile_via_selfhost(
         )
         if cc_res.returncode != 0:
             print(cc_res.stderr or cc_res.stdout, file=sys.stderr)
-            return EXIT_C11_BACKEND
+            return EXIT_CC_FAIL
         return EXIT_OK
-
-
-def cmd_memcheck(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Handle `zc memcheck <file.zc> [--valgrind] [--diag=human|ai|json] [-- args...]`."""
-    tokens = list(argv)
-    prog_args: List[str] = []
-    if "--" in tokens:
-        sep = tokens.index("--")
-        prog_args = tokens[sep + 1 :]
-        tokens = tokens[:sep]
-
-    parser = argparse.ArgumentParser(
-        prog=f"{prog} memcheck",
-        description="Run a ZC program under ZC's embedded Valgrind-style shadow-memory checker (redzones, shadow V-bits, UAF, double-free, leak summary) + optional system Valgrind.",
-    )
-    parser.add_argument("file", help="Path to `.zc` file to compile and memcheck")
-    parser.add_argument("--valgrind", action="store_true", help="Also run system `valgrind --leak-check=full --track-origins=yes` if installed")
-    parser.add_argument("--diag", "--error-format", dest="diag", choices=["human", "ai", "json"], default="human", help="Output format (`human`, `ai`, `json`)")
-    parser.add_argument("--require-proofs", "--ai-proofs", dest="require_proofs", action="store_true", help="Also enforce mandatory mathematical contracts (E5206)")
-    parser.add_argument("--strict-syntax", dest="strict_syntax", action="store_true", help="Enforce canonical ZC syntax (E4002)")
-    parser.add_argument("-I", dest="include_dirs", action="append", default=[], help="Extra include directory")
-    parser.add_argument("-D", dest="defines", action="append", default=[], help="Preprocessor macro definition")
-    parser.add_argument("--cc", default="auto", help="C11 compiler override")
-    try:
-        ns = parser.parse_args(tokens)
-    except SystemExit as exc:
-        return EXIT_CLI_IO if exc.code != 0 else EXIT_OK
-
-    zc_path = Path(ns.file)
-    try:
-        source = zc_path.read_text(encoding="utf-8")
-    except OSError as exc:
-        print(f"{prog} memcheck: error[E0002]: cannot read `{zc_path}`: {exc}", file=sys.stderr)
-        return EXIT_CLI_IO
-
-    with tempfile.TemporaryDirectory(prefix="zc_memcheck_") as td:
-        exe_path = Path(td) / ("zc_mc_bin.exe" if sys.platform == "win32" else "zc_mc_bin")
-        try:
-            rc, _, _, _ = compile_source(
-                source,
-                filename=str(zc_path),
-                out_bin=str(exe_path),
-                opt="O1",
-                debug_lines=True,
-                memcheck=True,
-                require_proofs=ns.require_proofs,
-                strict_syntax=ns.strict_syntax,
-                include_dirs=ns.include_dirs,
-                defines=ns.defines,
-                cc=ns.cc,
-            )
-        except ZcError as err:
-            for d in err.diagnostics:
-                print(format_diagnostic_human(d, source), file=sys.stderr)
-            return err.exit_code
-        if rc != EXIT_OK:
-            return rc
-
-        run_env = dict(os.environ)
-        run_env["ZC_MEMCHECK_EXIT_ON_ERR"] = "1"
-        if ns.diag in ("ai", "json"):
-            run_env["ZC_MEMCHECK_JSON"] = "1"
-        proc = subprocess.run([str(exe_path), *prog_args], env=run_env)
-        if proc.returncode != 0:
-            return proc.returncode
-
-        if ns.valgrind:
-            vg_bin = shutil.which("valgrind")
-            if not vg_bin:
-                print(f"{prog} memcheck: warning: `valgrind` not found on PATH; skipped external Valgrind pass", file=sys.stderr)
-                return EXIT_OK
-            vg_exe = Path(td) / "zc_vg_bin"
-            rc2, _, _, _ = compile_source(
-                source,
-                filename=str(zc_path),
-                out_bin=str(vg_exe),
-                opt="O0",
-                debug_lines=True,
-                memcheck=False,
-                require_proofs=ns.require_proofs,
-                strict_syntax=ns.strict_syntax,
-                include_dirs=ns.include_dirs,
-                defines=ns.defines,
-                cc=ns.cc,
-            )
-            if rc2 != EXIT_OK:
-                return rc2
-            vg_proc = subprocess.run(
-                [vg_bin, "--leak-check=full", "--track-origins=yes", "--error-exitcode=66", str(vg_exe), *prog_args]
-            )
-            return vg_proc.returncode
-    return EXIT_OK
 
 
 def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
@@ -5646,7 +5160,7 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         help="Action: `verify` (3-stage SHA-256 bootstrap fixed point), `build` (emit native zc1 binary), or `version`.",
     )
     parser.add_argument("-o", "--output", dest="out_bin", default=None, help="Output path for `selfhost build`")
-    parser.add_argument("--cc", default="auto", help="C11 compiler override")
+    parser.add_argument("--cc", default=None, help="C11 compiler override")
     try:
         ns = parser.parse_args(list(argv))
     except SystemExit as exc:
@@ -5703,12 +5217,12 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         )
         if r1.returncode != 0:
             print(f"[FAIL] Stage-1 zc1 self-compile failed:\n{r1.stdout}\n{r1.stderr}", file=sys.stderr)
-            return EXIT_CLI_IO
+            return EXIT_PARSE_OR_SYNTAX
 
         cc_res = _selfhost_cc_compile_c(cc_bin, zc2_c, zc2_bin, opt="O3")
         if cc_res.returncode != 0:
             print(f"[FAIL] Stage-2 C11 link failed:\n{cc_res.stderr}", file=sys.stderr)
-            return EXIT_C11_BACKEND
+            return EXIT_CC_FAIL
 
         r2 = subprocess.run(
             [str(zc2_bin), str(zc1_src), str(zc3_c), "--strict-syntax", "--stdlib-dir", str(stdlib_dir)],
@@ -5717,13 +5231,13 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         )
         if r2.returncode != 0:
             print(f"[FAIL] Stage-2 zc2 self-compile failed:\n{r2.stdout}\n{r2.stderr}", file=sys.stderr)
-            return EXIT_CLI_IO
+            return EXIT_PARSE_OR_SYNTAX
 
         sha2 = hashlib.sha256(zc2_c.read_bytes()).hexdigest()
         sha3 = hashlib.sha256(zc3_c.read_bytes()).hexdigest()
         if sha2 != sha3:
             print(f"[FAIL] Bootstrap fixed-point mismatch!\n  SHA256(zc2.c) = {sha2}\n  SHA256(zc3.c) = {sha3}", file=sys.stderr)
-            return EXIT_C11_BACKEND
+            return EXIT_CC_FAIL
 
         print(f"[PASS] Stage-1 zc1 -> zc2.c: {r1.stdout.strip()}")
         print(f"[PASS] Stage-2 zc2 -> zc3.c: {r2.stdout.strip()}")
@@ -5731,771 +5245,44 @@ def cmd_selfhost(argv: Sequence[str], *, prog: str = "zc") -> int:
         return EXIT_OK
 
 
-def cmd_inspect(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Agent-first Sovereign Binary & `.zc.capsule` inspector (`zc inspect`)."""
-    from zclang.binary_tap import inspect_binary_or_capsule
-
-    ap = argparse.ArgumentParser(prog=f"{prog} inspect")
-    ap.add_argument("input_path")
-    ap.add_argument("--fn", default=None, dest="fn_name")
-    ap.add_argument("--force-lift", action="store_true", dest="force_lift")
-    ap.add_argument("--lens", action="store_true", dest="emit_lens")
-    ap.add_argument("-o", "--output", default=None, dest="out_zcv3")
-    ap.add_argument("--validate-roundtrip", default=None, dest="validate_src")
-    ns = ap.parse_args(list(argv))
+def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
+    """Run one command. Input nested too deeply ends in E1010, not in a Python traceback."""
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    limit = sys.getrecursionlimit()
+    # Since 3.12 Python frames no longer use the C stack, so a deeper limit is safe there.
+    if sys.version_info >= (3, 12):
+        sys.setrecursionlimit(max(limit, 20_000))
     try:
-        rep = inspect_binary_or_capsule(
-            ns.input_path,
-            fn_name=ns.fn_name,
-            force_lift=ns.force_lift,
-            emit_lens=ns.emit_lens,
-            out_zcv3=ns.out_zcv3,
-            validate_src=ns.validate_src,
+        return _run_command(raw_argv, prog=prog)
+    except RecursionError:
+        err = ZcError.single(
+            code="E1010",
+            message="nesting is too deep for the compiler (brackets, blocks, types or one operator chain)",
+            hint="name intermediate values with `x := ...` or move inner blocks into functions",
         )
-    except Exception as exc:
-        print(json.dumps({"ok": False, "error": str(exc)}, indent=2, sort_keys=True))
-        return EXIT_CLI_IO
-    print(json.dumps(rep, indent=2, sort_keys=True))
-    return EXIT_OK if rep.get("ok") else EXIT_CLI_IO
-
-
-def cmd_capsule(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Unified Sovereign `ZcCapsule v3` Pullback Atlas CLI:
-      zc capsule ingest <path.{c,rs,py,zc}> --fn <name> -o <out.zcv3> [--v2]
-      zc capsule inspect <in.zcv3>
-      zc capsule lens <in.zcv3> [--fn <name>] [-o <out.zc>]
-      zc capsule simplify [expr] [--demo] [--fib-n N] [--mod M]
-      zc capsule optimize [--demo] [--souper-shift N] [--arch ARCH]
-      zc capsule tournament [--check]
-      zc capsule audit
-    """
-    from zclang.capsule_v3 import (
-        decode_capsule_v3,
-        pack_capsule_v3_from_python_fn,
-        pack_capsule_v3_from_zc_fn,
-        render_capsule_v3_as_zc,
-        run_sovereign_codebase_audit,
-    )
-    from zclang.tap_clang_ast import tap_clang_ast_to_capsule_v3
-    from zclang.tap_rust_mir import tap_rust_mir_to_capsule_v3
-
-    ap = argparse.ArgumentParser(prog=f"{prog} capsule")
-    sp = ap.add_subparsers(dest="cap_cmd", required=True)
-
-    p_ing = sp.add_parser("ingest", help="Ingest C/Rust/Python/ZC into sealed binary ZcCapsule v3 (or v2 via --v2)")
-    p_ing.add_argument("input_path")
-    p_ing.add_argument("--fn", required=True, dest="fn_name")
-    p_ing.add_argument("-o", "--output", required=True, dest="out_path")
-    p_ing.add_argument("--mem", default="", help="Python mem params e.g. dst:rw,src:ro")
-    p_ing.add_argument("--mod-prime", type=int, default=0, dest="mod_prime")
-    p_ing.add_argument("--v2", action="store_true", help="Emit ZcCapsule v2 via capsule_border + py_dyn_lift report (.py only)")
-
-    p_ins = sp.add_parser("inspect", help="Inspect binary ZcCapsule v3 metadata as JSON")
-    p_ins.add_argument("input_path")
-
-    p_len = sp.add_parser("lens", help="Project binary ZcCapsule v3 back into canonical .zc")
-    p_len.add_argument("input_path")
-    p_len.add_argument("--fn", default="capsule_entry", dest="fn_name")
-    p_len.add_argument("-o", "--output", default=None, dest="out_path")
-
-    p_smp = sp.add_parser("simplify", help="Run nested loop-pair fixpoint simplification and algebraic law verification")
-    p_smp.add_argument("expr", nargs="?", default=None)
-    p_smp.add_argument("--demo", action="store_true")
-    p_smp.add_argument("--fib-n", type=int, default=10, dest="fib_n")
-    p_smp.add_argument("--mod", type=int, default=998244353, dest="mod_val")
-
-    p_opt = sp.add_parser("optimize", help="Run Souper BV, NetKAT policy, Highway SIMD target selection, self-superoptimizer, and silicon dialects")
-    p_opt.add_argument("--demo", action="store_true")
-    p_opt.add_argument("--souper-shift", type=int, default=3, dest="souper_shift")
-    p_opt.add_argument("--arch", default="", help="Override host arch for Highway SIMD target selection")
-    p_opt.add_argument("--superopt-word", default="S,S,X,S", dest="superopt_word", help="Comma-separated 2x2 generator word for BFS projective superoptimization")
-
-    p_trn = sp.add_parser("tournament", help="Discover native backends and rank deterministically via exact Q20 NNUE")
-    p_trn.add_argument("--check", action="store_true")
-
-    sp.add_parser("audit", help="Audit sovereign reachability and zero-float/Div purity")
-
-    ns = ap.parse_args(list(argv))
-    if ns.cap_cmd == "audit":
-        rep = run_sovereign_codebase_audit(resolve_zc_home())
-        print(json.dumps(rep, indent=2, sort_keys=True))
-        return EXIT_OK if rep["ok"] else EXIT_CLI_IO
-
-    if ns.cap_cmd == "optimize":
-        import platform as _platform
-        from zclang.google_harvest_opt import (
-            BvBinary,
-            BvConst,
-            BvVar,
-            Drop,
-            Filter,
-            Modify,
-            Pass,
-            Seq,
-            Union as NetKatUnion,
-            highway_detect_host_capability,
-            highway_select_target,
-            netkat_optimize,
-            souper_optimize,
-        )
-        from zclang.silicon_dialect import load_default_dialects
-
-        # 1. Souper bitvector optimization: x * (2^k) -> x << k, then + 0 -> simplified
-        k = max(0, min(16, int(ns.souper_shift)))
-        bv_in = BvBinary(
-            "add",
-            BvBinary("mul", BvVar("x", 64), BvConst(1 << k, 64), 64),
-            BvConst(0, 64),
-            64,
-        )
-        bv_opt, bv_rules = souper_optimize(bv_in)
-
-        # 2. NetKAT policy optimization: redundant filter / drop elimination
-        nk_in = NetKatUnion(
-            Seq(Filter("port", 80), Seq(Filter("port", 80), Modify("qos", 1))),
-            Seq(Drop(), Pass()),
-        )
-        nk_opt = netkat_optimize(nk_in)
-
-        # 3. Highway SIMD target selection
-        cap = highway_detect_host_capability()
-        selected_target = highway_select_target(cap)
-        arch = ns.arch.strip() or getattr(cap, "arch", _platform.machine())
-
-        # 4. Silicon dialect registry
-        dialects = load_default_dialects()
-        dialect_names = sorted(str(f) for f in getattr(dialects, "loaded_files", ()))
-        silicon_op_count = len(getattr(dialects, "silicon_ops", {}))
-
-        # 5. Projective algebraic BFS self-superoptimization (zero floats / exact mod p)
-        from zclang.self_superoptimizer import fmt_proj, superoptimize_word
-
-        sup_mod = 998244353
-        sup_gens = {
-            "S": ((1, 1), (0, 1)),
-            "X": ((0, 1), (1, 0)),
-            "Z": ((1, 0), (0, sup_mod - 1)),
-        }
-        raw_word = [tok.strip() for tok in ns.superopt_word.split(",") if tok.strip()]
-        valid_word = [tok for tok in raw_word if tok in sup_gens] or ["S", "S", "X", "S"]
-        sup_scalar, sup_min_word, sup_explored = superoptimize_word(sup_gens, valid_word, max_depth=4, mod=sup_mod)
-
-        print(json.dumps({
-            "ok": True,
-            "souper": {
-                "input": repr(bv_in),
-                "optimized": repr(bv_opt),
-                "rules_applied": list(bv_rules),
-            },
-            "netkat": {
-                "input": repr(nk_in),
-                "optimized": repr(nk_opt),
-            },
-            "highway": {
-                "arch": arch,
-                "selected_target": getattr(selected_target, "name", str(selected_target)),
-            },
-            "self_superoptimizer": {
-                "input_word": valid_word,
-                "minimal_word": sup_min_word,
-                "formatted": fmt_proj(sup_scalar, sup_min_word, sup_mod),
-                "states_explored": sup_explored,
-            },
-            "silicon_dialects": {
-                "count": len(dialect_names),
-                "silicon_op_count": silicon_op_count,
-                "files": dialect_names,
-            },
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-
-    if ns.cap_cmd == "simplify":
-        import ast as _ast
-        from zclang.auto_law_discovery import mat_pow
-        from zclang.coupled_pair_blackbox import exact_fib_mod, exact_ising_sum, extract_outer_scale
-        from zclang.loop_pair_simplifier import eval_arith, fmt_expr, op as lps_op, simplify_fixpoint, var as lps_var
-
-        def _parse_lps(node: _ast.AST) -> Any:
-            if isinstance(node, _ast.Name):
-                return lps_var(node.id)
-            if isinstance(node, _ast.Constant) and isinstance(node.value, int) and not isinstance(node.value, bool):
-                return node.value
-            if isinstance(node, _ast.UnaryOp) and isinstance(node.op, _ast.USub):
-                v = _parse_lps(node.operand)
-                if isinstance(v, int):
-                    return -v
-                return lps_op("neg", v)
-            if isinstance(node, _ast.Call) and isinstance(node.func, _ast.Name):
-                return lps_op(node.func.id, *(_parse_lps(a) for a in node.args))
-            raise ValueError(f"unsupported simplify expression node: {type(node).__name__}")
-
-        if ns.expr and not ns.demo:
-            expr_ast = _parse_lps(_ast.parse(ns.expr, mode="eval").body)
-        else:
-            expr_ast = lps_op(
-                "mul",
-                5,
-                lps_op("neg", lps_op("neg", lps_op("intt", lps_op("ntt", lps_op("abs", lps_op("abs", lps_var("x"))))))),
-            )
-        simp_expr, hist = simplify_fixpoint(expr_ast)
-        scale, core = extract_outer_scale(simp_expr)
-        fib_n = max(0, int(ns.fib_n))
-        mod_v = int(ns.mod_val)
-        fib_val = exact_fib_mod(fib_n, mod_v)
-        mat_fib = mat_pow([[1, 1], [1, 0]], fib_n, mod_v)[0][1]
-        ising_n = fib_n if fib_n <= 6 else 4
-        ising_val = exact_ising_sum(ising_n, mod_v)
-        arith_check = eval_arith(lps_op("neg", lps_op("neg", lps_var("x"))), {"x": 7})
-        print(json.dumps({
-            "ok": (fib_val == mat_fib and arith_check == 7),
-            "input": fmt_expr(expr_ast),
-            "simplified": fmt_expr(simp_expr),
-            "fixpoint_steps": len(hist),
-            "outer_scale": scale,
-            "core": fmt_expr(core),
-            "fib_n": fib_n,
-            "fib_mod": fib_val,
-            "mat_pow_fib_match": (fib_val == mat_fib),
-            "ising_n": ising_n,
-            "ising_sum_mod": ising_val,
-            "eval_arith_check": arith_check,
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-
-    if ns.cap_cmd == "tournament":
-        from zclang.backend_tournament import discover_backends, exact_median, format_ratio_x
-        from zclang.nnue_q20 import NnueQ20Model, NnueQ20State, conformal_prune, eval_q20, pack_4trits
-
-        disc = discover_backends(verify_exec=False)
-        model = NnueQ20Model(
-            n_features=4,
-            n_hidden=1,
-            w1_packed=bytearray([pack_4trits(1, 1, 1, 0)]),
-            b1_q20=[65536],
-            w2_packed=bytearray([pack_4trits(1, 0, 0, 0)]),
-            b2_q20=0,
-        )
-        name_bonus = {"gcc": 32768, "clang": 32768, "zig_cc": 16384}
-        scores_q20: List[int] = []
-        ranked: List[Dict[str, object]] = []
-        for idx, bi in enumerate(disc.backends):
-            bit = 1 << (idx if idx < 4 else 3)
-            st = NnueQ20State(active_mask=bit, acc_q20=[65536 + name_bonus.get(bi.name, 0)])
-            sc = eval_q20(model, st)
-            scores_q20.append(sc)
-            ranked.append({
-                "name": bi.name,
-                "executable": bi.executable,
-                "score_q20": sc,
-            })
-        kept = conformal_prune(scores_q20, 65536) if scores_q20 else []
-        med = exact_median(scores_q20) if scores_q20 else exact_median([0])
-        top_score = max(scores_q20) if scores_q20 else 0
-        ratio = format_ratio_x(top_score, med) if med != 0 else "0.00x"
-        print(json.dumps({
-            "ok": True,
-            "mode": "check" if ns.check else "rank",
-            "backend_count": len(disc.backends),
-            "backends": ranked,
-            "kept_indices": kept,
-            "median_score_q20": str(med),
-            "top_to_median_ratio": ratio,
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-
-    in_path = Path(ns.input_path)
-    if not in_path.is_file():
-        print(f"error: file not found: {in_path}", file=sys.stderr)
-        return EXIT_CLI_IO
-
-    if ns.cap_cmd == "ingest":
-        src = in_path.read_text(encoding="utf-8")
-        ext = in_path.suffix.lower()
-        if ns.v2:
-            if ext != ".py":
-                print("error: --v2 ingest currently supports .py files only", file=sys.stderr)
-                return EXIT_CLI_IO
-            from zclang.capsule_border import fnv1a64_capsule, pack_capsule_from_python_fn
-            from zclang.py_dyn_lift import lift_python_fn
-
-            blob_v2 = pack_capsule_from_python_fn(src, mod_prime=ns.mod_prime)
-            lift_rep = lift_python_fn(src)
-            Path(ns.out_path).write_bytes(blob_v2)
-            print(json.dumps({
-                "ok": True,
-                "version": 2,
-                "input": str(in_path),
-                "output": ns.out_path,
-                "bytes": len(blob_v2),
-                "fnv1a64": hex(fnv1a64_capsule(blob_v2)),
-                "lifted_fn_name": lift_rep.name,
-                "lifted_mode": lift_rep.mode,
-                "ret_mask": lift_rep.ret_mask,
-                "ringed_pow_collapses": lift_rep.ringed_pow_collapses,
-            }, sort_keys=True))
-            return EXIT_OK
-        if ext == ".c":
-            blob = tap_clang_ast_to_capsule_v3(src, ns.fn_name, mod_prime=ns.mod_prime).capsule_bytes
-        elif ext == ".rs":
-            blob = tap_rust_mir_to_capsule_v3(src, ns.fn_name, mod_prime=ns.mod_prime).capsule_bytes
-        elif ext == ".zc":
-            blob = pack_capsule_v3_from_zc_fn(src, ns.fn_name, mod_prime=ns.mod_prime)
-        elif ext == ".py":
-            mem_map: Dict[str, Tuple[int, bool]] = {}
-            if ns.mem:
-                for idx, tok in enumerate(ns.mem.split(",")):
-                    nm, mode = tok.strip().split(":", 1)
-                    mem_map[nm.strip()] = (idx, mode.strip().lower() == "rw")
-            blob = pack_capsule_v3_from_python_fn(src, mem_params=mem_map, mod_prime=ns.mod_prime)
-        else:
-            print(f"error: unsupported extension `{ext}` (expected .c, .rs, .py, .zc)", file=sys.stderr)
-            return EXIT_CLI_IO
-        Path(ns.out_path).write_bytes(blob)
-        dec = decode_capsule_v3(blob)
-        print(json.dumps({
-            "ok": True,
-            "input": str(in_path),
-            "output": ns.out_path,
-            "bytes": len(blob),
-            "regions": dec.region_count,
-            "nodes": dec.node_count,
-            "link_section": dec.link_section,
-            "egraph_cert_hash": hex(dec.egraph_cert_hash),
-        }, sort_keys=True))
-        return EXIT_OK
-
-    blob = in_path.read_bytes()
-    if ns.cap_cmd == "inspect":
-        dec = decode_capsule_v3(blob)
-        print(json.dumps({
-            "magic": hex(dec.magic),
-            "version": dec.version,
-            "bytes": len(blob),
-            "region_count": dec.region_count,
-            "node_count": dec.node_count,
-            "entry_region": dec.entry_region,
-            "param_count": dec.param_count,
-            "mem_region_count": dec.mem_region_count,
-            "law_mask": dec.law_mask,
-            "req_caps": dec.req_caps,
-            "silicon_effect_mask": dec.silicon_effect_mask,
-            "flags": dec.flags,
-            "tap_id": (dec.flags >> 4) & 0xF,
-            "egraph_cert_hash": hex(dec.egraph_cert_hash),
-            "witness_hash": hex(dec.witness_hash),
-            "link_section": dec.link_section,
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-
-    rendered = render_capsule_v3_as_zc(blob, fn_name=ns.fn_name)
-    if ns.out_path:
-        Path(ns.out_path).write_text(rendered, encoding="utf-8")
-    else:
-        print(rendered, end="")
-    return EXIT_OK
-
-
-def cmd_zcm(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """CHIR-inspired zero-copy binary module cache (`.zcm`) CLI:
-      zc zcm emit <input.zc> -o <out.zcm> [--closed-world] [--capsule <cap.zcv3>]
-      zc zcm verify <file.zcm>
-      zc zcm cache <input.zc> --cache-dir <dir> [--name <mod>] [--closed-world]
-      zc zcm opt [--demo | <spec.json>]
-    """
-    import hashlib as _hashlib
-    from zclang.cangjie_chir_opt import (
-        ChirAlloc,
-        ChirCallSite,
-        ChirFunction,
-        ZCM_ESC_ARG_ESCAPE,
-        ZCM_ESC_GLOBAL_ESCAPE,
-        ZCM_ESC_NO_ESCAPE,
-        ZCM_FLAG_CLOSED_WORLD,
-        ZCM_FLAG_HAS_CAPSULE,
-        ZCM_SYM_FLAG_EXPORTED,
-        ZCM_SYM_FN,
-        ZCM_SYM_STRUCT,
-        ZcmModule,
-        ZcmModuleCache,
-        ZcmSymbol,
-        ZcmValidationError,
-        analyze_escapes,
-        compute_module_fingerprint,
-        compute_zcm_crc32,
-        decode_zcm,
-        devirtualize_ir,
-        encode_zcm,
-        fnv1a_32,
-    )
-
-    ap = argparse.ArgumentParser(prog=f"{prog} zcm")
-    sp = ap.add_subparsers(dest="zcm_cmd", required=True)
-
-    p_emit = sp.add_parser("emit", help="Emit a CRC-32-verified .zcm module cache from a .zc source file")
-    p_emit.add_argument("input_path")
-    p_emit.add_argument("-o", "--output", required=True, dest="out_path")
-    p_emit.add_argument("--closed-world", action="store_true", dest="closed_world")
-    p_emit.add_argument("--capsule", default=None, dest="capsule_path")
-
-    p_ver = sp.add_parser("verify", help="Decode and verify magic, bounds, and IEEE CRC-32 of a .zcm file")
-    p_ver.add_argument("input_path")
-
-    p_cache = sp.add_parser("cache", help="Incremental SHA-256-keyed .zcm cache lookup/build")
-    p_cache.add_argument("input_path")
-    p_cache.add_argument("--cache-dir", required=True, dest="cache_dir")
-    p_cache.add_argument("--name", default=None, dest="mod_name")
-    p_cache.add_argument("--closed-world", action="store_true", dest="closed_world")
-
-    p_opt = sp.add_parser("opt", help="Run CHIR devirtualization + zero-GC escape analysis")
-    p_opt.add_argument("spec_path", nargs="?", default=None)
-    p_opt.add_argument("--demo", action="store_true")
-
-    ns = ap.parse_args(list(argv))
-
-    def _collect_zc_symbols(src_text: str, filename: str) -> Tuple[List[ZcmSymbol], List[ChirFunction]]:
-        from zclang.ast import FnDef, StructDef
-        from zclang.parser import parse_source
-
-        prog_ast = parse_source(src_text, filename)
-        syms: List[ZcmSymbol] = []
-        chir_fns: List[ChirFunction] = []
-        for idx, item in enumerate(prog_ast.items):
-            if isinstance(item, FnDef):
-                syms.append(ZcmSymbol(
-                    name=item.name,
-                    kind=ZCM_SYM_FN,
-                    flags=ZCM_SYM_FLAG_EXPORTED,
-                    sig_hash=fnv1a_32(item.name.encode("utf-8")),
-                    target_id=idx,
-                ))
-                chir_fns.append(ChirFunction(name=item.name, is_exported=True, target_id=idx))
-            elif isinstance(item, StructDef):
-                syms.append(ZcmSymbol(
-                    name=item.name,
-                    kind=ZCM_SYM_STRUCT,
-                    flags=ZCM_SYM_FLAG_EXPORTED,
-                    sig_hash=fnv1a_32(item.name.encode("utf-8")),
-                    target_id=idx,
-                ))
-        return syms, chir_fns
-
-    if ns.zcm_cmd == "emit":
-        in_path = Path(ns.input_path)
-        if not in_path.is_file():
-            print(f"error: file not found: {in_path}", file=sys.stderr)
-            return EXIT_CLI_IO
-        src_bytes = in_path.read_bytes()
-        src_text = src_bytes.decode("utf-8")
-        try:
-            syms, _ = _collect_zc_symbols(src_text, str(in_path))
-        except Exception as exc:
-            print(f"error: failed to parse {in_path}: {exc}", file=sys.stderr)
-            return EXIT_CLI_IO
-        cap_payload = b""
-        if ns.capsule_path:
-            cp = Path(ns.capsule_path)
-            if not cp.is_file():
-                print(f"error: capsule file not found: {cp}", file=sys.stderr)
-                return EXIT_CLI_IO
-            cap_payload = cp.read_bytes()
-        fp = compute_module_fingerprint(src_bytes)
-        cap_sha = _hashlib.sha256(cap_payload).digest() if cap_payload else b"\x00" * 32
-        mod_flags = ZCM_FLAG_CLOSED_WORLD if ns.closed_world else 0
-        if cap_payload:
-            mod_flags |= ZCM_FLAG_HAS_CAPSULE
-        mod = ZcmModule(
-            source_sha256=fp,
-            capsule_sha256=cap_sha,
-            flags=mod_flags,
-            symbols=tuple(syms),
-            payload=cap_payload,
-        )
-        blob = encode_zcm(mod)
-        out_path = Path(ns.out_path)
-        out_path.parent.mkdir(parents=True, exist_ok=True)
-        out_path.write_bytes(blob)
-        print(json.dumps({
-            "ok": True,
-            "input": str(in_path),
-            "output": str(out_path),
-            "bytes": len(blob),
-            "crc32": hex(compute_zcm_crc32(blob)),
-            "source_sha256": fp.hex(),
-            "symbol_count": len(syms),
-            "has_capsule": bool(cap_payload),
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-
-    if ns.zcm_cmd == "verify":
-        in_path = Path(ns.input_path)
-        if not in_path.is_file():
-            print(f"error: file not found: {in_path}", file=sys.stderr)
-            return EXIT_CLI_IO
-        data = in_path.read_bytes()
-        try:
-            mod = decode_zcm(data)
-        except ZcmValidationError as exc:
-            print(json.dumps({"ok": False, "path": str(in_path), "error": str(exc)}, indent=2, sort_keys=True))
-            return EXIT_CLI_IO
-        print(json.dumps({
-            "ok": True,
-            "path": str(in_path),
-            "bytes": len(data),
-            "crc32": hex(compute_zcm_crc32(data)),
-            "source_sha256": mod.source_sha256.hex(),
-            "capsule_sha256": mod.capsule_sha256.hex(),
-            "flags": mod.flags,
-            "symbol_count": len(mod.symbols),
-            "symbols": [s.name for s in mod.symbols],
-            "layout_count": len(mod.layouts),
-            "escape_count": len(mod.escapes),
-            "payload_bytes": len(mod.payload),
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-
-    if ns.zcm_cmd == "cache":
-        in_path = Path(ns.input_path)
-        if not in_path.is_file():
-            print(f"error: file not found: {in_path}", file=sys.stderr)
-            return EXIT_CLI_IO
-        src_bytes = in_path.read_bytes()
-        src_text = src_bytes.decode("utf-8")
-        try:
-            _, chir_fns = _collect_zc_symbols(src_text, str(in_path))
-        except Exception as exc:
-            print(f"error: failed to parse {in_path}: {exc}", file=sys.stderr)
-            return EXIT_CLI_IO
-        mod_name = ns.mod_name or in_path.stem
-        cache = ZcmModuleCache(ns.cache_dir)
-        mod, hit = cache.get_or_build(
-            module_name=mod_name,
-            source_bytes=src_bytes,
-            dep_fingerprints=(),
-            functions=chir_fns,
-            impl_map={},
-            closed_world=bool(ns.closed_world),
-        )
-        print(json.dumps({
-            "ok": True,
-            "module": mod_name,
-            "cache_dir": ns.cache_dir,
-            "cache_hit": hit,
-            "hits": cache.hits,
-            "misses": cache.misses,
-            "source_sha256": mod.source_sha256.hex(),
-            "symbol_count": len(mod.symbols),
-            "escape_count": len(mod.escapes),
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-
-    # opt
-    if ns.spec_path and not ns.demo:
-        spec_p = Path(ns.spec_path)
-        if not spec_p.is_file():
-            print(f"error: spec file not found: {spec_p}", file=sys.stderr)
-            return EXIT_CLI_IO
-        spec = json.loads(spec_p.read_text(encoding="utf-8"))
-        impl_map: Dict[str, List[str]] = {str(k): [str(v) for v in vs] for k, vs in spec.get("impl_map", {}).items()}
-        closed_world = bool(spec.get("closed_world", True))
-        fns: List[ChirFunction] = []
-        for idx, f in enumerate(spec.get("functions", [])):
-            fn_name = str(f["name"])
-            calls = tuple(
-                ChirCallSite(
-                    site_id=str(c.get("site_id", f"{fn_name}.c{ci}")),
-                    kind=str(c.get("kind", "direct")),
-                    iface_or_slot=str(c.get("iface_or_slot", c.get("interface", ""))),
-                    target=(str(c["target"]) if c.get("target") is not None else None),
-                    is_final=bool(c.get("is_final", False)),
-                )
-                for ci, c in enumerate(f.get("calls", []))
-            )
-            allocs = tuple(
-                ChirAlloc(
-                    alloc_id=str(a.get("alloc_id", f"{fn_name}.a{ai}")),
-                    sym_name=str(a.get("sym_name", fn_name)),
-                    size_bytes=int(a.get("size_bytes", 16)),
-                    returned=bool(a.get("returned", False)),
-                    passed_to_unknown_arg=bool(a.get("passed_to_unknown_arg", False)),
-                    stored_to_global=bool(a.get("stored_to_global", False)),
-                    stored_to_escaping_ref=bool(a.get("stored_to_escaping_ref", False)),
-                    captured_by_spawn=bool(a.get("captured_by_spawn", False)),
-                    sroa_compatible=bool(a.get("sroa_compatible", True)),
-                )
-                for ai, a in enumerate(f.get("allocs", []))
-            )
-            fns.append(ChirFunction(
-                name=fn_name,
-                target_id=int(f.get("target_id", idx)),
-                calls=calls,
-                allocs=allocs,
-                is_final=bool(f.get("is_final", False)),
-                is_pure=bool(f.get("is_pure", False)),
-                is_exported=bool(f.get("is_exported", True)),
-            ))
-    else:
-        impl_map = {"Codec": ["fast_encode"]}
-        closed_world = True
-        fns = [
-            ChirFunction(
-                name="entry",
-                target_id=0,
-                calls=(ChirCallSite(site_id="entry.c0", kind="vtable", iface_or_slot="Codec"),),
-                allocs=(
-                    ChirAlloc(alloc_id="entry.a0", sym_name="entry", size_bytes=32),
-                    ChirAlloc(alloc_id="entry.a1", sym_name="entry", size_bytes=64, returned=True),
-                    ChirAlloc(alloc_id="entry.a2", sym_name="entry", size_bytes=128, stored_to_global=True),
-                ),
-                is_exported=True,
-            ),
-            ChirFunction(name="fast_encode", target_id=1, is_final=True, is_pure=True),
-        ]
-
-    devirt = devirtualize_ir(fns, impl_map, closed_world=closed_world)
-    sym_idx = {fn.name: i for i, fn in enumerate(devirt.functions)}
-    escapes = analyze_escapes(devirt.functions, sym_idx)
-    tier_name = {
-        ZCM_ESC_NO_ESCAPE: "NO_ESCAPE",
-        ZCM_ESC_ARG_ESCAPE: "ARG_ESCAPE",
-        ZCM_ESC_GLOBAL_ESCAPE: "GLOBAL_ESCAPE",
-    }
-    direct_calls = sum(
-        1 for fn in devirt.functions for cs in fn.calls if cs.kind == "direct"
-    )
-    print(json.dumps({
-        "ok": True,
-        "closed_world": closed_world,
-        "devirtualized_count": devirt.folded_count,
-        "folded_sites": [list(pair) for pair in devirt.folded_sites],
-        "direct_calls": direct_calls,
-        "escapes": [
-            {
-                "sym_index": e.sym_index,
-                "tier": tier_name.get(e.tier, str(e.tier)),
-                "max_bytes": e.max_bytes,
-                "flags": e.flags,
-            }
-            for e in escapes
-        ],
-    }, indent=2, sort_keys=True))
-    return EXIT_OK
-
-
-def cmd_posix(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """POSIX zero-syscall escape-analysis catalog & classification CLI:
-      zc posix catalog
-    """
-    from zclang.posix_escape_lowering import POSIX_SYSCALL_CATALOG, posix_catalog_summary
-
-    parser = argparse.ArgumentParser(prog=f"{prog} posix", description="Inspect POSIX.1-2017 zero-syscall lowering catalog.")
-    sp = parser.add_subparsers(dest="posix_cmd", required=True)
-    sp.add_parser("catalog", help="Print POSIX_SYSCALL_CATALOG and tier summary as JSON")
-    try:
-        ns = parser.parse_args(list(argv))
-    except SystemExit as exc:
-        return EXIT_OK if exc.code == 0 else EXIT_CLI_IO
-    if ns.posix_cmd == "catalog":
-        print(json.dumps({
-            "summary": posix_catalog_summary(),
-            "catalog": dict(sorted(POSIX_SYSCALL_CATALOG.items())),
-        }, indent=2, sort_keys=True))
-        return EXIT_OK
-    return EXIT_CLI_IO
-
-
-def cmd_zword(argv: Sequence[str], *, prog: str = "zc") -> int:
-    """Binary reverse-engineering & concrete execution-verification engines (`zc zword`)."""
-    from zclang.zword_harvest import (
-        analyze_callee_effects,
-        diff_elf64_binaries,
-        emulate_elf64_function,
-        index_strings_and_sigs,
-        recover_jump_tables,
-        sweep_elf64_provenance,
-    )
-    from zclang.binary_tap import decode_a64_stream, decode_x86_64_stream
-
-    if not argv or argv[0] in ("-h", "--help"):
+        mode = "human"
+        for i, arg in enumerate(raw_argv):
+            if arg.startswith("--diag="):
+                mode = arg.split("=", 1)[1]
+            elif arg == "--diag" and i + 1 < len(raw_argv):
+                mode = raw_argv[i + 1]
         print(
-            f"usage: {prog} zword <inspect|diff|emulate|sigs> ...",
+            _format_diagnostics_for_mode(
+                err.diagnostics,
+                diag_mode=mode,
+                primary_file=next((a for a in raw_argv if a.endswith(".zc")), "<input>"),
+                source="",
+                exit_code=err.exit_code,
+            ),
             file=sys.stderr,
         )
-        return EXIT_OK if argv else EXIT_CLI_IO
-
-    action = argv[0]
-    rest = list(argv[1:])
-
-    try:
-        if action == "inspect":
-            if len(rest) != 1:
-                print(f"usage: {prog} zword inspect <elf>", file=sys.stderr)
-                return EXIT_CLI_IO
-            data = Path(rest[0]).read_bytes()
-            sweep = sweep_elf64_provenance(data)
-            effects = analyze_callee_effects(sweep)
-            jump_tables: Dict[str, List[Dict[str, Any]]] = {}
-            arch = sweep["arch"]
-            for fn in sweep["functions"]:
-                fo = fn["file_off"]
-                sz = fn["size_bytes"]
-                raw = data[fo : fo + sz]
-                if arch == "aarch64":
-                    insns = decode_a64_stream(raw, base_file_off=fo, base_vaddr=fn["vaddr"])
-                elif arch == "x86_64":
-                    insns = decode_x86_64_stream(raw, base_file_off=fo, base_vaddr=fn["vaddr"])
-                else:
-                    insns = []
-                jts = recover_jump_tables(insns, arch)
-                if jts:
-                    jump_tables[fn["name"]] = jts
-            report = {
-                "effects": effects,
-                "jump_tables": jump_tables,
-                "sweep": sweep,
-            }
-            print(json.dumps(report, indent=2, sort_keys=True))
-            return EXIT_OK
-
-        if action == "diff":
-            if len(rest) != 2:
-                print(f"usage: {prog} zword diff <elf_a> <elf_b>", file=sys.stderr)
-                return EXIT_CLI_IO
-            data_a = Path(rest[0]).read_bytes()
-            data_b = Path(rest[1]).read_bytes()
-            report = diff_elf64_binaries(data_a, data_b)
-            print(json.dumps(report, indent=2, sort_keys=True))
-            return EXIT_OK
-
-        if action == "emulate":
-            if len(rest) < 2:
-                print(f"usage: {prog} zword emulate <elf> <fn_name> [arg0 arg1 ...]", file=sys.stderr)
-                return EXIT_CLI_IO
-            data = Path(rest[0]).read_bytes()
-            fn_name = rest[1]
-            fn_args = [int(tok, 0) for tok in rest[2:]]
-            report = emulate_elf64_function(data, fn_name, fn_args)
-            print(json.dumps(report, indent=2, sort_keys=True))
-            return EXIT_OK
-
-        if action == "sigs":
-            if len(rest) != 1:
-                print(f"usage: {prog} zword sigs <elf>", file=sys.stderr)
-                return EXIT_CLI_IO
-            data = Path(rest[0]).read_bytes()
-            report = index_strings_and_sigs(data)
-            print(json.dumps(report, indent=2, sort_keys=True))
-            return EXIT_OK
-
-        print(f"{prog}: error: unknown zword subcommand `{action}`", file=sys.stderr)
-        return EXIT_CLI_IO
-    except (OSError, ValueError) as exc:
-        print(f"{prog}: error: {exc}", file=sys.stderr)
-        return EXIT_CLI_IO
+        return err.exit_code
+    finally:
+        sys.setrecursionlimit(limit)
 
 
-def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) -> int:
+def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
     cli_prog = prog if prog is not None else _default_prog_name()
-    raw_argv = list(sys.argv[1:] if argv is None else argv)
 
     if raw_argv:
         sub = raw_argv[0]
@@ -6518,6 +5305,10 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_holes(raw_argv[1:], prog=cli_prog)
         if sub == "synth":
             return cmd_synth(raw_argv[1:], prog=cli_prog)
+        if sub == "ask":
+            from zclang.ask import main as ask_main
+
+            return ask_main(raw_argv[1:])
         if sub == "agent-loop":
             return cmd_agent_loop(raw_argv[1:], prog=cli_prog)
         if sub == "inspect-fn":
@@ -6550,30 +5341,10 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
             return cmd_mem_plan(raw_argv[1:], prog=cli_prog)
         if sub == "audit":
             return cmd_audit(raw_argv[1:], prog=cli_prog)
-        if sub == "devtools":
-            from zclang.devtools import cmd_devtools
-
-            return cmd_devtools(raw_argv[1:], prog=cli_prog)
         if sub == "lift":
             return cmd_lift(raw_argv[1:], prog=cli_prog)
-        if sub == "pkg":
-            from zclang.pkg_manager import cmd_pkg
-
-            return cmd_pkg(raw_argv[1:], prog=cli_prog)
-        if sub == "memcheck":
-            return cmd_memcheck(raw_argv[1:], prog=cli_prog)
         if sub == "selfhost":
             return cmd_selfhost(raw_argv[1:], prog=cli_prog)
-        if sub == "capsule":
-            return cmd_capsule(raw_argv[1:], prog=cli_prog)
-        if sub == "zcm":
-            return cmd_zcm(raw_argv[1:], prog=cli_prog)
-        if sub == "zword":
-            return cmd_zword(raw_argv[1:], prog=cli_prog)
-        if sub == "posix":
-            return cmd_posix(raw_argv[1:], prog=cli_prog)
-        if sub == "inspect":
-            return cmd_inspect(raw_argv[1:], prog=cli_prog)
         if sub in ("init", "build", "test", "clean"):
             from zclang.buildsys import cmd_build, cmd_clean, cmd_init, cmd_test
 
@@ -6632,6 +5403,17 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
         )
         return EXIT_CLI_IO
 
+    if ns.walls:
+        from zclang.parser import parse_source
+        from zclang.tasks import walls
+
+        try:
+            print("\n".join(walls(parse_source(source, filename=str(zc_path)))))
+        except ZcError as exc:
+            print(exc.format_human(), file=sys.stderr)
+            return exc.exit_code
+        return 0
+
     run_tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     out_bin = ns.out_bin
     if run_mode:
@@ -6646,14 +5428,13 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
         and not ns.dump_fusion
         and not ns.dump_dbsp
         and not ns.dump_phases
+        and not ns.critical_path
+        and not ns.critical_svg
+        and not ns.dump_situations
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
-        and ns.emit_cmake is None
-        and ns.emit_cargo is None
         and ns.emit_proof_cert is None
-        and ns.emit_lean_cert is None
-        and not ns.verify_lean
         and ns.emit_gpu is None
     ):
         if ns.emit_lib:
@@ -6713,11 +5494,7 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 emit_c_path=ns.emit_c,
                 emit_lib=ns.emit_lib,
                 emit_header_path=ns.emit_header,
-                emit_cmake_dir=ns.emit_cmake,
-                emit_cargo_dir=ns.emit_cargo,
                 emit_proof_cert_path=ns.emit_proof_cert,
-                emit_lean_cert_path=ns.emit_lean_cert,
-                verify_lean_cert=ns.verify_lean,
                 keep_c=ns.keep_c,
                 check_only=ns.check_only,
                 dump_analysis=ns.dump_analysis,
@@ -6730,9 +5507,6 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 debug_lines=ns.debug_lines,
                 print_cc_cmd=ns.print_cc_cmd,
                 flto=ns.flto,
-                pgo=ns.pgo,
-                pgo_args=ns.pgo_args,
-                explain_opt=ns.explain_opt,
                 fast_math=ns.fast_math,
                 extra_cflags=ns.extra_cflags,
                 march=ns.march,
@@ -6749,13 +5523,20 @@ def main(argv: Optional[Sequence[str]] = None, *, prog: Optional[str] = None) ->
                 defines=ns.defines,
                 dump_fusion=ns.dump_fusion,
                 no_fusion=ns.no_fusion,
+                no_prefetch=ns.no_prefetch,
                 dump_dbsp=ns.dump_dbsp,
                 dump_phases=ns.dump_phases,
+                phase_times=ns.phase_times,
+                critical_path=ns.critical_path,
+                durations_path=ns.durations,
+                cores=ns.cores,
+                critical_svg=ns.critical_svg,
+                dump_situations=ns.dump_situations,
+                no_situations=ns.no_situations,
                 contracts_mode=ns.contracts_mode,
-                require_proofs=ns.require_proofs,
-                memcheck=ns.memcheck,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
+                vulkan=ns.vulkan,
                 ram_budget=ns.ram_budget,
             )
         except ZcError as err:
@@ -6832,9 +5613,5 @@ __all__ = [
     "cmd_pack",
     "cmd_mem_plan",
     "cmd_audit",
-    "cmd_capsule",
-    "cmd_zcm",
-    "cmd_zword",
-    "cmd_posix",
     "main",
 ]

@@ -757,23 +757,13 @@ static void test_mor_correctness(void) {
  * Test 7: Honest Microbenchmark — Fixed-Depth R=4 Dense vs MoR Dynamic + Compaction
  * ============================================================================ */
 
-#if !defined(ZC_JEV_FAST_SAN)
-#  if defined(__SANITIZE_ADDRESS__) || defined(__SANITIZE_UNDEFINED__) || defined(__NO_INLINE__)
-#    define ZC_JEV_FAST_SAN 1
-#  elif defined(__has_feature)
-#    if __has_feature(address_sanitizer) || __has_feature(undefined_behavior_sanitizer)
-#      define ZC_JEV_FAST_SAN 1
-#    endif
-#  endif
-#endif
-
 static void bench_one_weight_mode(const char *mode_name, ZcMorWeightMode wmode) {
 #ifdef ZC_JEV_FAST_SAN
-    const uint32_t warmup = 1u;
-    const uint32_t iters  = 4u;
+    const uint32_t warmup = 2u;
+    const uint32_t iters  = 8u;
 #else
-    const uint32_t warmup = 4u;
-    const uint32_t iters  = 16u;
+    const uint32_t warmup = 10u;
+    const uint32_t iters  = 60u;
 #endif
     ZcMorSharedBlock blk;
     ZcMorWorkspace ws_dense  = make_ws_a(BENCH_DEPTH);

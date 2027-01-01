@@ -78,7 +78,6 @@ WRAP_MALLOC_TARGETS = [
     "test_clifford_vq",
     "test_frame_sync_v1",
     "test_late_reproj_v2",
-    "test_plat_state",
 ]
 
 # Tests that require Linux-specific kernel APIs / POSIX fork / ELF tooling.
@@ -193,15 +192,10 @@ def gate_zero_malloc_audit() -> bool:
         return False
 
     pat = re.compile(r"\b(malloc|calloc|realloc|free)\s*\(")
-    memcheck_macro_lhs_pat = re.compile(
-        r"(?m)^([ \t]*#\s*define[ \t]+)(?:malloc|calloc|realloc|free)\s*\("
-    )
     violations: list[str] = []
     for path in files:
         raw = path.read_text(encoding="utf-8")
         cleaned = strip_c_comments(raw)
-        if path == CSRC_DIR / "zc_memcheck.h":
-            cleaned = memcheck_macro_lhs_pat.sub(r"\1_zc_mc_lhs_exempt_(", cleaned)
         for m in pat.finditer(cleaned):
             line_no = cleaned[: m.start()].count("\n") + 1
             rel = path.relative_to(REPO_ROOT)
@@ -464,9 +458,6 @@ def _verify_one_lean_file(lean_bin: str, path: Path) -> tuple[str, bool, float, 
 
     axiom_checks = 0
     for line in combined.splitlines():
-        if "does not depend on any axioms" in line:
-            axiom_checks += 1
-            continue
         m = re.search(r"depends on axioms:\s*\[([^\]]*)\]", line)
         if m:
             axiom_checks += 1
@@ -584,6 +575,8 @@ def _classify_portable_skip(test_file: Path, lean_available: bool) -> str | None
         return "requires Lean 4.36.0 toolchain (verified in lean4-parity job)"
 
     if sys.platform == "win32":
+        if "import resource" in txt:
+            return "needs POSIX rlimits (verified on Linux/macOS CI)"
         if "fsanitize" in txt or '"gcc"' in txt or "'gcc'" in txt or '"cc"' in txt or "'cc'" in txt:
             return "invokes POSIX cc/gcc sanitizer flags (verified on Linux/macOS CI)"
     return None
@@ -607,10 +600,6 @@ def gate_run_tests_dir(portable_only: bool = False, timeout_s: int = 180) -> boo
     failed: list[tuple[str, int, str]] = []
     t0_all = time.monotonic()
 
-    test_env = dict(os.environ)
-    existing_pp = test_env.get("PYTHONPATH", "")
-    test_env["PYTHONPATH"] = f"{REPO_ROOT}{os.pathsep}{existing_pp}" if existing_pp else str(REPO_ROOT)
-
     for tf in test_files:
         if portable_only:
             reason = _classify_portable_skip(tf, lean_available)
@@ -626,7 +615,6 @@ def gate_run_tests_dir(portable_only: bool = False, timeout_s: int = 180) -> boo
                 capture_output=True,
                 text=True,
                 cwd=str(REPO_ROOT),
-                env=test_env,
                 timeout=timeout_s,
             )
             dt = time.monotonic() - t0
@@ -681,7 +669,7 @@ pub extern struct PacketHdr {
     seq: u64,
     len: u32,
     status: u32,
-    vals: u32[4],
+    vals: [u32; 4],
 }
 
 pub packed struct WireTag {
@@ -717,7 +705,7 @@ pub fn process_packet(
 
 pub fn find_seq(hdr: PacketHdr) -> ?u64 {
     if hdr.seq == 0u64 {
-        return none
+        return None
     }
     return Some(hdr.seq)
 }

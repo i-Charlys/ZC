@@ -1,7 +1,7 @@
 ---
 name: zc
 description: Write, check, query, and verify canonical zero-heap ZC programs (.zc files). Use for ZC code, contracts, SIMD/swizzle kernels, C11 bridges, and ZC diagnostics.
-license: MIT
+license: Apache-2.0
 ---
 
 # ZC Agent Skill
@@ -33,8 +33,7 @@ zc arxiv <file.zc> [--json]              # Super-Analysis facts & constrained gr
 | Do NOT write | Write instead |
 |---|---|
 | `r.is_ok` / `r.is_err` | `switch r { Ok(v) => ..., Err(e) => ... }` or `r?` |
-| `o.is_some` / `o.is_none` | `switch o { Some(v) => ..., none => ... }` or `o ?? default` |
-| uppercase None value | `none` (lowercase value; `None =>` is also accepted in `switch` patterns) |
+| `o.is_some` / `o.is_none` | `switch o { Some(v) => ..., None => ... }` or `o ?? default` |
 | `malloc` / heap containers | stack slices, arenas, storage coloring, `VmemVec` |
 | implicit lossy casts | `sat_u8` / `wrap_u8` / `try_u8` (UFCS or free call) |
 | deep nested `if` exits | `guard cond else { return ... }` |

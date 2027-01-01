@@ -32,9 +32,9 @@ Classes implemented:
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
-from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequence, Set, Tuple
 
 from zclang.ast import (
     AssignStmt,
@@ -44,13 +44,11 @@ from zclang.ast import (
     CastExpr,
     Expr,
     ExprStmt,
-    FieldExpr,
     FnDef,
     ForStmt,
     IdentBind,
     IdentExpr,
     IfExpr,
-    IndexExpr,
     LetStmt,
     LitExpr,
     RawBlockExpr,
@@ -66,10 +64,9 @@ from zclang.typesys import (
     U64_TY,
     FnTypeInfo,
     PrimTy,
-    SliceTy,
     Type,
-    is_unit_or_void,
     is_unsigned_int_type,
+    parse_int_prim_name,
 )
 
 MOD64: int = 1 << 64
@@ -92,6 +89,9 @@ class ApaPlan:
     cert: Dict[str, Any]
     c_body_lines: Tuple[str, ...]
     required_helpers: FrozenSet[str]
+    # Signed arithmetic: the largest `n` for which the source cannot trap. Above it the
+    # caller must run the source code. None: the closed form is exact for every `n`.
+    max_n: Optional[int] = None
 
 
 # ============================================================================
@@ -1107,11 +1107,6 @@ def emit_apa_c11_helpers(required: FrozenSet[str]) -> List[str]:
         )
 
     lines.append("")
-    if "ntt_conv" in required:
-        lines.append('#include "zc_ntt_conv.h"')
-    if "blackbox_accel" in required:
-        lines.append('#include "zc_blackbox_accel.h"')
-
     return lines
 
 
@@ -1681,6 +1676,8 @@ def _emit_unipotent_c_body(
             )
     if shift_const != 0:
         lines.append(f"zc_apa_steps += {_format_c_u64(shift_const)};")
+    if not any(coeffs[1:]):
+        lines.append("(void)zc_apa_steps;")  # a constant result: C compilers reject the unused value
 
     lines.append(f"uint64_t zc_apa_acc = {_format_c_u64(coeffs[0])};")
     for j in range(1, len(coeffs)):
@@ -2068,7 +2065,7 @@ def _analyze_scalar_1arg_recursion(
     param_c_names: Sequence[str],
     param_types: Sequence[Type],
     ret_ty: Type,
-    program_fns: Dict[str, FnDef],
+    program_fns: Mapping[str, FnDef],
     tce_ctx: Optional[Dict[str, Any]],
 ) -> Optional[ApaPlan]:
     if len(fdef.params) != 1 or not _is_i64_or_u64(param_types[0]) or not _is_i64_or_u64(ret_ty):
@@ -2240,7 +2237,8 @@ def _analyze_scalar_1arg_recursion(
                     "nilpotent_index": 0,
                     "domain": "tropical_min_plus" if mode == "min" else "tropical_max_plus",
                     "fn_name": fdef.name,
-                    "details": {"semiring": mode, "order": order, "base_hi": base_hi},
+                    "details": {"semiring": mode, "order": order, "base_hi": base_hi,
+                                "weights": sorted(weights.items())},
                 }
                 return ApaPlan(
                     kind="tropical_matrix_log",
@@ -3067,7 +3065,7 @@ def _analyze_iterative_loop_fn(
     param_c_names: Sequence[str],
     param_types: Sequence[Type],
     ret_ty: Type,
-    program_fns: Dict[str, FnDef],
+    program_fns: Mapping[str, FnDef],
 ) -> Optional[ApaPlan]:
     """Recognize clean single-loop functions:
       <init lets>
@@ -3534,416 +3532,401 @@ def _analyze_iterative_loop_fn(
 
 
 # ============================================================================
-# Class 1f — Automatic Exact Integer Convolution Lift (O(N*M) -> O((N+M) log (N+M)))
-# ============================================================================
-
-
-def _is_zero_lit(e: Expr) -> bool:
-    u = _unwrap_cast(e)
-    return isinstance(u, LitExpr) and u.kind == "int" and u.value == 0
-
-
-def _match_len_expr(e: Expr, target_name: str, int_param_names: Set[str]) -> Optional[str]:
-    """Match a loop bound `n` (param name) or `<slice>.len` (for `target_name`)."""
-    u = _unwrap_cast(e)
-    if isinstance(u, IdentExpr) and u.name in int_param_names:
-        return u.name
-    if (
-        isinstance(u, FieldExpr)
-        and u.field == "len"
-        and isinstance(u.target, IdentExpr)
-        and u.target.name == target_name
-    ):
-        return f"len:{target_name}"
-    return None
-
-
-def _match_index_pair(e: Expr, arr_name: str) -> Optional[Tuple[str, Optional[str]]]:
-    """Match `arr[i]` -> `(i, None)` or `arr[i + j]` -> `(i, j)`."""
-    if not isinstance(e, IndexExpr):
-        return None
-    if not (isinstance(e.target, IdentExpr) and e.target.name == arr_name):
-        return None
-    idx = _unwrap_cast(e.index)
-    if isinstance(idx, IdentExpr):
-        return (idx.name, None)
-    if isinstance(idx, BinExpr) and idx.op in ("+", "+%"):
-        l = _unwrap_cast(idx.left)
-        r = _unwrap_cast(idx.right)
-        if isinstance(l, IdentExpr) and isinstance(r, IdentExpr):
-            return (l.name, r.name)
-    return None
-
-
-def _match_conv_mul_expr(
-    e: Expr, a_name: str, b_name: str, iv_i: str, iv_j: str
-) -> bool:
-    """Match `a[i] * b[j]` or `a[i] *% b[j]` (in either operand order)."""
-    u = _unwrap_cast(e)
-    if not isinstance(u, BinExpr) or u.op not in ("*", "*%"):
-        return False
-    m1 = _match_index_pair(u.left, a_name)
-    m2 = _match_index_pair(u.right, b_name)
-    if m1 == (iv_i, None) and m2 == (iv_j, None):
-        return True
-    m1s = _match_index_pair(u.left, b_name)
-    m2s = _match_index_pair(u.right, a_name)
-    if m1s == (iv_j, None) and m2s == (iv_i, None):
-        return True
-    return False
-
-
-def _try_lift_convolution_loop(
-    fdef: FnDef,
-    param_c_names: Sequence[str],
-    param_types: Sequence[Type],
-    ret_ty: Type,
-) -> Optional[ApaPlan]:
-    """Detect exact integer Cauchy convolution loops and lift O(N*M) -> O((N+M) log(N+M)) NTT."""
-    if not is_unit_or_void(ret_ty):
-        return None
-    if len(fdef.params) not in (3, 5) or len(param_c_names) != len(fdef.params):
-        return None
-
-    # Find exactly 2 const read-only slices (a, b) and 1 mutable slice (c) of identical i64/u64 element type.
-    slice_indices: List[int] = []
-    int_param_names: Dict[str, str] = {}
-    for idx, (p, pt, pc) in enumerate(zip(fdef.params, param_types, param_c_names)):
-        if isinstance(pt, SliceTy) and pt.elem in (I64_TY, U64_TY):
-            slice_indices.append(idx)
-        elif pt in (I64_TY, U64_TY):
-            int_param_names[p.name] = pc
-        else:
-            return None
-    if len(slice_indices) != 3:
-        return None
-
-    ro_idxs = [i for i in slice_indices if not param_types[i].is_mut]  # type: ignore[attr-defined]
-    rw_idxs = [i for i in slice_indices if param_types[i].is_mut]  # type: ignore[attr-defined]
-    if len(ro_idxs) != 2 or len(rw_idxs) != 1:
-        return None
-
-    a_idx, b_idx = ro_idxs[0], ro_idxs[1]
-    c_idx = rw_idxs[0]
-    elem_ty = param_types[c_idx].elem  # type: ignore[attr-defined]
-    if param_types[a_idx].elem != elem_ty or param_types[b_idx].elem != elem_ty:  # type: ignore[attr-defined]
-        return None
-
-    a_name, a_c = fdef.params[a_idx].name, param_c_names[a_idx]
-    b_name, b_c = fdef.params[b_idx].name, param_c_names[b_idx]
-    c_name, c_c = fdef.params[c_idx].name, param_c_names[c_idx]
-
-    body = fdef.body
-    if body.tail_expr is not None or len(body.stmts) not in (1, 2):
-        return None
-
-    has_zero_loop = False
-    nest_stmt = body.stmts[-1]
-    if len(body.stmts) == 2:
-        zst = body.stmts[0]
-        if not isinstance(zst, ForStmt) or zst.inclusive or zst.body.tail_expr is not None:
-            return None
-        if len(zst.body.stmts) != 1 or not _is_zero_lit(zst.start):
-            return None
-        asg = zst.body.stmts[0]
-        if not isinstance(asg, AssignStmt) or asg.op not in (None, "="):
-            return None
-        if _match_index_pair(asg.target, c_name) != (zst.var, None):
-            return None
-        if not _is_zero_lit(asg.value):
-            return None
-        has_zero_loop = True
-
-    if not isinstance(nest_stmt, ForStmt) or nest_stmt.inclusive:
-        return None
-    if not _is_zero_lit(nest_stmt.start) or nest_stmt.body.tail_expr is not None:
-        return None
-    if len(nest_stmt.body.stmts) != 1 or not isinstance(nest_stmt.body.stmts[0], ForStmt):
-        return None
-
-    inner = nest_stmt.body.stmts[0]
-    if inner.inclusive or not _is_zero_lit(inner.start) or inner.body.tail_expr is not None:
-        return None
-    if len(inner.body.stmts) != 1 or not isinstance(inner.body.stmts[0], AssignStmt):
-        return None
-
-    acc_asg = inner.body.stmts[0]
-    iv_i, iv_j = nest_stmt.var, inner.var
-    if iv_i == iv_j:
-        return None
-
-    tgt_pair = _match_index_pair(acc_asg.target, c_name)
-    if tgt_pair not in ((iv_i, iv_j), (iv_j, iv_i)):
-        return None
-
-    n_spec = _match_len_expr(nest_stmt.end, a_name, set(int_param_names.keys()))
-    m_spec = _match_len_expr(inner.end, b_name, set(int_param_names.keys()))
-    if n_spec is None or m_spec is None:
-        # Check swapped (outer loops over b, inner loops over a)
-        n_spec_sw = _match_len_expr(nest_stmt.end, b_name, set(int_param_names.keys()))
-        m_spec_sw = _match_len_expr(inner.end, a_name, set(int_param_names.keys()))
-        if n_spec_sw is not None and m_spec_sw is not None:
-            a_name, b_name = b_name, a_name
-            a_c, b_c = b_c, a_c
-            n_spec, m_spec = n_spec_sw, m_spec_sw
-        else:
-            return None
-
-    # Validate RHS matches `c[i + j] (+|+%)= a[i] (*|*%) b[j]` or `c[i + j] = c[i + j] (+|+%) a[i] (*|*%) b[j]`
-    ok_rhs = False
-    if acc_asg.op in ("+=", "+%="):
-        ok_rhs = _match_conv_mul_expr(acc_asg.value, a_name, b_name, iv_i, iv_j)
-    elif acc_asg.op in (None, "="):
-        rhs = _unwrap_cast(acc_asg.value)
-        if isinstance(rhs, BinExpr) and rhs.op in ("+", "+%"):
-            lp = _match_index_pair(rhs.left, c_name)
-            rp = _match_index_pair(rhs.right, c_name)
-            if lp in ((iv_i, iv_j), (iv_j, iv_i)) and _match_conv_mul_expr(rhs.right, a_name, b_name, iv_i, iv_j):
-                ok_rhs = True
-            elif rp in ((iv_i, iv_j), (iv_j, iv_i)) and _match_conv_mul_expr(rhs.left, a_name, b_name, iv_i, iv_j):
-                ok_rhs = True
-    if not ok_rhs:
-        return None
-
-    n_expr_c = f"{a_c}.len" if n_spec.startswith("len:") else f"(size_t){int_param_names[n_spec]}"
-    m_expr_c = f"{b_c}.len" if m_spec.startswith("len:") else f"(size_t){int_param_names[m_spec]}"
-    is_u64 = elem_ty == U64_TY
-    fn_call = "zc_ntt_conv_add_u64" if is_u64 else "zc_ntt_conv_add_i64"
-    c_elem = "uint64_t" if is_u64 else "int64_t"
-
-    body_lines: List[str] = [
-        "/* [ZC Wave 6 APA Class 1f] Exact 3-Prime NTT + Garner CRT Convolution Lift: O(N*M) -> O((N+M) log(N+M)) */",
-        f"size_t zc_ntt_n = {n_expr_c};",
-        f"size_t zc_ntt_m = {m_expr_c};",
-        f"if (zc_ntt_n > {a_c}.len || zc_ntt_m > {b_c}.len) {{ zc_rt_trap(\"ntt_conv input slice OOB\", (uint64_t)zc_ntt_n, (uint64_t)zc_ntt_m); }}",
-        "if (zc_ntt_n > 0u && zc_ntt_m > 0u) {",
-        "    size_t zc_ntt_out = zc_ntt_n + zc_ntt_m - 1u;",
-        f"    if (zc_ntt_out > {c_c}.len) {{ zc_rt_trap(\"ntt_conv output slice OOB\", (uint64_t)zc_ntt_out, (uint64_t){c_c}.len); }}",
-    ]
-    if has_zero_loop:
-        body_lines.append(f"    memset({c_c}.data, 0, zc_ntt_out * sizeof({c_elem}));")
-    body_lines.extend(
-        [
-            f"    {fn_call}(({c_elem} *){c_c}.data, (size_t){c_c}.len, (const {c_elem} *){a_c}.data, zc_ntt_n, (const {c_elem} *){b_c}.data, zc_ntt_m);",
-            "}",
-        ]
-    )
-
-    cert = {
-        "kind": "ntt_convolution_1f",
-        "complexity": "O((N+M) log(N+M))",
-        "primes": [998244353, 1004535809, 469762049],
-        "domain": "u64" if is_u64 else "i64",
-        "has_zero_init": has_zero_loop,
-        "fn_name": fdef.name,
-    }
-    return ApaPlan(
-        kind="ntt_convolution_1f",
-        complexity="O((N+M) log(N+M))",
-        cert=cert,
-        c_body_lines=tuple(body_lines),
-        required_helpers=frozenset({"ntt_conv"}),
-    )
-
-
-# ============================================================================
-# Class 1g — Statically-Certified Holonomic Order-1 Product Lift
-#            (O(N) -> O(sqrt(N) log N) via 3-Prime NTT BSGS for ANY prime < 2^31)
-# ============================================================================
-
-
-def _is_prime_u31(p: int) -> bool:
-    """Exact deterministic primality test for 3 <= p < 2^31 (pure int)."""
-    if p < 3 or p >= (1 << 31) or (p & 1) == 0:
-        return False
-    d = 3
-    while d * d <= p:
-        if p % d == 0:
-            return False
-        d += 2
-    return True
-
-
-def _match_linear_iter_expr(e: Expr, iv: str) -> Optional[Tuple[int, int]]:
-    """Match `a * iv + b`, `iv + b`, `a * iv`, `iv`, or integer constant `b`.
-
-    Returns `(a, b)` as exact Python ints, or `None`.
-    """
-    u = _unwrap_cast(e)
-    if isinstance(u, LitExpr) and u.kind == "int":
-        return (0, int(u.value))
-    if isinstance(u, IdentExpr) and u.name == iv:
-        return (1, 0)
-    if isinstance(u, BinExpr) and u.op in ("*", "*%"):
-        l = _unwrap_cast(u.left)
-        r = _unwrap_cast(u.right)
-        if isinstance(l, LitExpr) and l.kind == "int" and isinstance(r, IdentExpr) and r.name == iv:
-            return (int(l.value), 0)
-        if isinstance(r, LitExpr) and r.kind == "int" and isinstance(l, IdentExpr) and l.name == iv:
-            return (int(r.value), 0)
-        return None
-    if isinstance(u, BinExpr) and u.op in ("+", "+%"):
-        l_lin = _match_linear_iter_expr(u.left, iv)
-        r_lin = _match_linear_iter_expr(u.right, iv)
-        if l_lin is not None and r_lin is not None:
-            return (l_lin[0] + r_lin[0], l_lin[1] + r_lin[1])
-        return None
-    return None
-
-
-def _try_lift_holonomic_order1_loop(
-    fdef: FnDef,
-    param_c_names: Sequence[str],
-    param_types: Sequence[Type],
-    ret_ty: Type,
-) -> Optional[ApaPlan]:
-    """Match pure scalar `.zc` order-1 holonomic product loops:
-
-        mut acc: u64 := <init_const>;
-        for i in <lo>..<n> {
-            acc = (acc * (<a> * i + <b>)) % <P>;
-        }
-        return acc;
-
-    Statically proves rank=1, deg=1, zero side effects, and prime `3 <= P < 2^31`
-    directly from the complete AST (`STATIC_AST_PROVED`), then emits exact
-    O(sqrt(N) log N) 3-Prime NTT Bostan–Gaudry–Schost BSGS evaluation backed by
-    the Lean 4-generated `zcvid_blackbox_core_gen.h` arithmetic core.
-    """
-    if len(param_types) != 1 or param_types[0] not in (U64_TY, I64_TY):
-        return None
-    if ret_ty not in (U64_TY, I64_TY):
-        return None
-    if fdef.body is None or not fdef.params:
-        return None
-
-    n_param_name = fdef.params[0].name
-    n_c_name = param_c_names[0]
-    body = fdef.body
-
-    stmts = body.stmts
-    if len(stmts) == 2 and body.tail_expr is not None:
-        init_stmt, loop_stmt = stmts[0], stmts[1]
-        ret_expr: Expr = body.tail_expr
-    elif len(stmts) == 3 and isinstance(stmts[2], ReturnStmt) and stmts[2].value is not None:
-        init_stmt, loop_stmt = stmts[0], stmts[1]
-        ret_expr = stmts[2].value
-    else:
-        return None
-
-    if not isinstance(init_stmt, LetStmt) or not isinstance(init_stmt.bind, IdentBind) or init_stmt.init is None:
-        return None
-    if not isinstance(loop_stmt, ForStmt):
-        return None
-
-    acc_name = init_stmt.bind.name
-    iv_name = loop_stmt.var
-    if acc_name == iv_name or acc_name == n_param_name or iv_name == n_param_name:
-        return None
-
-    init_u = _unwrap_cast(init_stmt.init)
-    if not (isinstance(init_u, LitExpr) and init_u.kind == "int" and int(init_u.value) >= 0):
-        return None
-    init_val = int(init_u.value)
-
-    ret_u = _unwrap_cast(ret_expr)
-    if not (isinstance(ret_u, IdentExpr) and ret_u.name == acc_name):
-        return None
-
-    lo_u = _unwrap_cast(loop_stmt.start)
-    end_u = _unwrap_cast(loop_stmt.end)
-    if not (isinstance(lo_u, LitExpr) and lo_u.kind == "int" and int(lo_u.value) >= 0):
-        return None
-    if not (isinstance(end_u, IdentExpr) and end_u.name == n_param_name):
-        return None
-    lo_val = int(lo_u.value)
-    inclusive = bool(getattr(loop_stmt, "inclusive", False))
-
-    if loop_stmt.body.tail_expr is not None or len(loop_stmt.body.stmts) != 1:
-        return None
-    asg = loop_stmt.body.stmts[0]
-    if not isinstance(asg, AssignStmt) or asg.op not in (None, "="):
-        return None
-    lhs_u = _unwrap_cast(asg.target)
-    if not (isinstance(lhs_u, IdentExpr) and lhs_u.name == acc_name):
-        return None
-
-    rhs_u = _unwrap_cast(asg.value)
-    if not (isinstance(rhs_u, BinExpr) and rhs_u.op in ("%", "%%")):
-        return None
-    mod_u = _unwrap_cast(rhs_u.right)
-    if not (isinstance(mod_u, LitExpr) and mod_u.kind == "int"):
-        return None
-    mod_p = int(mod_u.value)
-    if not _is_prime_u31(mod_p):
-        return None
-
-    mul_u = _unwrap_cast(rhs_u.left)
-    if not (isinstance(mul_u, BinExpr) and mul_u.op in ("*", "*%")):
-        return None
-    ml = _unwrap_cast(mul_u.left)
-    mr = _unwrap_cast(mul_u.right)
-    if isinstance(ml, IdentExpr) and ml.name == acc_name:
-        lin = _match_linear_iter_expr(mr, iv_name)
-    elif isinstance(mr, IdentExpr) and mr.name == acc_name:
-        lin = _match_linear_iter_expr(ml, iv_name)
-    else:
-        return None
-    if lin is None:
-        return None
-
-    a_coef, b_coef = lin
-    a_mod = a_coef % mod_p
-    b_mod = (a_mod * (lo_val % mod_p) + (b_coef % mod_p)) % mod_p
-    init_mod = init_val % mod_p
-    c_ret = "uint64_t" if ret_ty == U64_TY else "int64_t"
-
-    if param_types[0] == U64_TY:
-        if inclusive:
-            guard = f"if ({n_c_name} < UINT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
-            steps_expr = f"({n_c_name} - UINT64_C({lo_val})) + UINT64_C(1)"
-        else:
-            guard = f"if ({n_c_name} <= UINT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
-            steps_expr = f"{n_c_name} - UINT64_C({lo_val})"
-    else:
-        if inclusive:
-            guard = f"if ({n_c_name} < INT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
-            steps_expr = f"((uint64_t){n_c_name} - UINT64_C({lo_val})) + UINT64_C(1)"
-        else:
-            guard = f"if ({n_c_name} <= INT64_C({lo_val})) {{ return ({c_ret})UINT64_C({init_mod}); }}"
-            steps_expr = f"(uint64_t){n_c_name} - UINT64_C({lo_val})"
-
-    body_lines = (
-        "/* [ZC Wave 6 APA Class 1g — STATIC_AST_PROVED] Holonomic Order-1 BSGS NTT Lift: O(N) -> O(sqrt(N) log N) */",
-        guard,
-        f"uint64_t zc_h_steps = {steps_expr};",
-        f"uint64_t zc_h_prod = zc_bb_linear_prod_bsgs_mod(UINT64_C({a_mod}), UINT64_C({b_mod}), zc_h_steps, UINT64_C({mod_p}));",
-        f"return ({c_ret})zcvid_bb_gen_mul_mod(UINT64_C({init_mod}), zc_h_prod, UINT64_C({mod_p}));",
-    )
-    cert = {
-        "kind": "holonomic_bsgs_1g",
-        "cert_level": "STATIC_AST_PROVED",
-        "complexity": "O(sqrt(N) log N)",
-        "alpha": a_mod,
-        "beta": b_mod,
-        "mod_p": mod_p,
-        "init_val": init_mod,
-        "loop_lo": lo_val,
-        "inclusive": inclusive,
-        "fn_name": fdef.name,
-    }
-    return ApaPlan(
-        kind="holonomic_bsgs_1g",
-        complexity="O(sqrt(N) log N)",
-        cert=cert,
-        c_body_lines=body_lines,
-        required_helpers=frozenset({"blackbox_accel"}),
-    )
-
-
-# ============================================================================
 # Top-Level Entry Point Called by `zclang/codegen_c11.py`
 # ============================================================================
+
+
+# ============================================================================
+# Signed arithmetic: the closed forms wrap mod 2^64, the source traps
+# ============================================================================
+
+SAFE_SCAN_LIMIT = 100_000
+SAFE_SCAN_STEPS = 4_000_000
+I64_MAX = (1 << 63) - 1
+_WRAPPING_OPS = {"+%": "+", "-%": "-", "*%": "*"}
+_RING_KINDS = frozenset({"unipotent_o1", "linear_matrix_log", "carleman_dag_log", "rank1_twosided_monoid"})
+_ARITH_OPS = ("+", "-", "*", "/", "%")
+TypeOf = Callable[[Expr], Any]
+
+
+def _nodes(node: object):
+    """Every AST node under `node`, itself included."""
+    if isinstance(node, tuple):
+        for child in node:
+            yield from _nodes(child)
+    elif is_dataclass(node):
+        yield node
+        for f in fields(node):
+            if f.name != "span":
+                yield from _nodes(getattr(node, f.name))
+
+
+def _ring_spelling(node: Any) -> Any:
+    """Copy of `node` with `+% -% *%` spelled `+ - *`: the same operations mod 2^64."""
+    if isinstance(node, tuple):
+        new = tuple(_ring_spelling(c) for c in node)
+        return node if all(a is b for a, b in zip(node, new)) else new
+    if not is_dataclass(node):
+        return node
+    changes = {}
+    for f in fields(node):
+        if f.name != "span":
+            old = getattr(node, f.name)
+            new = _ring_spelling(old)
+            if new is not old:
+                changes[f.name] = new
+    if isinstance(node, (BinExpr, AssignStmt)) and node.op in _WRAPPING_OPS:
+        changes["op"] = _WRAPPING_OPS[node.op]
+    return replace(node, **changes) if changes else node
+
+
+class _RingFns(Mapping[str, FnDef]):
+    """`_ring_spelling` of a program's functions, converted on first use only.
+
+    Converting them all for every analysed function is quadratic in the program size.
+    """
+
+    def __init__(self, source: Dict[str, FnDef]) -> None:
+        self.source = source
+        self._done: Dict[str, Tuple[FnDef, FnDef]] = {}
+
+    def __getitem__(self, name: str) -> FnDef:
+        fn = self.source[name]
+        hit = self._done.get(name)
+        if hit is None or hit[0] is not fn:
+            hit = self._done[name] = (fn, _ring_spelling(fn))
+        return hit[1]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self.source)
+
+    def __len__(self) -> int:
+        return len(self.source)
+
+
+# Last program only, so a long-lived process does not keep older ones alive.
+_last_ring_fns: Optional[_RingFns] = None
+
+
+def _ring_fns_of(source: Dict[str, FnDef]) -> _RingFns:
+    global _last_ring_fns
+    if _last_ring_fns is None or _last_ring_fns.source is not source:
+        _last_ring_fns = _RingFns(source)
+    return _last_ring_fns
+
+
+def _int_ty(type_of: TypeOf, e: Expr) -> Optional[Tuple[bool, int]]:
+    return parse_int_prim_name(getattr(type_of(e), "name", ""))
+
+
+def _signed_ops(fns: Sequence[FnDef], type_of: TypeOf) -> Tuple[bool, bool]:
+    """(has signed ops that can trap, has signed wrapping ops) anywhere in `fns`."""
+    traps = wraps = False
+    for fn in fns:
+        params = {p.name for p in fn.params}
+        # `param - K` (the recursion step) and the one `i += 1` of `while i < x` cannot overflow.
+        counters = {
+            n.cond.left.name
+            for n in _nodes(fn.body)
+            if isinstance(n, WhileStmt) and isinstance(n.cond, BinExpr)
+            and n.cond.op == "<" and isinstance(n.cond.left, IdentExpr)
+        }
+        for n in _nodes(fn.body):
+            if isinstance(n, BinExpr):
+                ty = _int_ty(type_of, n)
+                if ty is None or not ty[0]:
+                    continue
+                k = _const_int(n.right)
+                step = n.op == "-" and isinstance(n.left, IdentExpr) and n.left.name in params and k is not None and k > 0
+                if n.op in _ARITH_OPS and not step and _const_int(n) is None:
+                    traps = True
+                wraps = wraps or n.op in _WRAPPING_OPS
+            elif isinstance(n, AssignStmt) and n.op is not None:
+                ty = _int_ty(type_of, n.target)
+                if ty is None or not ty[0]:
+                    continue
+                step = (
+                    n.op == "+" and isinstance(n.target, IdentExpr)
+                    and n.target.name in counters and _const_int(n.value) == 1
+                )
+                if n.op in _ARITH_OPS and not step:
+                    traps = True
+                wraps = wraps or n.op in _WRAPPING_OPS
+    return traps, wraps
+
+
+class _Unknown(Exception):
+    """The source uses something this evaluator does not model."""
+
+
+class _Traps(Exception):
+    """The source would stop here (overflow or division by zero)."""
+
+
+class _Returns(Exception):
+    def __init__(self, value: int) -> None:
+        super().__init__(value)
+        self.value = value
+
+
+class _Exact:
+    """Runs a lifted function on exact integers, with the language's trap and wrap rules."""
+
+    def __init__(self, fns: Dict[str, FnDef], type_of: TypeOf) -> None:
+        self.fns = fns
+        self.type_of = type_of
+        self.memo: Dict[Tuple[str, Tuple[int, ...]], int] = {}
+        self.steps = SAFE_SCAN_STEPS
+        self.loop_pass = -1  # pass of the outermost loop being run, -1 outside loops
+
+    def call(self, name: str, args: Tuple[int, ...]) -> int:
+        key = (name, args)
+        if key not in self.memo:
+            fn = self.fns.get(name)
+            if fn is None or len(fn.params) != len(args):
+                raise _Unknown
+            env = {p.name: a for p, a in zip(fn.params, args)}
+            try:
+                value = self.block(fn.body, env)
+            except _Returns as ret:
+                value = ret.value
+            if value is None:
+                raise _Unknown
+            self.memo[key] = value
+        return self.memo[key]
+
+    def block(self, block: Block, env: Dict[str, int]) -> Optional[int]:
+        for st in block.stmts:
+            self.stmt(st, env)
+        return None if block.tail_expr is None else self.expr(block.tail_expr, env)
+
+    def stmt(self, st: Any, env: Dict[str, int]) -> None:
+        self.steps -= 1
+        if self.steps < 0:
+            raise _Unknown
+        if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind) and st.init is not None:
+            env[st.bind.name] = self.expr(st.init, env)
+        elif isinstance(st, AssignStmt) and isinstance(st.target, IdentExpr):
+            value = self.expr(st.value, env)
+            if st.op is not None:
+                value = self.arith(st.op, env[st.target.name], value, st.target)
+            env[st.target.name] = value
+        elif isinstance(st, ReturnStmt) and st.value is not None:
+            raise _Returns(self.expr(st.value, env))
+        elif isinstance(st, ForStmt):
+            lo, hi = self.expr(st.start, env), self.expr(st.end, env)
+            for t, i in enumerate(range(lo, hi + 1 if st.inclusive else hi)):
+                self.loop_pass = t
+                env[st.var] = i
+                self.block(st.body, env)
+            self.loop_pass = -1
+        elif isinstance(st, WhileStmt) and not st.cond_inits:
+            t = 0
+            while self.expr(st.cond, env):
+                self.loop_pass = t
+                self.block(st.body, env)
+                t += 1
+            self.loop_pass = -1
+        elif isinstance(st, ExprStmt):
+            self.expr(st.expr, env)
+        else:
+            raise _Unknown
+
+    def expr(self, e: Any, env: Dict[str, int]) -> Any:
+        self.steps -= 1
+        if self.steps < 0:
+            raise _Unknown
+        if isinstance(e, LitExpr) and e.kind in ("int", "byte", "bool"):
+            return int(e.value)
+        if isinstance(e, IdentExpr) and e.name in env:
+            return env[e.name]
+        if isinstance(e, Block):
+            return self.block(e, env)
+        if isinstance(e, IfExpr) and not e.cond_inits:
+            if self.expr(e.cond, env):
+                return self.block(e.then_block, env)
+            return None if e.else_branch is None else self.expr(e.else_branch, env)
+        if isinstance(e, TernaryExpr):
+            return self.expr(e.then_expr if self.expr(e.cond, env) else e.else_expr, env)
+        if isinstance(e, UnaryExpr) and e.op == "-":
+            return self.arith("-", 0, self.expr(e.operand, env), e)
+        if isinstance(e, CallExpr) and isinstance(e.callee, IdentExpr):
+            args = tuple(self.expr(a, env) for a in e.args)
+            if e.callee.name in ("min", "max") and e.callee.name not in self.fns and len(args) == 2:
+                return min(args) if e.callee.name == "min" else max(args)
+            return self.call(e.callee.name, args)
+        if isinstance(e, CastExpr):
+            value = self.expr(e.expr, env)
+            ty = _int_ty(self.type_of, e)
+            if ty is None or self.fit(value, ty) != value:
+                raise _Unknown
+            return value
+        if isinstance(e, BinExpr):
+            if e.op in ("and", "&&"):
+                return int(bool(self.expr(e.left, env)) and bool(self.expr(e.right, env)))
+            if e.op in ("or", "||"):
+                return int(bool(self.expr(e.left, env)) or bool(self.expr(e.right, env)))
+            a, b = self.expr(e.left, env), self.expr(e.right, env)
+            cmp = {"==": a == b, "!=": a != b, "<": a < b, "<=": a <= b, ">": a > b, ">=": a >= b}
+            return int(cmp[e.op]) if e.op in cmp else self.arith(e.op, a, b, e)
+        raise _Unknown
+
+    def fit(self, value: int, ty: Tuple[bool, int]) -> int:
+        signed, width = ty
+        value &= (1 << width) - 1
+        return value - (1 << width) if signed and value >> (width - 1) else value
+
+    def arith(self, op: str, a: int, b: int, node: Expr) -> int:
+        ty = _int_ty(self.type_of, node)
+        if ty is None:
+            raise _Unknown
+        if op in ("/", "%"):
+            if b == 0:
+                raise _Traps
+            q = abs(a) // abs(b) * (1 if (a < 0) == (b < 0) else -1)
+            value = q if op == "/" else a - b * q
+        elif op in ("+", "+%"):
+            value = a + b
+        elif op in ("-", "-%"):
+            value = a - b
+        elif op in ("*", "*%"):
+            value = a * b
+        elif op in ("&", "|", "^"):
+            value = a & b if op == "&" else (a | b if op == "|" else a ^ b)
+        elif op in ("<<", ">>") and 0 <= b < ty[1]:
+            value = a << b if op == "<<" else a >> b
+        else:
+            raise _Unknown
+        if ty[0] and op in _ARITH_OPS and self.fit(value, ty) != value:
+            raise _Traps
+        return self.fit(value, ty)
+
+
+def _tropical_step(e: Any, fn_name: str) -> Optional[int]:
+    """Largest sum of constants added to one recursive result anywhere in `e`."""
+    if isinstance(e, CallExpr) and isinstance(e.callee, IdentExpr) and e.callee.name == fn_name:
+        return 0
+    if isinstance(e, BinExpr) and e.op in ("+", "-"):
+        for side, other in ((e.left, e.right), (e.right, e.left)):
+            k, inner = _const_int(other), _tropical_step(side, fn_name)
+            if k is not None and inner is not None:
+                return inner + abs(k)
+    steps = [_tropical_step(c, fn_name) for c in _nodes_children(e)]
+    found = [s for s in steps if s is not None]
+    return max(found) if found else None
+
+
+def _nodes_children(node: object) -> List[object]:
+    if isinstance(node, tuple):
+        return list(node)
+    if not is_dataclass(node):
+        return []
+    return [getattr(node, f.name) for f in fields(node) if f.name != "span"]
+
+
+def _best_edge_bound(details: Mapping[str, Any], bases: Sequence[int], step: int) -> int:
+    """Largest safe `n` from the growth of the best edge, however large the other constants are.
+
+    Seen as a `max` recurrence (`min` negated), values grow or shrink like the edge with the
+    highest weight per lag: the source stays in range, and an entry that the matrix powers
+    saturate can never be part of the chosen path, while that growth fits beside the constants.
+    """
+    sign = 1 if details["semiring"] == "max" else -1
+    lag, w = max(details["weights"], key=lambda kw: Fraction(sign * kw[1], kw[0]))
+    w *= sign
+    above = max(0, *(sign * b for b in bases))
+    below = max(0, *(-sign * b for b in bases))
+    top = I64_MAX - 1
+    if above + step > top or below + step > top or above + below > top:
+        return 0
+    if w > 0:
+        room = top - above - max(step, below)
+        return min(top, room * lag // w - details["order"])
+    if w < 0:
+        room = top - below - max(step, above)
+        return min(top, lag * (room // -w) - 1)
+    return top
+
+
+def _largest_safe_n(
+    fdef: FnDef, plan: ApaPlan, fns: Dict[str, FnDef], param_types: Sequence[Type], type_of: TypeOf
+) -> Optional[int]:
+    """Largest `n` such that `fdef(n)` runs without trapping, for every argument up to it."""
+    if len(fdef.params) != 1 or param_types[0] != I64_TY:
+        return None
+    run = _Exact(fns, type_of)
+    try:
+        if plan.kind == "tropical_matrix_log":
+            # Values grow by at most `step` per level from the base cases: bound them directly.
+            details = plan.cert["details"]
+            base_hi = details["base_hi"]
+            bases = [run.call(fdef.name, (k,)) for k in range(0, base_hi + 1)]
+            step = _tropical_step(fdef.body, fdef.name)
+            if step is None:
+                return None
+            bound = base_hi + (I64_MAX - max(abs(b) for b in bases)) // max(step, 1)
+            return max(bound, _best_edge_bound(details, bases, step))
+        loops = [n for n in _nodes(fdef.body) if isinstance(n, (ForStmt, WhileStmt))]
+        if not loops:
+            for n in range(SAFE_SCAN_LIMIT + 1):
+                try:
+                    run.call(fdef.name, (n,))
+                except _Traps:
+                    return n - 1 if n > 0 else None
+            return SAFE_SCAN_LIMIT
+        # One loop bounded by `n`: pass `t` does the same work whatever `n` is, as long as the
+        # body does not read `n`, so a single long run finds the first pass that traps.
+        param = fdef.params[0].name
+        loop = loops[0]
+        if len(loops) != 1 or any(isinstance(x, IdentExpr) and x.name == param for x in _nodes(loop.body)):
+            return None
+        if isinstance(loop, ForStmt):
+            lo = _const_int(loop.start)
+        else:
+            counter = loop.cond.left.name if isinstance(loop.cond, BinExpr) else None
+            lo = next(
+                (_const_int(st.init) for st in fdef.body.stmts
+                 if isinstance(st, LetStmt) and isinstance(st.bind, IdentBind)
+                 and st.bind.name == counter and st.init is not None),
+                None,
+            )
+        if lo is None or lo < 0:
+            return None
+        try:
+            run.call(fdef.name, (SAFE_SCAN_LIMIT,))
+        except _Traps:
+            if run.loop_pass < 0:
+                return None
+            return lo + run.loop_pass - (1 if isinstance(loop, ForStmt) and loop.inclusive else 0)
+        return SAFE_SCAN_LIMIT
+    except (_Unknown, _Traps, KeyError, RecursionError):
+        return None
+
+
+def _respect_traps(
+    fdef: FnDef, plan: ApaPlan, fns: Dict[str, FnDef], param_types: Sequence[Type], type_of: TypeOf
+) -> Optional[ApaPlan]:
+    """Limit `plan` to the arguments for which it computes what the source computes."""
+    reached = {fdef.name: fdef}
+    todo = [fdef]
+    while todo:
+        for node in _nodes(todo.pop().body):
+            if isinstance(node, CallExpr) and isinstance(node.callee, IdentExpr):
+                name = node.callee.name
+                if name in fns and name not in reached:
+                    reached[name] = fns[name]
+                    todo.append(fns[name])
+    traps, wraps = _signed_ops(list(reached.values()), type_of)
+    ring = plan.kind in _RING_KINDS and not any(
+        getattr(n, "op", None) in ("/", "%") for fn in reached.values() for n in _nodes(fn.body)
+    )
+    if not traps and (ring or not wraps):
+        return plan
+    max_n = _largest_safe_n(fdef, plan, fns, param_types, type_of)
+    if max_n is None or max_n < 0:
+        return None
+    cert = dict(plan.cert, max_n=max_n)
+    return replace(plan, cert=cert, max_n=max_n)
 
 
 def analyze_fn_apa(
@@ -3954,28 +3937,39 @@ def analyze_fn_apa(
     ret_ty: Type,
     program_fns: Optional[Dict[str, FnDef]] = None,
     tce_ctx: Optional[Dict[str, Any]] = None,
+    type_of: Optional[TypeOf] = None,
 ) -> Optional[ApaPlan]:
-    """Analyze a ZC `FnDef` for Certified Algebraic Recursion Lifting (Classes 1a–1f).
+    """Analyze a ZC `FnDef` for Certified Algebraic Recursion Lifting (Classes 1a–1e).
 
     Returns an `ApaPlan` (with structured certificate + portable ISO C11 body)
     when exact algebraic lifting is sound, or `None` otherwise.
     """
     _ = finfo
+    source_fns = program_fns if program_fns is not None else {fdef.name: fdef}
+    ring_fns = _ring_fns_of(source_fns)
+    plan = _analyze_ring(
+        _ring_spelling(fdef), param_c_names, param_types, ret_ty, ring_fns, tce_ctx
+    )
+    if plan is None or type_of is None:
+        return plan
+    return _respect_traps(fdef, plan, source_fns, param_types, type_of)
+
+
+def _analyze_ring(
+    fdef: FnDef,
+    param_c_names: Sequence[str],
+    param_types: Sequence[Type],
+    ret_ty: Type,
+    pfns: Mapping[str, FnDef],
+    tce_ctx: Optional[Dict[str, Any]],
+) -> Optional[ApaPlan]:
+    """Match `fdef` to a closed form, reading `+ - *` as operations mod 2^64."""
     if fdef.name == "main" or fdef.extern_abi is not None:
         return None
-
-    # 0. Class 1f: Exact integer Cauchy convolution loop -> 3-Prime NTT + Garner CRT O((N+M) log(N+M))
-    if is_unit_or_void(ret_ty):
-        conv_plan = _try_lift_convolution_loop(fdef, param_c_names, param_types, ret_ty)
-        if conv_plan is not None:
-            return conv_plan
-
     if not isinstance(ret_ty, PrimTy) or ret_ty not in (I64_TY, U64_TY, F64_TY):
         return None
     if any(not isinstance(pt, PrimTy) or pt not in (I64_TY, U64_TY, F64_TY) for pt in param_types):
         return None
-
-    pfns = program_fns if program_fns is not None else {fdef.name: fdef}
 
     # 1. Single-argument recursive functions (1a unipotent, 1c standard & tropical, mutual)
     plan = _analyze_scalar_1arg_recursion(fdef, param_c_names, param_types, ret_ty, pfns, tce_ctx)
@@ -3991,23 +3985,5 @@ def analyze_fn_apa(
     plan = _analyze_iterative_loop_fn(fdef, param_c_names, param_types, ret_ty, pfns)
     if plan is not None:
         return plan
-
-    # 4. Class 1g: Statically-certified Holonomic Order-1 product loop -> O(sqrt(N) log N) BSGS NTT
-    hol_plan = _try_lift_holonomic_order1_loop(fdef, param_c_names, param_types, ret_ty)
-    if hol_plan is not None:
-        return hol_plan
-
-    # 5. Universal domain-agnostic symbolic loop-operator lift (affine & tropical max/min-plus -> O(log n))
-    from zclang.agnostic_complexity import analyze_agnostic_loop_fn
-
-    ag_plan = analyze_agnostic_loop_fn(fdef, param_c_names, param_types, ret_ty)
-    if ag_plan is not None:
-        return ApaPlan(
-            kind=ag_plan.kind,
-            complexity=ag_plan.complexity,
-            cert=ag_plan.cert,
-            c_body_lines=ag_plan.c_body_lines,
-            required_helpers=ag_plan.required_helpers,
-        )
 
     return None

@@ -32,6 +32,19 @@ static inline void zc_rt_check_idx(unsigned long long idx, unsigned long long le
 		zc_rt_trap(msg, (unsigned int)idx, (unsigned int)len);
 }
 
+/* A zero divisor traps, as in the C that zc emits for userspace. */
+#define ZC_RT_DIVREM(name, type, op, msg)					\
+static inline type name(type a, type b)						\
+{										\
+	if (ZC_RT_UNLIKELY(b == 0))						\
+		zc_rt_trap(msg, 0, 0);						\
+	return a op b;								\
+}
+ZC_RT_DIVREM(zc_rt_u32_div_chk, unsigned int, /, "unsigned division by zero")
+ZC_RT_DIVREM(zc_rt_u32_rem_chk, unsigned int, %, "unsigned remainder by zero")
+ZC_RT_DIVREM(zc_rt_u64_div_chk, unsigned long long, /, "unsigned division by zero")
+ZC_RT_DIVREM(zc_rt_u64_rem_chk, unsigned long long, %, "unsigned remainder by zero")
+
 static inline long long zc_rt_sext_i64(unsigned long long v, unsigned int bits)
 {
 	unsigned long long sign, mask;

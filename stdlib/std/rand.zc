@@ -1,0 +1,23 @@
+// std/rand.zc — deterministic pseudo-random values for seeded tests (SplitMix64).
+// Same seed, same sequence, on every platform. Not for cryptography.
+
+pub struct Rand { state: u64 }
+
+pub fn rand_seeded(seed: u64) -> Rand {
+    Rand { state: seed }
+}
+
+pub fn rand_next(r: &Rand) -> u64 {
+    r.state = r.state +% 0x9E3779B97F4A7C15u64
+    z := r.state
+    z = (z ^ (z >> 30u64)) *% 0xBF58476D1CE4E5B9u64
+    z = (z ^ (z >> 27u64)) *% 0x94D049BB133111EBu64
+    z ^ (z >> 31u64)
+}
+
+// A value in `0..n`. The modulo bias is below `n / 2^64`.
+pub fn rand_below(r: &Rand, n: u64) -> u64
+requires(n > 0u64)
+{
+    rand_next(r) % n
+}

@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from zclang.c_lift_ast import CAsmStmt, CFuncDecl, CGlobalVar, CLiftUnit, CType
 from zclang.c_lift_flat import (
     lift_c_flat_source,

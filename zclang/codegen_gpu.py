@@ -1654,49 +1654,6 @@ def emit_c11_embedded_kernels(
     return "\n".join(out) + "\n"
 
 
-def verify_gpu_tile_sram_layout(
-    rows: int,
-    cols: int,
-    *,
-    row_stride: Optional[int] = None,
-    swizzle_xor: bool = False,
-    num_banks: int = GPU_SRAM_BANKS,
-) -> Any:
-    """CPU-only 32-bank SRAM conflict oracle for GPU kernel tiles (CuTe-style)."""
-    from zclang.gpu_layout_oracle import analyze_sram_banks
-
-    return analyze_sram_banks(
-        rows,
-        cols,
-        row_stride=row_stride,
-        swizzle_xor=swizzle_xor,
-        num_banks=num_banks,
-    )
-
-
-def plan_gpu_split_k(
-    m: int,
-    n: int,
-    k: int,
-    tile_m: int,
-    tile_n: int,
-    num_sms: int,
-    *,
-    min_k_per_split: int = 64,
-) -> Any:
-    """CPU-only auto Split-K occupancy planner (`flashinfer#5481`)."""
-    from zclang.gpu_layout_oracle import plan_split_k
-
-    return plan_split_k(m, n, k, tile_m, tile_n, num_sms, min_k_per_split=min_k_per_split)
-
-
-def plan_gpu_single_cb(ops: Sequence[Any]) -> Any:
-    """CPU-only 1-CB command-buffer packing planner (`silicon-llm`)."""
-    from zclang.gpu_layout_oracle import plan_single_cb_pass
-
-    return plan_single_cb_pass(ops)
-
-
 __all__ = [
     "GPU_DIALECTS",
     "GPU_EXTRA_DIALECTS",
@@ -1712,7 +1669,4 @@ __all__ = [
     "check_gpu_sram_budget",
     "emit_gpu_kernels",
     "emit_c11_embedded_kernels",
-    "verify_gpu_tile_sram_layout",
-    "plan_gpu_split_k",
-    "plan_gpu_single_cb",
 ]

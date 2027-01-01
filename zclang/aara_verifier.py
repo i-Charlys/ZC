@@ -15,11 +15,10 @@ Implements Milestone M3b (`docs/syntax.md`):
 
 from __future__ import annotations
 
-import dataclasses
-
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
 import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
@@ -82,11 +81,11 @@ from zclang.ast import (
     VarPat,
     WhileStmt,
 )
-from zclang.errors import EXIT_AARA, RelatedSpan, SourceSpan, ZcError
+from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
 from zclang.qtt_regions import QttRegionReport
+from zclang.phase_cycle import PHASE_FN_PREFIX, with_phase_fns
 from zclang.typesys import (
-    MAX_STACK_FRAME_BYTES,
-    MAX_STATIC_BSS_BYTES,
+    BOOL_TY,
     ZC_IM_CELL_BYTES,
     ChanTy,
     EnumTy,
@@ -96,14 +95,11 @@ from zclang.typesys import (
     OptionTy,
     PrimTy,
     SliceTy,
-    StructTy,
     TupleTy,
     Type,
     TypeCheckResult,
     VarArrayTy,
     c_size_estimate,
-    checked_static_byte_size,
-    format_byte_size,
     int_type_bounds,
     is_int_type,
     is_scalar,
@@ -1173,6 +1169,7 @@ class AaraCertificateReport:
     """Program-wide AARA stack-bound verification report consumed by M4 & `--dump-analysis`."""
 
     functions: Dict[str, FnAaraCertificate]
+    warnings: Tuple[Diagnostic, ...] = ()
 
     def to_json_dict(self) -> Dict[str, Any]:
         return {
@@ -1585,6 +1582,10 @@ def _compute_call_order(
             return
         if isinstance(expr, CallExpr):
             ct = tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                for call in tc.run_phases_calls[id(expr)].calls:
+                    _scan_expr(cur_fn, call)
+                return
             if ct is not None and ct.kind == "fn" and ct.name in fn_set:
                 adj[cur_fn].add(ct.name)
             elif isinstance(expr.callee, IdentExpr) and expr.callee.name in fn_set:
@@ -1746,6 +1747,9 @@ class _AaraVerifier:
         self.tc = tc
         self.qr = qr
         self.elided_let_ids: Set[int] = set(elided_let_ids) if elided_let_ids else set()
+        self._proved_clauses: Optional[Set[int]] = None
+        # Loops accepted without a termination argument, one warning per source span.
+        self.unended_loops: Dict[SourceSpan, Diagnostic] = {}
         self.fn_defs: Dict[str, FnDef] = {}
         for item in prog.items:
             if isinstance(item, FnDef):
@@ -1763,431 +1767,37 @@ class _AaraVerifier:
     def verify_all(self) -> AaraCertificateReport:
         ordered, adj, sccs = _compute_call_order(self.prog, self.tc)
 
+        # Detect mutual recursion SCCs of size >= 2
+        for scc in sccs:
+            if len(scc) >= 2:
+                names = ", ".join(sorted(scc))
+                first_fn = self.fn_defs[sorted(scc)[0]]
+                raise ZcError.single(
+                    code="E5001",
+                    message=(
+                        f"mutually recursive function group {{{names}}} cannot be statically "
+                        f"stack-bounded (Farkas witness: [1] for cycle frame growth >= {_FRAME_CALL_BYTES})"
+                    ),
+                    span=first_fn.span,
+                    hint="refactor mutual recursion into direct decreasing recursion or bounded loops",
+                )
+
         # Infer/parse size params and record constant call-site arguments
         for fn_name, fdef in self.fn_defs.items():
             self.fn_size_params[fn_name] = self._infer_size_param(fdef)
         self._collect_call_site_sizes()
 
-        # Verify SCCs in bottom-up topological order (callees before callers).
-        # Mutually recursive SCCs are accepted ONLY when every member explicitly
-        # declares an integer fuel parameter via `#[aara(n = ...)]`, guards zero
-        # fuel with an early return, and strictly decrements fuel on every
-        # intra-SCC call edge. All other SCCs keep strict E5001 rejection.
-        for scc in sccs:
-            if len(scc) >= 2:
-                if not self._try_certify_fuel_bounded_scc(scc):
-                    names = ", ".join(sorted(scc))
-                    first_fn = self.fn_defs[sorted(scc)[0]]
-                    raise ZcError.single(
-                        code="E5001",
-                        message=(
-                            f"mutually recursive function group {{{names}}} cannot be statically "
-                            f"stack-bounded (Farkas witness: [1] for cycle frame growth >= {_FRAME_CALL_BYTES})"
-                        ),
-                        span=first_fn.span,
-                        hint="refactor mutual recursion into direct decreasing recursion, bounded loops, or explicit #[aara(n = fuel)] fuel-guarded recursion",
-                    )
-            else:
-                fn_name = next(iter(scc))
-                cert = self._analyze_and_solve_fn(self.fn_defs[fn_name])
-                self.certs[fn_name] = cert
-
-        # F14: enforce per-function/call-chain stack frame cap (4 MiB) & cumulative static BSS cap (256 MiB)
-        self._check_static_stack_and_bss_limits(ordered, adj)
+        # Analyze in bottom-up order (callees before callers)
+        for fn_name in ordered:
+            cert = self._analyze_and_solve_fn(self.fn_defs[fn_name])
+            self.certs[fn_name] = cert
 
         # Preserve original program declaration order in final dict
         in_order: Dict[str, FnAaraCertificate] = {}
         for item in self.prog.items:
             if isinstance(item, FnDef):
                 in_order[item.name] = self.certs[item.name]
-        return AaraCertificateReport(functions=in_order)
-
-    def _try_certify_fuel_bounded_scc(self, scc: Set[str]) -> bool:
-        """Certify a mutually recursive SCC iff every member explicitly declares an integer
-        fuel parameter via `#[aara(n = p)]`, guards `p == 0` with an early return, never
-        mutates `p`, and strictly decreases `p` by a positive constant on every intra-SCC call.
-        """
-        fuel_map: Dict[str, Tuple[str, int]] = {}
-        for fn_name in sorted(scc):
-            fdef = self.fn_defs.get(fn_name)
-            finfo = self.tc.fns.get(fn_name)
-            if fdef is None or finfo is None or fdef.body is None:
-                return False
-            _, explicit_n, _ = _parse_aara_attrs(fdef, {p.name for p in finfo.params})
-            if explicit_n is None:
-                return False
-            found: Optional[int] = None
-            for idx, p in enumerate(finfo.params):
-                if p.name == explicit_n and is_int_type(p.ty):
-                    found = idx
-                    break
-            if found is None:
-                return False
-            fuel_map[fn_name] = (explicit_n, found)
-
-        def _strip_cast(e: Expr) -> Expr:
-            while isinstance(e, CastExpr):
-                e = e.expr
-            return e
-
-        def _is_zero_lit(e: Expr) -> bool:
-            e = _strip_cast(e)
-            return isinstance(e, LitExpr) and e.kind == "int" and e.value == 0
-
-        def _is_fuel_zero_cond(cond: Expr, fuel_name: str) -> bool:
-            c = _strip_cast(cond)
-            if not isinstance(c, BinExpr):
-                return False
-            l, r = _strip_cast(c.left), _strip_cast(c.right)
-            if c.op in ("==", "<=") and isinstance(l, IdentExpr) and l.name == fuel_name and _is_zero_lit(r):
-                return True
-            if c.op in ("==", ">=") and _is_zero_lit(l) and isinstance(r, IdentExpr) and r.name == fuel_name:
-                return True
-            return False
-
-        def _block_always_returns(blk: Optional[Block]) -> bool:
-            if blk is None:
-                return False
-            return any(isinstance(st, ReturnStmt) for st in blk.stmts)
-
-        def _is_strict_fuel_dec(arg: Expr, fuel_name: str) -> bool:
-            a = _strip_cast(arg)
-            if not isinstance(a, BinExpr) or a.op != "-":
-                return False
-            l, r = _strip_cast(a.left), _strip_cast(a.right)
-            return (
-                isinstance(l, IdentExpr)
-                and l.name == fuel_name
-                and isinstance(r, LitExpr)
-                and r.kind == "int"
-                and isinstance(r.value, int)
-                and r.value >= 1
-            )
-
-        def _iter_children(obj: Any) -> List[Any]:
-            if obj is None or isinstance(obj, (str, int, bool, bytes, SourceSpan)):
-                return []
-            if isinstance(obj, (list, tuple)):
-                return list(obj)
-            if hasattr(obj, "__dataclass_fields__"):
-                return [getattr(obj, k) for k in obj.__dataclass_fields__]
-            return []
-
-        max_ext_hwm = 0
-        max_frame = _FRAME_CALL_BYTES
-        for fn_name in sorted(scc):
-            fdef = self.fn_defs[fn_name]
-            fuel_name, _ = fuel_map[fn_name]
-            body = fdef.body
-            # Require a leading zero-fuel guard with unconditional return in then-branch.
-            has_guard = False
-            for st in body.stmts[:3]:
-                cand_expr: Optional[Expr] = st.expr if isinstance(st, ExprStmt) else (st if isinstance(st, IfExpr) else None)
-                if isinstance(cand_expr, IfExpr) and _is_fuel_zero_cond(cand_expr.cond, fuel_name):
-                    if _block_always_returns(cand_expr.then_block):
-                        has_guard = True
-                        break
-            if not has_guard:
-                return False
-
-            # Iterative DFS over AST nodes to verify zero mutation of fuel_name and strict
-            # decrement on every intra-SCC call edge (plus collect worst-case external callee HWM).
-            stack: List[Any] = [body]
-            seen: Set[int] = set()
-            while stack:
-                node = stack.pop()
-                nid = id(node)
-                if nid in seen:
-                    continue
-                seen.add(nid)
-                if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == fuel_name:
-                    return False
-                if isinstance(node, CallExpr):
-                    ct = self.tc.call_targets.get(id(node))
-                    if ct is not None and ct.kind == "fn":
-                        if ct.name in scc:
-                            _, c_idx = fuel_map[ct.name]
-                            if c_idx >= len(node.args) or not _is_strict_fuel_dec(node.args[c_idx], fuel_name):
-                                return False
-                        elif ct.name in self.certs:
-                            c_cert = self.certs[ct.name]
-                            if c_cert.hwm_bytes_const > max_ext_hwm:
-                                max_ext_hwm = c_cert.hwm_bytes_const
-                stack.extend(_iter_children(node))
-
-            # Conservative frame bytes (call frame + local static overhead estimate)
-            if _FRAME_CALL_BYTES > max_frame:
-                max_frame = _FRAME_CALL_BYTES
-
-        scc_size = len(scc)
-        for fn_name in sorted(scc):
-            fuel_name, _ = fuel_map[fn_name]
-            fdef = self.fn_defs[fn_name]
-            _, _, budget = _parse_aara_attrs(fdef, {p.name for p in self.tc.fns[fn_name].params})
-            base_hwm = max_frame + max_ext_hwm
-            b_names = basis_names_for_degree(1)
-            cq = {k: Fraction(0) for k in b_names}
-            cq["1"] = Fraction(base_hwm)
-            cq["n"] = Fraction(max_frame)
-            ci = {k: 0 for k in b_names}
-            ci["1"] = base_hwm
-            ci["n"] = max_frame
-            self.certs[fn_name] = FnAaraCertificate(
-                fn_name=fn_name,
-                size_param=fuel_name,
-                degree=1,
-                coeffs_q=cq,
-                denom=1,
-                coeffs_int=ci,
-                hwm_bytes_const=base_hwm,
-                hwm_expr_desc=f"{max_frame}*{fuel_name} + {base_hwm} B (fuel_scc:{scc_size})",
-                budget_bytes=budget,
-                lp_status="OPTIMAL",
-                dual_verified=True,
-                aara_lp_rows=1,
-                aara_lp_cols=2,
-                lp_matrix_int=None,
-                max_depth_cert=f"fuel_scc({scc_size}):depth<={fuel_name}",
-            )
-        return True
-
-    def _check_static_stack_and_bss_limits(
-        self, ordered: Sequence[str], adj: Dict[str, Set[str]]
-    ) -> None:
-        """Enforce F14: per-function & call-chain C stack cap (4 MiB) and cumulative static BSS cap (256 MiB)."""
-        local_frame: Dict[str, int] = {}
-        local_const_bss = 0
-
-        # Mirror codegen_c11 `_fn_can_use_static_storage` conservatively: fixed arrays
-        # >= 4 KiB in non-recursive, non-exported functions of programs without any
-        # parallel/spawn construct are emitted as `static` `.bss`, not on the C stack.
-        def _reaches(src: str, dst: str) -> bool:
-            seen: Set[str] = set()
-            todo = list(adj.get(src, ()))
-            while todo:
-                c = todo.pop()
-                if c == dst:
-                    return True
-                if c not in seen:
-                    seen.add(c)
-                    todo.extend(adj.get(c, ()))
-            return False
-
-        has_parallel = False
-        for fd in self.fn_defs.values():
-            stack_n: List[Any] = [fd.body]
-            while stack_n and not has_parallel:
-                n = stack_n.pop()
-                cls = type(n).__name__
-                if cls.startswith("Par") or "Spawn" in cls or "Closure" in cls:
-                    has_parallel = True
-                    break
-                if dataclasses.is_dataclass(n):
-                    for f in dataclasses.fields(n):
-                        v = getattr(n, f.name)
-                        if isinstance(v, (list, tuple)):
-                            stack_n.extend(x for x in v if dataclasses.is_dataclass(x))
-                        elif dataclasses.is_dataclass(v):
-                            stack_n.append(v)
-            if has_parallel:
-                break
-
-        for fn_name in ordered:
-            fdef = self.fn_defs[fn_name]
-            finfo = self.tc.fns[fn_name]
-            frame_bytes = _FRAME_CALL_BYTES
-            promotes_static = (
-                not has_parallel
-                and not fdef.is_pub
-                and fdef.extern_abi is None
-                and not _reaches(fn_name, fn_name)
-            )
-            for p in finfo.params:
-                if not (p.by_ref or isinstance(p.ty, (FixedArrayTy, VarArrayTy, SliceTy))):
-                    frame_bytes += checked_static_byte_size(p.ty, self.tc.enums, self.tc.structs)
-
-            largest_temp = 0
-
-            def _scan_expr_temps(e: Optional[Expr], *, is_let_init: bool = False) -> None:
-                nonlocal largest_temp
-                if e is None:
-                    return
-                if not is_let_init and isinstance(e, (ArrayRepeatExpr, ArrayLitExpr, ArrayFillExpr)):
-                    ety = self.tc.expr_types.get(id(e))
-                    if isinstance(ety, FixedArrayTy):
-                        tsz = checked_static_byte_size(ety, self.tc.enums, self.tc.structs)
-                        if tsz > largest_temp:
-                            largest_temp = tsz
-                if isinstance(e, Block):
-                    _scan_block(e)
-                elif isinstance(e, (RegionExpr, RawBlockExpr)):
-                    _scan_block(e.body)
-                elif isinstance(e, IfExpr):
-                    _scan_expr_temps(e.cond)
-                    _scan_block(e.then_block)
-                    if e.else_branch is not None:
-                        _scan_expr_temps(e.else_branch)
-                elif isinstance(e, MatchExpr):
-                    _scan_expr_temps(e.scrutinee)
-                    for arm in e.arms:
-                        _scan_expr_temps(arm.body)
-                elif isinstance(e, CallExpr):
-                    _scan_expr_temps(e.callee)
-                    for a in e.args:
-                        _scan_expr_temps(a)
-                elif isinstance(e, BinExpr):
-                    _scan_expr_temps(e.left)
-                    _scan_expr_temps(e.right)
-                elif isinstance(e, UnaryExpr):
-                    _scan_expr_temps(e.operand)
-                elif isinstance(e, IndexExpr):
-                    _scan_expr_temps(e.target)
-                    _scan_expr_temps(e.index)
-                elif isinstance(e, SubSliceExpr):
-                    _scan_expr_temps(e.target)
-                    _scan_expr_temps(e.start)
-                    _scan_expr_temps(e.end)
-                elif isinstance(e, FieldExpr):
-                    _scan_expr_temps(e.target)
-                elif isinstance(e, TupleExpr):
-                    for el in e.elems:
-                        _scan_expr_temps(el)
-                elif isinstance(e, StructLitExpr):
-                    for _, fe in e.fields:
-                        _scan_expr_temps(fe)
-                elif isinstance(e, TernaryExpr):
-                    _scan_expr_temps(e.cond)
-                    _scan_expr_temps(e.then_expr)
-                    _scan_expr_temps(e.else_expr)
-                elif isinstance(e, CastExpr):
-                    _scan_expr_temps(e.expr)
-                elif isinstance(e, TryExpr):
-                    _scan_expr_temps(e.expr)
-
-            def _scan_block(blk: Block) -> None:
-                nonlocal frame_bytes, local_const_bss
-                for st in blk.stmts:
-                    if isinstance(st, LetStmt):
-                        bty = self.tc.bind_types.get(id(st.bind))
-                        if bty is not None and id(st) not in self.elided_let_ids:
-                            bsz = checked_static_byte_size(bty, self.tc.enums, self.tc.structs)
-                            if st.is_const:
-                                if isinstance(bty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
-                                    local_const_bss += bsz
-                            elif promotes_static and isinstance(bty, FixedArrayTy) and bsz >= 4096:
-                                local_const_bss += bsz
-                            else:
-                                frame_bytes += bsz
-                        _scan_expr_temps(st.init, is_let_init=True)
-                    elif isinstance(st, AssignStmt):
-                        _scan_expr_temps(st.target)
-                        _scan_expr_temps(st.value)
-                    elif isinstance(st, ReturnStmt):
-                        _scan_expr_temps(st.value)
-                    elif isinstance(st, BlockYieldStmt):
-                        _scan_expr_temps(st.value)
-                    elif isinstance(st, ExprStmt):
-                        _scan_expr_temps(st.expr)
-                    elif isinstance(st, WhileStmt):
-                        _scan_expr_temps(st.cond)
-                        _scan_block(st.body)
-                    elif isinstance(st, (ForStmt, ParForStmt)):
-                        _scan_expr_temps(st.start)
-                        _scan_expr_temps(st.end)
-                        _scan_block(st.body)
-                if blk.tail_expr is not None:
-                    _scan_expr_temps(blk.tail_expr)
-
-            _scan_block(fdef.body)
-            frame_bytes += largest_temp
-            local_frame[fn_name] = frame_bytes
-            if frame_bytes > MAX_STACK_FRAME_BYTES:
-                raise ZcError.single(
-                    code="E5601",
-                    message=(
-                        f"function `{fn_name}` requires {frame_bytes} B ({format_byte_size(frame_bytes)}) of C stack frame, "
-                        f"exceeding the maximum safe stack frame limit of {MAX_STACK_FRAME_BYTES} B (4 MiB)"
-                    ),
-                    span=fdef.span,
-                    exit_code=EXIT_AARA,
-                    hint="move large local arrays (> 4 MiB) to virtual memory (`std/vmem`) or reduce static array size",
-                    kind="stack_frame_overflow",
-                    facts={
-                        "function": fn_name,
-                        "frame_bytes": frame_bytes,
-                        "limit_bytes": MAX_STACK_FRAME_BYTES,
-                    },
-                )
-
-        cum_frame: Dict[str, int] = {}
-        for fn_name in ordered:
-            callee_max = 0
-            for cname in adj.get(fn_name, ()):
-                if cname != fn_name and cname in cum_frame and cum_frame[cname] > callee_max:
-                    callee_max = cum_frame[cname]
-            total_stack = local_frame[fn_name] + callee_max
-            cum_frame[fn_name] = total_stack
-            if total_stack > MAX_STACK_FRAME_BYTES:
-                fdef = self.fn_defs[fn_name]
-                raise ZcError.single(
-                    code="E5601",
-                    message=(
-                        f"call chain rooted at `{fn_name}` requires {total_stack} B ({format_byte_size(total_stack)}) of static C stack, "
-                        f"exceeding the maximum safe stack limit of {MAX_STACK_FRAME_BYTES} B (4 MiB)"
-                    ),
-                    span=fdef.span,
-                    exit_code=EXIT_AARA,
-                    hint="reduce local stack array sizes across the call chain or allocate large buffers via `std/vmem`",
-                    kind="stack_frame_overflow",
-                    facts={
-                        "function": fn_name,
-                        "call_stack_bytes": total_stack,
-                        "limit_bytes": MAX_STACK_FRAME_BYTES,
-                    },
-                )
-
-        total_bss = local_const_bss
-        first_bss_span: Optional[SourceSpan] = None
-        for cname in sorted(self.tc.consts.keys()):
-            cinfo = self.tc.consts[cname]
-            if isinstance(cinfo.ty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
-                total_bss += checked_static_byte_size(cinfo.ty, self.tc.enums, self.tc.structs)
-                if first_bss_span is None:
-                    first_bss_span = cinfo.ast_node.span
-        for finfo in self.tc.fns.values():
-            for ma in finfo.attrs:
-                if ma.name in ("memo", "memo_ring") and ma.args and isinstance(ma.args[0].value, int):
-                    cap_n = max(0, ma.args[0].value)
-                    key_sz = (
-                        max(1, checked_static_byte_size(finfo.params[0].ty, self.tc.enums, self.tc.structs))
-                        if finfo.params
-                        else 8
-                    )
-                    val_sz = max(1, checked_static_byte_size(finfo.return_type, self.tc.enums, self.tc.structs))
-                    total_bss += cap_n * (key_sz + val_sz + 1)
-                    if first_bss_span is None:
-                        first_bss_span = ma.span
-        for tname in sorted(self.tc.tables.keys()):
-            tinfo = self.tc.tables[tname]
-            for st in tinfo.states:
-                for col in st.columns:
-                    col_sz = max(1, checked_static_byte_size(col.ty, self.tc.enums, self.tc.structs))
-                    total_bss += tinfo.capacity * col_sz
-            if first_bss_span is None:
-                first_bss_span = tinfo.ast_node.span
-        if total_bss > MAX_STATIC_BSS_BYTES:
-            raise ZcError.single(
-                code="E5601",
-                message=(
-                    f"program static `.bss`/`.rodata` globals require {total_bss} B ({format_byte_size(total_bss)}), "
-                    f"exceeding the maximum static data limit of {MAX_STATIC_BSS_BYTES} B (256 MiB)"
-                ),
-                span=first_bss_span or self.prog.span,
-                exit_code=EXIT_AARA,
-                hint="reduce static global/table sizes or back large datasets with `std/vmem` / `std/mmap`",
-                kind="static_bss_overflow",
-                facts={"size_bytes": total_bss, "limit_bytes": MAX_STATIC_BSS_BYTES},
-            )
+        return AaraCertificateReport(functions=in_order, warnings=tuple(self.unended_loops.values()))
 
     def _infer_size_param(
         self, fdef: FnDef
@@ -3378,6 +2988,291 @@ class _AaraVerifier:
 # ============================================================================
 
 
+_CMP_UP = ("<", "<=")
+_CMP_DOWN = (">", ">=")
+
+
+def _cmp_conjuncts(cond: Expr) -> List[Tuple[str, Expr, Expr]]:
+    if isinstance(cond, ChainedCmpExpr):
+        return [(op, cond.operands[i], cond.operands[i + 1]) for i, op in enumerate(cond.ops)]
+    if isinstance(cond, BinExpr):
+        if cond.op == "&&":
+            return _cmp_conjuncts(cond.left) + _cmp_conjuncts(cond.right)
+        return [(cond.op, cond.left, cond.right)]
+    return []
+
+
+def _counter_expr(cond: Expr, vname: str) -> Expr:
+    return next(
+        lhs for _, lhs, _ in _cmp_conjuncts(cond) if isinstance(lhs, IdentExpr) and lhs.name == vname
+    )
+
+
+def _max_step(node: Any, vname: str) -> Optional[int]:
+    """Largest total `+=` / `-=` applied to `vname` on one path, or None if unbounded."""
+    if isinstance(node, (tuple, list)):
+        total = 0
+        for child in node:
+            step = _max_step(child, vname)
+            if step is None:
+                return None
+            total += step
+        return total
+    if not is_dataclass(node) or isinstance(node, SourceSpan):
+        return 0
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == vname:
+        op, amount = node.op, node.value
+        if op is None and isinstance(amount, BinExpr):
+            op, left, right = amount.op, amount.left, amount.right
+            if isinstance(right, IdentExpr) and right.name == vname and op == "+":
+                left, right = right, left
+            if not (isinstance(left, IdentExpr) and left.name == vname):
+                return None
+            amount = right
+        if op in ("/", ">>"):
+            return 0
+        if op in ("+", "-") and isinstance(amount, LitExpr) and isinstance(amount.value, int):
+            return amount.value
+        return None
+    if isinstance(node, (IfExpr, MatchExpr)):
+        arms = (
+            [node.then_block, node.else_branch]
+            if isinstance(node, IfExpr)
+            else [arm.body for arm in node.arms]
+        )
+        steps = [_max_step(arm, vname) for arm in arms]
+        rest = [node.cond, node.cond_inits] if isinstance(node, IfExpr) else [node.scrutinee]
+        head = _max_step(rest, vname)
+        if head is None or any(x is None for x in steps):
+            return None
+        return head + max(steps, default=0)
+    total = _max_step([getattr(node, f.name) for f in fields(node)], vname)
+    if isinstance(node, (WhileStmt, ForStmt, ParForStmt)) and total != 0:
+        return None
+    return total
+
+
+def _halves(node: Any, vname: str) -> bool:
+    if isinstance(node, (tuple, list)):
+        return any(_halves(c, vname) for c in node)
+    if not is_dataclass(node) or isinstance(node, SourceSpan):
+        return False
+    if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == vname:
+        op = node.op or (node.value.op if isinstance(node.value, BinExpr) else None)
+        return op in ("/", ">>")
+    return any(_halves(getattr(node, f.name), vname) for f in fields(node))
+
+
+def _counter_can_stall(tc: Any, cond: Expr, body: Block, vname: str, direction: str) -> bool:
+    """True if the syntactic variant may fail: the counter wraps past an end of its
+    unsigned type, or a halving reaches zero and the condition still holds."""
+    wanted = _CMP_UP if direction == "up" else _CMP_DOWN
+    bounds = [
+        (op, lhs, rhs)
+        for op, lhs, rhs in _cmp_conjuncts(cond)
+        if op in wanted and isinstance(lhs, IdentExpr) and lhs.name == vname
+    ]
+    if not bounds:
+        return False  # `v + k < n` and `v * v < n` are only accepted on signed types
+    ty = tc.type_of(bounds[0][1])
+    unsigned = ty is not None and is_unsigned_int_type(ty)
+    halving = direction == "down" and _halves(body, vname)
+    if not unsigned and not halving:
+        return False  # signed overflow already traps
+    step = _max_step(body, vname)
+    for op, _, rhs in bounds:
+        bound = rhs.value if isinstance(rhs, LitExpr) and isinstance(rhs.value, int) else None
+        strict = op in ("<", ">")
+        if halving and not strict and not (bound is not None and bound >= 1):
+            continue
+        if not unsigned:
+            return False
+        if step is None:
+            continue
+        if direction == "up":
+            if strict and step <= 1:
+                return False
+            if bound is not None and bound - strict + step <= int_type_bounds(ty)[1]:
+                return False
+        else:
+            floor = (bound or 0) + strict  # smallest value that enters the body
+            if step <= floor:
+                return False
+    return True
+
+
+_REPEATABLE_NODES = (
+    AssignStmt,
+    BinExpr,
+    Block,
+    BreakStmt,
+    CastExpr,
+    ChainedCmpExpr,
+    ContinueStmt,
+    ExprStmt,
+    FieldExpr,
+    ForStmt,
+    IdentBind,
+    IdentExpr,
+    IfExpr,
+    IndexExpr,
+    LetStmt,
+    LitExpr,
+    ReturnStmt,
+    SizeofExpr,
+    TernaryExpr,
+    UnaryExpr,
+)
+
+
+def _repeat_state(tc: Any, stmt: WhileStmt) -> Optional[Tuple[IdentExpr, ...]]:
+    """The variables a `decreases(_)` loop changes, or None if they do not make
+    up its whole state.
+
+    A run-time repeat check is exact only if the next state depends on those
+    variables and on memory the loop never writes: no call, no inner `while`,
+    and every assignment goes to a plain integer or `bool` variable.
+    """
+    if stmt.cond_inits:
+        return None
+    state: Dict[str, IdentExpr] = {}
+
+    def _scalar(e: Expr) -> bool:
+        ty = tc.type_of(e)
+        return ty is not None and (is_int_type(ty) or ty == BOOL_TY)
+
+    def _walk(node: Any, local: Set[str]) -> bool:
+        if isinstance(node, (tuple, list)):
+            return all(_walk(c, local) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return True
+        if not isinstance(node, _REPEATABLE_NODES):
+            return False
+        if isinstance(node, Block):
+            inner = set(local)
+            return _walk(node.stmts, inner) and _walk(node.tail_expr, inner)
+        if isinstance(node, LetStmt):
+            if not isinstance(node.binding, IdentBind) or not _walk(node.init, local):
+                return False
+            local.add(node.binding.name)
+            return True
+        if isinstance(node, ForStmt):
+            return _walk((node.start, node.end), local) and _walk(node.body, local | {node.var})
+        if isinstance(node, UnaryExpr) and node.op in ("&", "&mut"):
+            return False
+        if isinstance(node, AssignStmt):
+            target = node.target
+            if not isinstance(target, IdentExpr) or not _scalar(target):
+                return False
+            if target.name not in local:
+                state.setdefault(target.name, target)
+            return _walk(node.value, local)
+        return all(_walk(getattr(node, f.name), local) for f in fields(node))
+
+    if not _walk(stmt.cond, set()) or not _walk(stmt.body, set()) or not state:
+        return None
+    return tuple(state.values())
+
+
+def _written_by_calls(tc: Any, node: Any) -> Set[str]:
+    """Integer variables handed to a `&T` parameter somewhere under `node`: the
+    callee may assign them, so nothing read off the caller's code holds for them."""
+    out: Set[str] = set()
+
+    def _name(e: Any) -> Optional[str]:
+        if isinstance(e, UnaryExpr) and e.op in ("&", "&mut"):
+            e = e.operand
+        if not isinstance(e, IdentExpr):
+            return None
+        ty = tc.type_of(e)
+        return e.name if ty is None or is_int_type(ty) else None
+
+    def _walk(n: Any) -> None:
+        if isinstance(n, (tuple, list)):
+            for c in n:
+                _walk(c)
+            return
+        if not is_dataclass(n) or isinstance(n, SourceSpan):
+            return
+        if isinstance(n, UnaryExpr) and n.op in ("&", "&mut") and _name(n) is not None:
+            out.add(_name(n))
+        if isinstance(n, CallExpr):
+            ct = tc.call_targets.get(id(n))
+            finfo = tc.fns.get(ct.name) if ct is not None else None
+            if finfo is not None:
+                args: List[Any] = list(n.args)
+                if len(finfo.params) == len(args) + 1 and isinstance(n.callee, FieldExpr):
+                    args.insert(0, n.callee.target)  # `k.f()` is `f(&k)`
+                for param, arg in zip(finfo.params, args):
+                    name = _name(arg)
+                    if param.by_ref and name is not None:
+                        out.add(name)
+        for f in fields(n):
+            _walk(getattr(n, f.name))
+
+    _walk(node)
+    return out
+
+
+def _grown_counters(cond: Expr, body: Block) -> Tuple[Expr, ...]:
+    """`v >= 1` for each `v` that the condition bounds from above and the body
+    multiplies (`v *= c` with `c >= 2`, or `v += v`)."""
+    names = {
+        lhs.name if op in _CMP_UP else rhs.name
+        for op, lhs, rhs in _cmp_conjuncts(cond)
+        if (op in _CMP_UP and isinstance(lhs, IdentExpr)) or (op in _CMP_DOWN and isinstance(rhs, IdentExpr))
+    }
+
+    def _grows(node: Any, name: str) -> bool:
+        if isinstance(node, (tuple, list)):
+            return any(_grows(c, name) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr) and node.target.name == name:
+            v = node.value
+            if node.op == "*" and isinstance(v, LitExpr) and isinstance(v.value, int) and v.value >= 2:
+                return True
+            if node.op == "+" and isinstance(v, IdentExpr) and v.name == name:
+                return True
+        return any(_grows(getattr(node, f.name), name) for f in fields(node))
+
+    return tuple(
+        BinExpr(
+            op=">=",
+            left=IdentExpr(name=name, span=cond.span),
+            right=LitExpr(kind="int", value=1, suffix=None, span=cond.span),
+            span=cond.span,
+        )
+        for name in sorted(names)
+        if _grows(body, name)
+    )
+
+
+def _variant_candidates(cond: Expr) -> List[Expr]:
+    """Rank functions suggested by the comparisons of a loop condition."""
+    if isinstance(cond, BinExpr) and cond.op == "&&":
+        return _variant_candidates(cond.left) + _variant_candidates(cond.right)
+    if not isinstance(cond, BinExpr) or cond.op not in ("<", "<=", ">", ">=", "!="):
+        return []
+
+    def _is_zero(e: Expr) -> bool:
+        return isinstance(e, LitExpr) and e.value == 0
+
+    def _diff(hi: Expr, lo: Expr) -> Expr:
+        if _is_zero(lo):
+            return hi
+        return BinExpr(op="-", left=hi, right=lo, span=cond.span)
+
+    lhs, rhs = cond.left, cond.right
+    if cond.op in ("<", "<="):
+        return [_diff(rhs, lhs)]
+    if cond.op in (">", ">="):
+        return [_diff(lhs, rhs)]
+    if _is_zero(rhs):
+        return [lhs]
+    return [_diff(rhs, lhs), _diff(lhs, rhs)]
+
+
 class _FnBodyWalker:
     """Walks a function body to extract symbolic stack traces, loop bounds, and recursive calls."""
 
@@ -3703,8 +3598,8 @@ class _FnBodyWalker:
             if else_e is not None:
                 rt = self._eval_int_rel(expr.then_block.tail_expr)
                 re = self._eval_int_rel(else_e)
-                pt = self._rel_to_nonneg_sympoly(rt, expr.then_block.tail_expr.span, record_neg_cap=False)
-                pe = self._rel_to_nonneg_sympoly(re, else_e.span, record_neg_cap=False)
+                pt = self._rel_to_nonneg_sympoly(rt, expr.then_block.tail_expr.span)
+                pe = self._rel_to_nonneg_sympoly(re, else_e.span)
                 if pt is not None and pe is not None:
                     return _IntRelation("poly", poly=pt.upper_bound(pe))
                 # Sound `min(L, R)` bound: `if L < R { L } else { R }` <= L and <= R
@@ -4182,12 +4077,10 @@ class _FnBodyWalker:
             self.nonneg_vars.add(vname)
         self.rel_guards |= self._extract_rel_guards(cond, negate=negate)
 
-    def _rel_to_nonneg_sympoly(
-        self, rel: _IntRelation, span: SourceSpan, *, record_neg_cap: bool = True
-    ) -> Optional[_SymPoly]:
+    def _rel_to_nonneg_sympoly(self, rel: _IntRelation, span: SourceSpan) -> Optional[_SymPoly]:
         if rel.kind == "const":
             if rel.val < 0:
-                if record_neg_cap and self.negative_vararray_cap_span is None:
+                if self.negative_vararray_cap_span is None:
                     self.negative_vararray_cap_span = span
                 return None
             return _SymPoly.const(rel.val)
@@ -4693,7 +4586,7 @@ class _FnBodyWalker:
             cnt = max(0, r_end.val - r_start.val + inc_extra)
             iters = _SymPoly.const(cnt)
         elif r_start.kind == "const":
-            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span, record_neg_cap=False)
+            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
             if sp_end is not None:
                 if r_start.val >= 0:
                     c_end = sp_end.const_val()
@@ -4704,7 +4597,7 @@ class _FnBodyWalker:
                 else:
                     iters = sp_end + _SymPoly.const(-r_start.val + inc_extra)
         elif start_is_nonneg:
-            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span, record_neg_cap=False)
+            sp_end = self._rel_to_nonneg_sympoly(r_end, stmt.end.span)
             if sp_end is not None:
                 iters = sp_end
         else:
@@ -4878,6 +4771,7 @@ class _FnBodyWalker:
             all(nv.is_zero() for nv in t_body.net_vecs)
             and not self._block_has_rec_call(stmt.body)
         )
+        self._wrap_guard: Optional[Expr] = None
         variant = self._check_while_variant(
             stmt.cond,
             stmt.body,
@@ -4891,20 +4785,56 @@ class _FnBodyWalker:
             self._invalidate_vars(mut_outer)
             self.pos_vars |= (preserved_pos & mut_outer)
             self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
+        if variant is not None and variant[0] in (
+            {ci.name for ci in stmt.cond_inits}
+            | _written_by_calls(self.tc, (stmt.cond, stmt.cond_inits, stmt.body))
+        ):
+            variant = None  # the condition or a callee may set the counter back
+        if stmt.repeat_guard and zero_net_body and not self._runs_on_gpu():
+            state = _repeat_state(self.tc, stmt)
+            if state is not None:
+                object.__setattr__(stmt, "repeat_state", state)
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+        if variant is not None and stmt.decreases is None and self._wrap_guard is not None:
+            if self._runs_on_gpu():
+                variant = None  # a shader cannot trap, so the counter must be safe
+            else:
+                # The code generator traps when the counter fails to progress.
+                object.__setattr__(stmt, "wrap_guard", self._wrap_guard)
         if variant is None:
+            # A written `decreases` ends the loop: either the contract verifier proved
+            # it, or the generated code checks it every iteration and traps. It gives
+            # no iteration count, so the body must not grow memory.
+            if (
+                zero_net_body
+                and stmt.decreases is not None
+                and not self._block_has_rec_call(stmt.body)
+                and (not self._runs_on_gpu() or self._loop_clauses_proved(stmt))
+            ):
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if (
                 stmt.cond_inits
                 and all(nv.is_zero() for nv in t_body.net_vecs)
                 and all(nv.is_zero() for nv in t_cond.net_vecs)
                 and not self._block_has_rec_call(stmt.body)
             ):
+                if not any(a.name == "may_not_end" for a in stmt.attrs):
+                    self._warn_unproved_end(stmt)
+                return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+            if zero_net_body and stmt.decreases is None and self._can_infer_decreases(stmt):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if self.unbounded_loop_span is None:
                 cond_str = _format_expr_short(stmt.cond)
+                why = (
+                    "; `decreases(_)` needs a loop that changes only plain integer or bool "
+                    "variables, with no call and no inner `while`"
+                    if stmt.repeat_guard
+                    else ""
+                )
                 self.unbounded_loop_span = stmt.span
                 self.unbounded_loop_expr = cond_str
                 self.unbounded_loop_reason = (
-                    f"unbounded `while {cond_str}` loop without provably decreasing variant"
+                    f"unbounded `while {cond_str}` loop without provably decreasing variant{why}"
                 )
                 self.unbounded_loop_fix = (
                     "Fix: rewrite as a statically bounded 'for i in 0..min(count, MAX_CAP)' "
@@ -4936,6 +4866,79 @@ class _FnBodyWalker:
         if not nets:
             nets = [_SymPoly.zero()]
         return t_cond.seq(_SymTrace(_dedup_polys(hwms), _dedup_polys(nets)))
+
+    def _runs_on_gpu(self) -> bool:
+        """Shaders carry no run-time checks, so they still need a proof."""
+        if any(attr.name == "gpu_kernel" for attr in self.fdef.attrs):
+            return True
+        stack: List[Any] = [self.fdef.body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ParForStmt) and node.exec_space.startswith("gpu"):
+                return True
+            if isinstance(node, (tuple, list)):
+                stack.extend(node)
+            elif is_dataclass(node):
+                stack.extend(getattr(node, f.name) for f in fields(node))
+        return False
+
+    def _loop_clauses_proved(self, stmt: WhileStmt) -> bool:
+        """True iff `decreases` and every `invariant` of this loop are statically proved."""
+        if self.v._proved_clauses is None:
+            from zclang.contract_verifier import verify_contracts
+
+            self.v._proved_clauses = verify_contracts(self.v.prog, self.tc, strict=False).proved_expr_ids
+        return all(id(e) in self.v._proved_clauses for e in (stmt.decreases, *stmt.invariants))
+
+    def _warn_unproved_end(self, stmt: WhileStmt) -> None:
+        """A loop whose condition assigns a variable is accepted to drain
+        streams, so nothing shows that it ends: say so."""
+        cond = _format_expr_short(stmt.cond)
+        self.v.unended_loops[stmt.span] = Diagnostic(
+            code="W5001",
+            severity="warning",
+            message=f"nothing proves that `while {cond}` ends (its condition assigns a variable)",
+            span=stmt.span,
+            hint=(
+                "add `decreases(...)`, or write `#[may_not_end]` above the loop "
+                "if it is meant to run as long as the stream does"
+            ),
+            kind="loop_end_unproved",
+            facts={"fn": self.fdef.name},
+        )
+
+    def _can_infer_decreases(self, stmt: WhileStmt) -> bool:
+        """True iff a variant read off the loop condition is statically proved.
+
+        Each candidate is tried as if the programmer had written it. Only a full
+        proof counts, so inference never adds a run-time check or a new trap.
+        """
+        from zclang.contract_verifier import TIER_PROVED, _ContractVerifier
+
+        written = stmt.invariants
+        positive = _grown_counters(stmt.cond, stmt.body)
+        for cand in _variant_candidates(stmt.cond):
+            # A counter that doubles only moves if it is positive, so that is
+            # offered as an invariant, to be proved like the variant itself.
+            for extra in ((), positive) if positive else ((),):
+                # The AST is frozen; the clauses are set only for the duration of the proof.
+                object.__setattr__(stmt, "decreases", cand)
+                object.__setattr__(stmt, "invariants", (*written, *extra))
+                try:
+                    # Only the enclosing function: nothing else decides this loop.
+                    verifier = _ContractVerifier(self.v.prog, self.tc, strict=False)
+                    verifier._verify_fn(self.fdef)
+                finally:
+                    object.__setattr__(stmt, "decreases", None)
+                    object.__setattr__(stmt, "invariants", written)
+                # Every obligation of every clause: an invariant whose step holds
+                # but which is false on entry is recorded under the same id.
+                ids = {id(e) for e in (cand, *written, *extra)}
+                if ids <= verifier.proved_expr_ids and all(
+                    r.status == TIER_PROVED for r in verifier.records if r.expr_id in ids
+                ):
+                    return True
+        return False
 
     @staticmethod
     def _collect_assigned_vars(block: Block) -> Set[str]:
@@ -5022,18 +5025,10 @@ class _FnBodyWalker:
                         candidates.append((vname, "down", bpoly))
                 elif op in ("<", "<="):
                     r = self._eval_int_rel(rhs)
-                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span, record_neg_cap=False)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
                     if bpoly is not None:
                         candidates.append((vname, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
-                        candidates.append((vname, "up", None))
-                    elif (
-                        allow_untracked_slice_len
-                        and isinstance(rhs, IdentExpr)
-                        and rhs.name not in mut_set
-                        and (rhs_ty := self.tc.type_of(rhs)) is not None
-                        and is_int_type(rhs_ty)
-                    ):
                         candidates.append((vname, "up", None))
             elif (
                 op in ("<", "<=")
@@ -5055,7 +5050,7 @@ class _FnBodyWalker:
                         lhs_k = rk.val
                 if lhs_v is not None and lhs_k is not None:
                     r = self._eval_int_rel(rhs)
-                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span, record_neg_cap=False)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
                     if bpoly is not None:
                         candidates.append((lhs_v, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
@@ -5089,7 +5084,7 @@ class _FnBodyWalker:
                         lhs_v2 = lhs.right.name
                 if lhs_v2 is not None:
                     r = self._eval_int_rel(rhs)
-                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span, record_neg_cap=False)
+                    bpoly = self._rel_to_nonneg_sympoly(r, rhs.span)
                     if bpoly is not None:
                         candidates.append((lhs_v2, "up", bpoly))
                     elif _is_invariant_slice_len(rhs):
@@ -5121,6 +5116,8 @@ class _FnBodyWalker:
                 pos_step_vars=valid_pos_steps,
             )
             if res is not None and res != "BAD":
+                if _counter_can_stall(self.tc, cond, body, vname, direction):
+                    self._wrap_guard = _counter_expr(cond, vname)
                 return (vname, res, bpoly)
 
         # Fallback: Asymmetric Multi-Branch Weighted Potential Ranking (`_synthesize_decoupled_ranking`)
@@ -5301,8 +5298,8 @@ class _FnBodyWalker:
                 if e.name in env:
                     return env[e.name]
                 cinfo = self.tc.consts.get(e.name)
-                if cinfo is not None and cinfo.const_int is not None:
-                    return _aff_const(cinfo.const_int)
+                if cinfo is not None and cinfo.int_val is not None:
+                    return _aff_const(cinfo.int_val)
                 ty = var_types.get(e.name) or self.tc.type_of(e)
                 if ty is not None and is_int_type(ty):
                     return _aff_var(e.name)
@@ -5826,7 +5823,7 @@ class _FnBodyWalker:
             rel = self.int_rels.get(v)
             if w_i > 0:
                 sp = (
-                    self._rel_to_nonneg_sympoly(rel, cond.span, record_neg_cap=False)
+                    self._rel_to_nonneg_sympoly(rel, cond.span)
                     if rel is not None
                     else None
                 )
@@ -6231,38 +6228,20 @@ class _FnBodyWalker:
             )
         ):
             return "BAD"
-        then_pos = pos_step_vars
-        if (
-            isinstance(ife.cond, BinExpr)
-            and isinstance(ife.cond.left, IdentExpr)
-            and isinstance(ife.cond.right, LitExpr)
-            and ife.cond.right.kind == "int"
-            and isinstance(ife.cond.right.value, int)
-        ):
-            _s_nm = ife.cond.left.name
-            _rv = ife.cond.right.value
-            if (ife.cond.op == ">" and _rv >= 0) or (ife.cond.op == ">=" and _rv >= 1):
-                if not self._mentions_assign(ife.then_block, _s_nm):
-                    then_pos = (set(pos_step_vars) if pos_step_vars is not None else set()) | {_s_nm}
         p_then = self._verify_var_progress_block(
             ife.then_block,
             vname,
             direction,
             already_progressed=already_progressed,
             loop_label=loop_label,
-            pos_step_vars=then_pos,
+            pos_step_vars=pos_step_vars,
         )
         if p_then == "BAD":
             return "BAD"
         if ife.else_branch is None:
             # One-armed if: if it modifies vname negatively or continues without progressing, reject
             if p_then is None and (
-                (
-                    self._mentions_assign(ife.then_block, vname)
-                    and not self._all_assigns_monotone(
-                        ife.then_block, vname, direction, pos_step_vars=then_pos
-                    )
-                )
+                self._mentions_assign(ife.then_block, vname)
                 or (
                     not already_progressed
                     and self._contains_continue(ife.then_block, target_label=loop_label)
@@ -6297,12 +6276,7 @@ class _FnBodyWalker:
         if (
             p_then is None
             and (
-                (
-                    self._mentions_assign(ife.then_block, vname)
-                    and not self._all_assigns_monotone(
-                        ife.then_block, vname, direction, pos_step_vars=then_pos
-                    )
-                )
+                self._mentions_assign(ife.then_block, vname)
                 or (
                     not already_progressed
                     and self._contains_continue(ife.then_block, target_label=loop_label)
@@ -6311,12 +6285,7 @@ class _FnBodyWalker:
         ) or (
             p_else is None
             and (
-                (
-                    self._mentions_assign(ife.else_branch, vname)
-                    and not self._all_assigns_monotone(
-                        ife.else_branch, vname, direction, pos_step_vars=pos_step_vars
-                    )
-                )
+                self._mentions_assign(ife.else_branch, vname)
                 or (
                     not already_progressed
                     and self._contains_continue(ife.else_branch, target_label=loop_label)
@@ -6428,19 +6397,6 @@ class _FnBodyWalker:
         if isinstance(node, (RegionExpr, RawBlockExpr)):
             return _FnBodyWalker._all_assigns_monotone(node.body, vname, direction, pos_step_vars=pos_step_vars)
         if isinstance(node, IfExpr):
-            then_pos = pos_step_vars
-            if (
-                isinstance(node.cond, BinExpr)
-                and isinstance(node.cond.left, IdentExpr)
-                and isinstance(node.cond.right, LitExpr)
-                and node.cond.right.kind == "int"
-                and isinstance(node.cond.right.value, int)
-            ):
-                _s_nm = node.cond.left.name
-                _rv = node.cond.right.value
-                if (node.cond.op == ">" and _rv >= 0) or (node.cond.op == ">=" and _rv >= 1):
-                    if not _FnBodyWalker._mentions_assign(node.then_block, _s_nm):
-                        then_pos = (set(pos_step_vars) if pos_step_vars is not None else set()) | {_s_nm}
             return (
                 all(
                     (ci.is_decl or ci.name != vname)
@@ -6448,7 +6404,7 @@ class _FnBodyWalker:
                     for ci in node.cond_inits
                 )
                 and _FnBodyWalker._all_assigns_monotone(node.cond, vname, direction, pos_step_vars=pos_step_vars)
-                and _FnBodyWalker._all_assigns_monotone(node.then_block, vname, direction, pos_step_vars=then_pos)
+                and _FnBodyWalker._all_assigns_monotone(node.then_block, vname, direction, pos_step_vars=pos_step_vars)
                 and (
                     node.else_branch is None
                     or _FnBodyWalker._all_assigns_monotone(node.else_branch, vname, direction, pos_step_vars=pos_step_vars)
@@ -6867,7 +6823,7 @@ class _FnBodyWalker:
             if isinstance(ty, ChanTy):
                 elem_sz = max(8, c_size_estimate(ty.elem, self.tc.enums, self.tc.structs))
             rel = self._eval_int_rel(expr.cap)
-            sp = self._rel_to_nonneg_sympoly(rel, expr.span, record_neg_cap=False)
+            sp = self._rel_to_nonneg_sympoly(rel, expr.span)
             if sp is None:
                 if self.invalid_poly_span is None:
                     self.invalid_poly_span = expr.span
@@ -6878,6 +6834,14 @@ class _FnBodyWalker:
             return acc.seq(_SymTrace.alloc(alloc_bytes)), False
 
         if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                # Each phase is a call that gives its memory back on return, so
+                # repeating them (the scheduler's rounds) adds nothing.
+                trace = _SymTrace.empty()
+                for call in self.tc.run_phases_calls[id(expr)].calls:
+                    trace = trace.seq(self._walk_call(call))
+                return trace, False
             return self._walk_call(expr), False
 
         if isinstance(expr, (BinExpr, IndexExpr)):
@@ -6927,6 +6891,8 @@ class _FnBodyWalker:
         for a in expr.args:
             ta, _ = self._walk_expr(a)
             acc = acc.seq(ta)
+        # What was known about a variable no longer holds once a callee wrote it.
+        self._invalidate_vars(_written_by_calls(self.tc, expr))
 
         ct = self.tc.call_targets.get(id(expr))
         if ct is None:
@@ -7482,6 +7448,21 @@ def solve_non_monotone_ram_lp(
 # ============================================================================
 
 
+def _name_phases(diag: Diagnostic) -> Diagnostic:
+    """Say "phase `P`", not the name of the function that carries it."""
+
+    def fix(text: str) -> str:
+        return re.sub(
+            rf"(?:function )?`{PHASE_FN_PREFIX}(\w+)`", r"phase `\1`", text
+        )
+
+    return replace(
+        diag,
+        message=fix(diag.message),
+        related=tuple(replace(r, label=fix(r.label)) for r in diag.related),
+    )
+
+
 def verify_aara_bounds(
     prog: Program,
     tc: TypeCheckResult,
@@ -7489,8 +7470,12 @@ def verify_aara_bounds(
     elided_let_ids: Optional[Set[int]] = None,
 ) -> AaraCertificateReport:
     """Pass 4 entrypoint: verify static AARA `{1, n, H, B, C(n,k)}` stack/region bounds."""
+    prog = with_phase_fns(prog, tc)
     verifier = _AaraVerifier(prog, tc, qr, elided_let_ids=elided_let_ids)
-    return verifier.verify_all()
+    try:
+        return verifier.verify_all()
+    except ZcError as exc:
+        raise ZcError([_name_phases(d) for d in exc.diagnostics], exc.exit_code) from None
 
 
 __all__ = [

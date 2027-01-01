@@ -92,7 +92,7 @@ Total footprint: `2.0 + 0.375 = 2.375 bits/node`!
 ### Pillar 4 — Bit-Exact Packing, Opposing Arenas & Zero-Stack Traversal
 
 1. **5-Byte Packed Entities (`ZcPackedEntity5`) + Fixed-Point `ZcQ8_4` / `ZcQ12_4`**:
-   Instead of a 16-byte padded struct with two `float`s, pack exact bit widths into 40 bits = **5 bytes** *(note: `q8.4` / `q12.4` below are shorthand design notation for the C11 fixed-point helpers `ZcQ8_4` / `ZcQ12_4` in `csrc/zc_ultra_mem.h`, not built-in `.zc` parser type keywords)*:
+   Instead of a 16-byte padded struct with two `float`s, pack exact bit widths into 40 bits = **5 bytes**:
    ```
    bit:  0     1..2   3..12    13..15    16..27      28..39
         [u1  | u2   | u10    | u3      | q8.4 x    | q8.4 y   ]  = 40 bits = 5 bytes!
@@ -110,8 +110,6 @@ Total footprint: `2.0 + 0.375 = 2.375 bits/node`!
 ## 3. Compiler-Level Memory Engine ([`zclang/mem_budget.py`](../zclang/mem_budget.py), [`zclang/pack_kolmogorov.py`](../zclang/pack_kolmogorov.py))
 
 The runtime header compresses individual structures; the compiler tools compress **whole-program lifetimes, static lookup tables, and executable size** — all implemented in pure stdlib Python with **zero floating-point math** (AST-audited: 0 float literals, 0 `float` references, 0 `/` operators in both modules!).
-
-> **Honest Surface-Syntax Note:** `@virtual`, `bitpacked struct`, fixed-point `q8.4`/`q12.4` type notation, and `disk soa` are **design-concept / compiler-pass & roadmap notation** — NOT current `.zc` surface-language parser keywords. Today, these capabilities are delivered via the compiler planner/codegen APIs (`zclang/mem_budget.py`, `zc mem-plan`, `zc pack`), `packed struct` (in `.zc`), and header-only C11 runtime modules (`csrc/zc_ultra_mem.h`, `stdlib/std/vmem.zc`, `csrc/zc_packed_compact.h`, `csrc/zc_subbit_codec.h`).
 
 ### A. Phase Memory Overlay & Static `#[ram_budget]` (`zc mem-plan`)
 
@@ -141,9 +139,9 @@ Additionally, **`E5604` (`catalytic_non_reversible`)** guards catalytic blocks a
 For a deep $N$-stage pipeline (e.g., reverse-mode AD or deterministic rollback), storing every intermediate state takes $O(N)$ RAM. Using exact integer Griewank–Walther binomial checkpointing ($\beta(s, t) = \binom{s+t}{s}$):
 - **Measured**: **`N = 1,024` stages in just `S = 10` RAM slots** (**102× less RAM**!), with exact `t = 5`, `beta(10, 5) = 3,003`, and minimum forward recomputation steps **`3,755`** (verified 100% against an exact $O(N^2 S)$ DP for all $N = 1..32, S = 1..8$ and replayed on a virtual-machine schedule verifier).
 
-### D. `bitpacked struct` C11 Codegen (`emit_bitpacked_struct_c11`, Roadmap / API Notation)
+### D. `bitpacked struct` C11 Codegen (`emit_bitpacked_struct_c11`)
 
-Generates strict ISO C11 bit-packed structs via `zclang/mem_budget.py` (`emit_bitpacked_struct_c11`) for arbitrary `u1..u63`, sign-extended `i2..i63`, and fixed-point `qM.N` / `uqM.N` descriptor fields with exact `_Static_assert(sizeof(T) == ceil(bits/8))` *(in `.zc` source files, use canonical `packed struct` with `u1..u64`/`i1..i64` fields, or the C11 runtime headers `csrc/zc_ultra_mem.h`, `csrc/zc_packed_compact.h`, and `csrc/zc_subbit_codec.h`)*.
+Generates strict ISO C11 bit-packed structs for arbitrary `u1..u63`, sign-extended `i2..i63`, and fixed-point `qM.N` / `uqM.N` fields with exact `_Static_assert(sizeof(T) == ceil(bits/8))`.
 - **Measured**: a 184-bit mixed struct (`u1, u3, i7, q8.4, q12.4, u19, u63, i63`) packs to exact **23 bytes** (`_Static_assert(sizeof == 23)`), compiling with 0 warnings under GCC `-std=c11 -O3 -Wall -Wextra -Werror -Wpedantic` + UBSan.
 
 ### E. Automatic `.kkrieger` Table Compressor (`zc pack`) & `--tiny` Binaries

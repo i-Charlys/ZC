@@ -1,0 +1,110 @@
+import "std/io"
+import "std/time"
+
+fn dot(a: const i64[], b: const i64[]) -> i64 {
+    s := 0
+    for i in 0..a.len {
+        s = s + a[i] * b[i]
+    }
+    s
+}
+
+fn matmul(c: f64[], a: const f64[], b: const f64[], n: i64) {
+    for i in 0..n {
+        for k in 0..n {
+            x := a[i * n + k]
+            for j in 0..n {
+                c[i * n + j] = c[i * n + j] + x * b[k * n + j]
+            }
+        }
+    }
+}
+
+fn gather(a: const i64[], idx: const u32[]) -> i64 {
+    s := 0
+    for i in 0..idx.len {
+        s = s +% a[i64(idx[i])]
+    }
+    s
+}
+
+fn hist(h: u32[], keys: const u32[]) {
+    for i in 0..keys.len {
+        k := i64(keys[i] & 65535u32)
+        h[k] = h[k] +% 1u32
+    }
+}
+
+fn collatz(lo: i64, hi: i64) -> i64 {
+    total := 0
+    for i in lo..hi {
+        x := i
+        for _k in 0..1000 {
+            if x == 1 {
+                break
+            }
+            x = if x % 2 == 0 { x / 2 } else { 3 * x + 1 }
+            total = total + 1
+        }
+    }
+    total
+}
+
+fn main() -> i64 {
+    seed := if now_ns() > 0 { 1 } else { 0 }
+    a: i64[65536] := [0; 65536]
+    b: i64[65536] := [0; 65536]
+    idx: u32[65536] := [0u32; 65536]
+    h: u32[65536] := [0u32; 65536]
+    x: f64[65536] := [0.0; 65536]
+    y: f64[65536] := [0.0; 65536]
+    z: f64[65536] := [0.0; 65536]
+    r := u64(seed)
+    for i in 0..65536 {
+        r = r *% 6364136223846793005u64 +% 1442695040888963407u64
+        a[i] = i64(r >> 40)
+        b[i] = i64(r >> 50)
+        idx[i] = u32((r >> 33) & 65535u64)
+        x[i] = f64(i64(r >> 60))
+        y[i] = f64(i64(r >> 61))
+    }
+
+    t := now_ns()
+    acc := 0
+    for _r in 0..2000 {
+        acc = acc +% dot(a[0..65536], b[0..65536])
+        a[_r] = a[_r] +% 1
+    }
+    print_i64(c"dot_ms", i64(elapsed_ms(t)))
+    print_i64(c"dot", acc)
+
+    t = now_ns()
+    for _r in 0..4 {
+        matmul(z[0..65536], x[0..65536], y[0..65536], 256)
+    }
+    print_i64(c"matmul_ms", i64(elapsed_ms(t)))
+    print_i64(c"matmul", i64(z[1234]))
+
+    t = now_ns()
+    g := 0
+    for _r in 0..2000 {
+        g = g +% gather(a[0..65536], idx[0..65536])
+        a[_r] = a[_r] +% 1
+    }
+    print_i64(c"gather_ms", i64(elapsed_ms(t)))
+    print_i64(c"gather", g)
+
+    t = now_ns()
+    for _r in 0..2000 {
+        hist(h[0..65536], idx[0..65536])
+        idx[_r] = idx[_r] +% 1u32
+    }
+    print_i64(c"hist_ms", i64(elapsed_ms(t)))
+    print_i64(c"hist", i64(h[77]))
+
+    t = now_ns()
+    c := collatz(seed, 1000000 + seed)
+    print_i64(c"collatz_ms", i64(elapsed_ms(t)))
+    print_i64(c"collatz", c)
+    0
+}

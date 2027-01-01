@@ -23,7 +23,7 @@ def test_comptime_signed_overflow_rejected() -> None:
             p = pathlib.Path(td) / f"{name}.zc"
             p.write_text(code, encoding="utf-8")
             r = subprocess.run(
-                [sys.executable, "-B", str(ZC_BIN), str(p), "--check-only"],
+                [sys.executable, str(ZC_BIN), str(p), "--check-only"],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,
@@ -40,7 +40,7 @@ def test_comptime_wrapping_allowed() -> None:
         p = pathlib.Path(td) / "wrap.zc"
         p.write_text(code, encoding="utf-8")
         r = subprocess.run(
-            [sys.executable, "-B", str(ZC_BIN), str(p), "--run"],
+            [sys.executable, str(ZC_BIN), str(p), "--run"],
             cwd=str(ROOT),
             capture_output=True,
             text=True,

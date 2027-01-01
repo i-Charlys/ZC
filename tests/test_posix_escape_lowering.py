@@ -11,6 +11,8 @@ import sys
 import tempfile
 import unittest
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 from zclang.c_lift_native64 import lift_c_native64_source
 from zclang.c_lift_parser import parse_c_source
 from zclang.posix_escape_lowering import (

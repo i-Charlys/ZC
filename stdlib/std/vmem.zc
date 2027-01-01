@@ -193,7 +193,7 @@ pub fn smap_get(m: SwissMap, key: u64) -> ?u64 {
     if found_buf[0] {
         Some(val)
     } else {
-        none
+        None
     }
 }
 

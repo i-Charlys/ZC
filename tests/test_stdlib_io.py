@@ -33,10 +33,10 @@ fn main() -> i64 {
 """
     with tempfile.TemporaryDirectory() as td:
         src = pathlib.Path(td) / "io_test.zc"
-        exe = pathlib.Path(td) / ("io_test.exe" if sys.platform == "win32" else "io_test")
+        exe = pathlib.Path(td) / "io_test"
         src.write_text(code, encoding="utf-8")
         b = subprocess.run(
-            [sys.executable, "-B", str(ZC_BIN), str(src), "-o", str(exe)],
+            [sys.executable, str(ZC_BIN), str(src), "-o", str(exe)],
             cwd=str(ROOT),
             capture_output=True,
             text=True,
@@ -52,7 +52,7 @@ fn main() -> i64 {
         )
         assert r.returncode == 0, f"run failed rc={r.returncode}: {r.stderr}"
         assert r.stdout == "hello-zc", f"unexpected stdout: {r.stdout!r}"
-        assert r.stderr.replace("\r\n", "\n") == "hello-zc\n", f"unexpected stderr: {r.stderr!r}"
+        assert r.stderr == "hello-zc\n", f"unexpected stderr: {r.stderr!r}"
 
 
 if __name__ == "__main__":

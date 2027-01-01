@@ -13,7 +13,7 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import Any, Dict, List, Optional, Sequence, Set, TextIO, Tuple, Union
+from typing import Any, Dict, FrozenSet, List, Mapping, Optional, Sequence, Set, TextIO, Tuple, Union
 
 try:
     import tomllib as _stdlib_tomllib  # Python 3.11+
@@ -72,7 +72,7 @@ from zclang.monomorphize import monomorphize_program
 from zclang.parser import parse_source
 from zclang.qtt_regions import analyze_qtt_regions
 from zclang.storage_coloring import analyze_storage_coloring
-from zclang.typecheck import check_program
+from zclang.typecheck import CAPABILITIES, check_program
 
 
 # ---------------------------------------------------------------------------
@@ -367,7 +367,7 @@ def _parse_toml_fallback(text: str) -> Dict[str, Any]:
             if nxt_line:
                 val_part = f"{val_part} {nxt_line}"
 
-        key_segs = [_parse_toml_key(seg) for seg in key_part.split(".")]
+        key_segs = [_parse_toml_key(seg) for seg in re.findall(r'"(?:[^"\\]|\\.)*"|\'[^\']*\'|[^."\']+', key_part)]
         target = cur_table
         for seg in key_segs[:-1]:
             if seg not in target:
@@ -401,9 +401,8 @@ _VALID_MODES = frozenset({"bin", "lib"})
 _VALID_OPTS = frozenset({"O0", "O1", "O2", "O3"})
 _VALID_CCS = frozenset({"auto", "gcc", "clang", "clang-cl", "cl", "zig", "zig cc", "ccomp"})
 _VALID_BACKENDS = frozenset({"auto", "c11", "compcert"})
-_VALID_SIMDS = frozenset({"auto", "scalar", "sse2", "ssse3", "avx2", "avx512", "neon"})
+_VALID_SIMDS = frozenset({"auto", "scalar", "sse2", "ssse3", "avx2", "neon"})
 _VALID_SANITIZERS = frozenset({"none", "ubsan", "asan", "ubasan", "tsan"})
-_VALID_CONTRACTS = frozenset({"check", "debug", "assume", "strict"})
 
 
 @dataclass(frozen=True)
@@ -425,9 +424,6 @@ class ZcManifest:
     march: Optional[str] = None
     simd: str = "auto"
     sanitize: str = "none"
-    contracts: str = "check"
-    ram_budget: Optional[int] = None
-    tiny: bool = False
     cimport_preprocess: bool = False
     strict_syntax: bool = False
     c_sources: Tuple[str, ...] = ()
@@ -437,10 +433,7 @@ class ZcManifest:
     libs: Tuple[str, ...] = ()
     links_by_os: Tuple[Tuple[str, Tuple[str, ...]], ...] = ()
     defines: Tuple[str, ...] = ()
-
-    @property
-    def build(self) -> "ZcManifest":
-        return self
+    caps: Tuple[Tuple[str, Path, FrozenSet[str]], ...] = ()  # `[caps]`: (key, path, capabilities)
 
     def c_sources_for_os(self, target_os: str) -> List[str]:
         out = list(self.c_sources)
@@ -528,6 +521,43 @@ def _as_str(val: Any, field_name: str, manifest_path: Path, default: Optional[st
     return val
 
 
+def _load_caps(table: Any, manifest_path: Path) -> Tuple[Tuple[str, Path, FrozenSet[str]], ...]:
+    """`[caps]`: `"vendor/parser" = []` limits what the code under that path may reach."""
+
+    def bad(message: str) -> ZcError:
+        return ZcError.single(
+            code="E0003", message=f"invalid `zc.toml` ({manifest_path}): {message}", exit_code=EXIT_CLI_IO
+        )
+
+    if not isinstance(table, dict):
+        raise bad("`[caps]` must be a table of paths")
+    out = []
+    for key, names in table.items():
+        if not isinstance(names, list) or not all(n in CAPABILITIES for n in names):
+            raise bad(f"`[caps]` entry `{key}` must be a list among " + ", ".join(CAPABILITIES))
+        path = (manifest_path.parent / key).resolve()
+        if not path.exists():
+            raise bad(f"`[caps]` entry `{key}` names no file or directory")  # a typo would grant everything
+        out.append((key, path, frozenset(names)))
+    return tuple(out)
+
+
+def _check_c_attachments(manifest: ZcManifest, dep_tracker: Mapping[str, Sequence[Any]]) -> None:
+    """`csource`, `cimport` and `link` add C code, so a limited path needs `ffi` for them."""
+    grants = sorted(manifest.caps, key=lambda g: len(g[1].parts), reverse=True)
+    for file, kind, what, span in dep_tracker.get("c_attach", ()):
+        resolved = Path(file).resolve()
+        for key, root, allowed in grants:
+            if resolved == root or root in resolved.parents:
+                if "ffi" not in allowed:
+                    raise ZcError.single(
+                        code="E5302",
+                        message=f'`{kind} "{what}"` needs the `ffi` capability, which zc.toml does not grant to `{key}`',
+                        span=span,
+                    )
+                break
+
+
 def find_manifest(manifest_arg: Optional[str] = None, cwd: Optional[Path] = None) -> Path:
     """Locate `zc.toml` via explicit `--manifest` or upward search from `cwd`."""
     if manifest_arg is not None:
@@ -555,9 +585,18 @@ def find_manifest(manifest_arg: Optional[str] = None, cwd: Optional[Path] = None
     )
 
 
-def parse_manifest(raw_text: str, manifest_path: Path = Path("zc.toml")) -> ZcManifest:
-    """Parse and strictly validate a `zc.toml` manifest from TOML text."""
-    mpath = Path(manifest_path).resolve()
+def load_manifest(manifest_path: Path) -> ZcManifest:
+    """Read, parse, and strictly validate a `zc.toml` manifest."""
+    mpath = manifest_path.resolve()
+    try:
+        raw_text = mpath.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ZcError.single(
+            code="E0002",
+            message=f"cannot read manifest `{mpath}`: {exc}",
+            exit_code=EXIT_CLI_IO,
+        ) from exc
+
     try:
         data = parse_toml(raw_text)
     except Exception as exc:
@@ -673,27 +712,6 @@ def parse_manifest(raw_text: str, manifest_path: Path = Path("zc.toml")) -> ZcMa
             exit_code=EXIT_CLI_IO,
         )
 
-    contracts = _as_str(build_tbl.get("contracts"), "build.contracts", mpath, default="check") or "check"
-    if contracts not in _VALID_CONTRACTS:
-        raise ZcError.single(
-            code="E0003",
-            message=f"invalid `zc.toml` ({mpath}): `build.contracts` must be one of {sorted(_VALID_CONTRACTS)}, got `{contracts}`",
-            exit_code=EXIT_CLI_IO,
-        )
-
-    ram_budget_raw = build_tbl.get("ram_budget")
-    ram_budget: Optional[int] = None
-    if ram_budget_raw is not None:
-        if isinstance(ram_budget_raw, bool) or not isinstance(ram_budget_raw, int) or ram_budget_raw <= 0:
-            raise ZcError.single(
-                code="E0003",
-                message=f"invalid `zc.toml` ({mpath}): `build.ram_budget` must be a positive integer",
-                exit_code=EXIT_CLI_IO,
-            )
-        ram_budget = ram_budget_raw
-
-    tiny = _as_bool(build_tbl.get("tiny"), "build.tiny", mpath, default=False)
-
     cimport_preprocess = _as_bool(
         build_tbl.get("cimport_preprocess"), "build.cimport_preprocess", mpath, default=False
     )
@@ -730,10 +748,6 @@ def parse_manifest(raw_text: str, manifest_path: Path = Path("zc.toml")) -> ZcMa
     include_dirs = _as_str_list(build_tbl.get("include_dirs"), "build.include_dirs", mpath)
     if "include_dirs" in data:
         include_dirs.extend(_as_str_list(data.get("include_dirs"), "include_dirs", mpath))
-    from zclang.pkg_manager import discover_package_include_dirs
-    for pkg_inc in discover_package_include_dirs(mpath.parent):
-        if pkg_inc not in include_dirs:
-            include_dirs.append(pkg_inc)
 
     lib_dirs = _as_str_list(build_tbl.get("lib_dirs"), "build.lib_dirs", mpath)
     if "lib_dirs" in data:
@@ -780,7 +794,10 @@ def parse_manifest(raw_text: str, manifest_path: Path = Path("zc.toml")) -> ZcMa
                     exit_code=EXIT_CLI_IO,
                 )
 
+    caps = _load_caps(data.get("caps", {}), mpath)
+
     return ZcManifest(
+        caps=caps,
         manifest_path=mpath,
         project_root=mpath.parent,
         name=name,
@@ -796,9 +813,6 @@ def parse_manifest(raw_text: str, manifest_path: Path = Path("zc.toml")) -> ZcMa
         march=march,
         simd=simd,
         sanitize=sanitize,
-        contracts=contracts,
-        ram_budget=ram_budget,
-        tiny=tiny,
         cimport_preprocess=cimport_preprocess,
         strict_syntax=strict_syntax,
         c_sources=tuple(c_sources),
@@ -809,20 +823,6 @@ def parse_manifest(raw_text: str, manifest_path: Path = Path("zc.toml")) -> ZcMa
         links_by_os=tuple((k, tuple(v)) for k, v in sorted(links_by_os.items())),
         defines=tuple(defines),
     )
-
-
-def load_manifest(manifest_path: Path) -> ZcManifest:
-    """Read, parse, and strictly validate a `zc.toml` manifest."""
-    mpath = manifest_path.resolve()
-    try:
-        raw_text = mpath.read_text(encoding="utf-8")
-    except (OSError, UnicodeError) as exc:
-        raise ZcError.single(
-            code="E0002",
-            message=f"cannot read manifest `{mpath}`: {exc}",
-            exit_code=EXIT_CLI_IO,
-        ) from exc
-    return parse_manifest(raw_text, mpath)
 
 
 # ---------------------------------------------------------------------------
@@ -942,14 +942,6 @@ def compute_c_unit_sha256(
             _hash_chunk(h, "hdr_bytes", hp.read_bytes())
         except OSError:
             _hash_chunk(h, "hdr_bytes", b"<unreadable>")
-    # Blood `AllowSafeLocal` inline-asm policy tag (only when inline asm is present,
-    # keeping SHA-256 keys of asm-free C units 100% unchanged).
-    if b"asm" in source_bytes:
-        from zclang.inc_cache import classify_c_inline_asm
-
-        asm_kind, _ = classify_c_inline_asm(source_bytes.decode("utf-8", errors="replace"))
-        if asm_kind != "none":
-            _hash_chunk(h, "asm_policy", asm_kind.encode("ascii"))
     return h.hexdigest()
 
 
@@ -1011,13 +1003,7 @@ def _compile_c_unit_cached(
     obj_dir = cache_dir / "obj"
     obj_path = obj_dir / f"{safe_stem}_{key[:24]}{obj_ext}"
 
-    asm_kind = "none"
-    if b"asm" in src_bytes:
-        from zclang.inc_cache import classify_c_inline_asm
-
-        asm_kind, _ = classify_c_inline_asm(src_bytes.decode("utf-8", errors="replace"))
-
-    if obj_path.is_file() and asm_kind != "unsafe_directive":
+    if obj_path.is_file():
         if not quiet:
             print(f"[cache hit] {display_name}", file=stream)
         return obj_path, key, True
@@ -1244,22 +1230,22 @@ def build_project(
         cimport_cc=compiler if cimport_pre else None,
         cimport_defines=manifest.defines,
         dep_tracker=dep_tracker,
-        strict_syntax=manifest.strict_syntax,
     )
+    _check_c_attachments(manifest, dep_tracker)
     prog = monomorphize_program(prog)
-    tc = check_program(prog)
+    tc = check_program(prog, manifest.caps)
     qr = analyze_qtt_regions(prog, tc)
     fusion_rep = analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
     elided_lets: Optional[Set[int]] = (
         fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
     )
     sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
-    contract_rep = verify_contracts(prog, tc, strict=(manifest.contracts == "strict"))
+    contract_rep = verify_contracts(prog, tc, strict=False)
     aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
     dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
     phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
     ram_budget_rep = None
-    if manifest.ram_budget is not None or extract_program_ram_budgets(prog):
+    if extract_program_ram_budgets(prog):
         ram_budget_rep = analyze_program_mem_budget(
             prog,
             tc,
@@ -1267,7 +1253,6 @@ def build_project(
             aara,
             phase_rep=phase_rep,
             fusion_rep=fusion_rep,
-            ram_budget_override=manifest.ram_budget,
             enforce=True,
         )
 
@@ -1276,6 +1261,7 @@ def build_project(
         + list(qr.warnings)
         + list(sc.warnings)
         + list(contract_rep.warnings)
+        + list(aara.warnings)
     )
     is_lib = mode == "lib"
     c_code = emit_c11(
@@ -1289,8 +1275,6 @@ def build_project(
         backend=eff_backend,
         fusion_report=fusion_rep,
         contract_report=contract_rep,
-        contracts_mode=manifest.contracts,
-        trap_assumes=(manifest.contracts == "debug" or opt == "O0" or sanitize != "none"),
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
         ram_budget_rep=ram_budget_rep,
@@ -1367,7 +1351,7 @@ def build_project(
     cache_hits = 0
     compiled_units = 0
     compiled_objs: List[Path] = []
-    unit_keys: List[Tuple[str, str]] = []
+    unit_keys: List[Tuple[str, str, bool]] = []
     raw_extra_objs: List[Path] = []
 
     # 1. Compile generated ZC C11 unit (cached by SHA-256)
@@ -1714,6 +1698,7 @@ class _DiscoveredTest:
     zc_file: Path
     harness_fn: Optional[str]  # None => run file's `fn main`; str => synthesize harness calling `harness_fn()`
     harness_ret_type: str = "i32"
+    seeded: bool = False
 
 
 @dataclass(frozen=True)
@@ -1725,28 +1710,40 @@ class TestOutcome:
     detail: str = ""
 
 
-def _is_test_fn(item: TopItem) -> Optional[Tuple[str, str]]:
-    """Return `(fn_name, ret_type_name)` if `item` is a zero-arg `fn test_*()` function."""
+def _is_seeded_test_fn(item: FnDef) -> bool:
+    """`fn test_*(seed: u64)`: run once per seed (idea from Blood, MIT)."""
+    return (
+        len(item.params) == 1
+        and isinstance(item.params[0].type_expr, PrimType)
+        and item.params[0].type_expr.name == "u64"
+    )
+
+
+def _is_test_fn(item: TopItem) -> Optional[Tuple[str, str, bool]]:
+    """Return `(fn_name, ret_type_name, seeded)` for a `fn test_*()` or `fn test_*(seed: u64)`."""
     if not isinstance(item, FnDef):
         return None
     if not item.name.startswith("test_"):
         return None
-    if item.is_comptime or item.generic_params or item.params:
+    if item.is_comptime or item.generic_params:
+        return None
+    seeded = _is_seeded_test_fn(item)
+    if item.params and not seeded:
         return None
     if item.return_type is None:
-        return item.name, "unit"
+        return item.name, "unit", seeded
     if isinstance(item.return_type, PrimType) and item.return_type.name in ("i32", "i64", "unit"):
-        return item.name, item.return_type.name
+        return item.name, item.return_type.name, seeded
     return None
 
 
 def _collect_test_fns_and_main(
     parsed: Program, target_info: TargetInfo
-) -> Tuple[bool, List[Tuple[str, str]]]:
+) -> Tuple[bool, List[Tuple[str, str, bool]]]:
     """Collect `(has_main, test_fns)` from top-level items, evaluating file-local `comptime if` blocks."""
     evaluator = ComptimeEvaluator(target_info)
     has_main = False
-    test_fns: List[Tuple[str, str]] = []
+    test_fns: List[Tuple[str, str, bool]] = []
 
     def _walk(items: Sequence[TopItem]) -> None:
         nonlocal has_main
@@ -1815,7 +1812,7 @@ def _discover_project_tests(
                 discovered.append(_DiscoveredTest(name=rel_sf, zc_file=sf, harness_fn=None))
             continue
         _has_main, src_test_fns = _collect_test_fns_and_main(parsed, target_info)
-        for fn_name, ret_ty in src_test_fns:
+        for fn_name, ret_ty, seeded in src_test_fns:
             tname = f"{rel_sf}::{fn_name}"
             if filter_substr is None or filter_substr in tname:
                 discovered.append(
@@ -1824,6 +1821,7 @@ def _discover_project_tests(
                         zc_file=sf,
                         harness_fn=fn_name,
                         harness_ret_type=ret_ty,
+                        seeded=seeded,
                     )
                 )
 
@@ -1834,7 +1832,7 @@ def _discover_project_tests(
             rtf = tf.resolve()
             rel_tf = _rel_display(rtf, project_root)
             has_main = False
-            test_fns: List[Tuple[str, str]] = []
+            test_fns = []
             try:
                 tf_parsed = parse_source(rtf.read_text(encoding="utf-8"), filename=str(rtf))
                 has_main, test_fns = _collect_test_fns_and_main(tf_parsed, target_info)
@@ -1846,7 +1844,7 @@ def _discover_project_tests(
                 if filter_substr is None or filter_substr in rel_tf:
                     discovered.append(_DiscoveredTest(name=rel_tf, zc_file=rtf, harness_fn=None))
             else:
-                for fn_name, ret_ty in test_fns:
+                for fn_name, ret_ty, seeded in test_fns:
                     tname = f"{rel_tf}::{fn_name}"
                     if filter_substr is None or filter_substr in tname:
                         discovered.append(
@@ -1855,35 +1853,53 @@ def _discover_project_tests(
                                 zc_file=rtf,
                                 harness_fn=fn_name,
                                 harness_ret_type=ret_ty,
+                                seeded=seeded,
                             )
                         )
 
     return discovered
 
 
+# Appended to a seeded test's C unit: the harness reads the seed at run time, so
+# one compiled binary serves every seed.
+_TEST_SEED_C = """
+#include <stdlib.h>
+uint64_t zc_test_seed(void);
+uint64_t zc_test_seed(void) {
+    const char *s = getenv("ZC_TEST_SEED");
+    return s ? (uint64_t)strtoull(s, NULL, 10) : 0u;
+}
+"""
+
+DEFAULT_TEST_SEEDS = range(0, 8)
+
+
 def _inject_test_harness_main(
-    prog: Program, fn_name: str, ret_ty: str, *, module_filename: str
+    prog: Program, fn_name: str, ret_ty: str, *, module_filename: str, seeded: bool = False
 ) -> Program:
     """Replace any existing `fn main` in `prog` with a zero-malloc harness calling `fn_name()`.
 
     Normalizes non-zero return values so multiples of 256 (or 64-bit values) cannot wrap to POSIX exit code 0.
     """
+    arg = "zc_test_seed()" if seeded else ""
     if ret_ty == "i32":
         harness_src = (
             "fn main() -> i32 {\n"
-            f"    let _zc_rc: i32 = {fn_name}();\n"
+            f"    let _zc_rc: i32 = {fn_name}({arg});\n"
             "    if _zc_rc == 0i32 { 0i32 } else { if (_zc_rc % 256i32) == 0i32 { 1i32 } else { _zc_rc } }\n"
             "}\n"
         )
     elif ret_ty == "i64":
         harness_src = (
             "fn main() -> i32 {\n"
-            f"    let _zc_rc: i64 = {fn_name}();\n"
+            f"    let _zc_rc: i64 = {fn_name}({arg});\n"
             "    if _zc_rc == 0i64 { 0i32 } else { 1i32 }\n"
             "}\n"
         )
     else:
-        harness_src = f"fn main() -> i32 {{ {fn_name}(); 0i32 }}\n"
+        harness_src = f"fn main() -> i32 {{ {fn_name}({arg}); 0i32 }}\n"
+    if seeded:
+        harness_src = 'extern "C" {\n    fn zc_test_seed() -> u64\n}\n' + harness_src
 
     harness_prog = parse_source(harness_src, filename=module_filename)
     filtered_items = [
@@ -1918,6 +1934,7 @@ def _run_single_discovered_test(
     sanitize: str,
     cimport_pre: bool,
     strict_syntax: bool = False,
+    seeds: Sequence[int] = DEFAULT_TEST_SEEDS,
 ) -> TestOutcome:
     t0 = time.monotonic()
     compiler = cc_prefix[0]
@@ -1939,6 +1956,7 @@ def _run_single_discovered_test(
         if strict_syntax:
             _run_strict_syntax_check(src_text, str(test.zc_file))
         prog = parse_source(src_text, filename=str(test.zc_file))
+        dep_tracker: Dict[str, List[Any]] = {}
         prog, cimport_inc_dirs = expand_imports_cimports_and_comptime(
             prog,
             filename=str(test.zc_file),
@@ -1949,29 +1967,32 @@ def _run_single_discovered_test(
             cimport_preprocess=cimport_pre,
             cimport_cc=compiler if cimport_pre else None,
             cimport_defines=manifest.defines,
+            dep_tracker=dep_tracker,
         )
+        _check_c_attachments(manifest, dep_tracker)
         if test.harness_fn is not None:
             prog = _inject_test_harness_main(
                 prog,
                 test.harness_fn,
                 test.harness_ret_type,
                 module_filename=str(test.zc_file),
+                seeded=test.seeded,
             )
 
         prog = monomorphize_program(prog)
-        tc = check_program(prog)
+        tc = check_program(prog, manifest.caps)
         qr = analyze_qtt_regions(prog, tc)
         fusion_rep = analyze_loop_fusion(prog, tc, qr, target_arch=target_info.arch)
         elided_lets: Optional[Set[int]] = (
             fusion_rep.elided_let_ids if fusion_rep.elided_let_ids else None
         )
         sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
-        contract_rep = verify_contracts(prog, tc, strict=(manifest.contracts == "strict"))
+        contract_rep = verify_contracts(prog, tc, strict=False)
         aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
         dbsp_rep = analyze_dbsp_views(prog, tc) if tc.incremental_views else None
         phase_rep = analyze_phase_schedules(prog, tc) if tc.phases else None
         ram_budget_rep_t = None
-        if manifest.ram_budget is not None or extract_program_ram_budgets(prog):
+        if extract_program_ram_budgets(prog):
             ram_budget_rep_t = analyze_program_mem_budget(
                 prog,
                 tc,
@@ -1979,7 +2000,6 @@ def _run_single_discovered_test(
                 aara,
                 phase_rep=phase_rep,
                 fusion_rep=fusion_rep,
-                ram_budget_override=manifest.ram_budget,
                 enforce=True,
             )
         aara_status = f"AARA: OK ({len(aara.functions)} fns)"
@@ -1994,12 +2014,13 @@ def _run_single_discovered_test(
             backend=eff_backend,
             fusion_report=fusion_rep,
             contract_report=contract_rep,
-            contracts_mode=manifest.contracts,
-            trap_assumes=(manifest.contracts == "debug" or opt == "O0" or sanitize != "none"),
             dbsp_report=dbsp_rep,
             phase_report=phase_rep,
             ram_budget_rep=ram_budget_rep_t,
         )
+
+        if test.seeded:
+            c_code += _TEST_SEED_C
 
         manifest_c_sources: List[str] = []
         for rel_cs in manifest.c_sources_for_os(target_info.os):
@@ -2146,18 +2167,27 @@ def _run_single_discovered_test(
                     message=f"C11 linker `{compiler}` failed (rc={l_proc.returncode}):\n{err_msg}",
                     exit_code=EXIT_C11_BACKEND,
                 )
-            r_proc = subprocess.run(
-                [str(exe_path)],
-                cwd=project_root,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-            )
+            failed_seed: Optional[int] = None
+            for seed in seeds if test.seeded else (None,):
+                env = None if seed is None else {**os.environ, "ZC_TEST_SEED": str(seed)}
+                r_proc = subprocess.run(
+                    [str(exe_path)],
+                    cwd=project_root,
+                    env=env,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    text=True,
+                )
+                if r_proc.returncode != 0:
+                    failed_seed = seed
+                    break
             dt = time.monotonic() - t0
             if r_proc.returncode == 0:
                 return TestOutcome(name=test.name, passed=True, duration_s=dt, aara_status=aara_status)
             out_detail = "\n".join(s for s in (r_proc.stdout.strip(), r_proc.stderr.strip()) if s)
             detail = f"exit code {r_proc.returncode}" + (f"\n{out_detail}" if out_detail else "")
+            if failed_seed is not None:
+                detail += f"\nfailed with seed {failed_seed}; replay: zc test --filter {test.name} --seed {failed_seed}"
             return TestOutcome(
                 name=test.name,
                 passed=False,
@@ -2186,6 +2216,29 @@ def _run_single_discovered_test(
         )
 
 
+def _failed_tests_file(manifest: ZcManifest) -> Path:
+    return manifest.project_root / ".zc-cache" / "failed-tests.txt"
+
+
+def _read_failed_tests(manifest: ZcManifest) -> Set[str]:
+    try:
+        return set(_failed_tests_file(manifest).read_text(encoding="utf-8").splitlines())  # paths may hold spaces
+    except (OSError, UnicodeDecodeError):
+        return set()
+
+
+def _record_failed_tests(manifest: ZcManifest, outcomes: Sequence[TestOutcome]) -> None:
+    """Keep earlier failures that did not run this time; forget the ones that now pass."""
+    failed = {o.name for o in outcomes if not o.passed}
+    failed |= _read_failed_tests(manifest) - {o.name for o in outcomes}
+    path = _failed_tests_file(manifest)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("".join(f"{name}\n" for name in sorted(failed)), encoding="utf-8")
+    except OSError:
+        pass  # a read-only project still gets its test result
+
+
 def test_project(
     manifest: ZcManifest,
     *,
@@ -2204,6 +2257,9 @@ def test_project(
     target_arch: str = "auto",
     cimport_preprocess_override: Optional[bool] = None,
     strict_syntax_override: Optional[bool] = None,
+    seeds: Sequence[int] = DEFAULT_TEST_SEEDS,
+    only_failed: bool = False,
+    shard: Optional[Tuple[int, int]] = None,
     stream: TextIO = sys.stdout,
 ) -> Tuple[int, List[TestOutcome]]:
     """Discover and run all project tests (`tests/*.zc` and `src/*.zc` `fn test_*()`)."""
@@ -2238,7 +2294,17 @@ def test_project(
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
     target_info = resolve_target_info(target_os=eff_target_os, target_arch=eff_target_arch)
     tests = _discover_project_tests(manifest, target_info, filter_substr=filter_substr)
+    if only_failed:
+        failed_before = _read_failed_tests(manifest)
+        again = [t for t in tests if t.name in failed_before]
+        if again:
+            tests = again
+        else:
+            print("no recorded failure among these tests, running all of them", file=stream)
 
+    if shard is not None:
+        index, count = shard
+        tests = tests[index - 1 :: count]  # discovery order is stable, so shards never overlap
     t_start = time.monotonic()
     print(f"running {len(tests)} test{'s' if len(tests) != 1 else ''}", file=stream)
     outcomes: List[TestOutcome] = []
@@ -2261,6 +2327,7 @@ def test_project(
             sanitize=sanitize,
             cimport_pre=cimport_pre,
             strict_syntax=strict_syntax,
+            seeds=seeds,
         )
         outcomes.append(outcome)
         status = "PASS" if outcome.passed else "FAIL"
@@ -2270,6 +2337,7 @@ def test_project(
             for ln in outcome.detail.splitlines():
                 print(f"    {ln}", file=stream)
 
+    _record_failed_tests(manifest, outcomes)
     total_s = time.monotonic() - t_start
     passed_cnt = sum(1 for o in outcomes if o.passed)
     failed_cnt = len(outcomes) - passed_cnt
@@ -2279,45 +2347,6 @@ def test_project(
         file=stream,
     )
     return (EXIT_OK if failed_cnt == 0 else 1), outcomes
-
-
-def filter_incremental_tests(
-    discovered_tests: Sequence[Tuple[str, ...]],
-    source_map: Mapping[str, str],
-    cache_dir: Path,
-    *,
-    test_deps: Optional[Mapping[str, Sequence[str]]] = None,
-    def_deps: Optional[Mapping[str, Sequence[str]]] = None,
-    persist: bool = True,
-) -> Tuple[List[Tuple[str, ...]], List[Tuple[str, ...]]]:
-    """Split `discovered_tests` into `(to_run, skipped)` using definition-hash caching."""
-    from zclang.inc_cache import (
-        IncrementalDefCache,
-        extract_zc_def_hashes,
-        select_affected_tests,
-    )
-
-    cache = IncrementalDefCache(cache_dir / "def_hashes.json")
-    changed_defs: Set[str] = set()
-    for fkey, src in source_map.items():
-        new_h = extract_zc_def_hashes(src)
-        changed_defs.update(cache.update_file(fkey, new_h, persist=False))
-    if persist:
-        cache.save()
-    if not changed_defs:
-        return [], list(discovered_tests)
-    if test_deps is None:
-        return list(discovered_tests), []
-    affected = select_affected_tests(changed_defs, test_deps, def_deps=def_deps)
-    to_run: List[Tuple[str, ...]] = []
-    skipped: List[Tuple[str, ...]] = []
-    for item in discovered_tests:
-        tname = item[0] if item else ""
-        if tname in affected:
-            to_run.append(item)
-        else:
-            skipped.append(item)
-    return to_run, skipped
 
 
 # ---------------------------------------------------------------------------
@@ -2565,6 +2594,33 @@ def cmd_run(argv: Sequence[str], *, prog: str = "zc") -> int:
     return proc.returncode
 
 
+def _parse_seed(text: str) -> int:
+    value = int(text, 10)
+    if not 0 <= value < 2**64:
+        raise argparse.ArgumentTypeError("seed must fit in u64")
+    return value
+
+
+def _parse_shard(text: str) -> Tuple[int, int]:
+    index_s, sep, count_s = text.partition("/")
+    try:
+        index, count = int(index_s), int(count_s) if sep else 0
+    except ValueError:
+        index = count = 0
+    if not 1 <= index <= count:
+        raise argparse.ArgumentTypeError("expected I/N with 1 <= I <= N, for example 2/4")
+    return index, count
+
+
+def _parse_seed_range(text: str) -> range:
+    start_s, sep, count_s = text.rpartition(":")
+    start = _parse_seed(start_s) if sep else 0
+    count = int(count_s, 10)
+    if count < 1 or start + count > 2**64:
+        raise argparse.ArgumentTypeError("expected [START:]COUNT with COUNT >= 1")
+    return range(start, start + count)
+
+
 def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser = argparse.ArgumentParser(
         prog=f"{prog} test",
@@ -2572,6 +2628,19 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
     )
     _add_common_build_flags(parser, allow_lib=False)
     parser.add_argument("--filter", default=None, help="Run only tests whose name contains this substring")
+    parser.add_argument("--failed", action="store_true", help="Run only the tests that failed in an earlier run")
+    parser.add_argument(
+        "--shard", type=_parse_shard, default=None, metavar="I/N", help="Run part I of N, to split tests across machines"
+    )
+    seed_group = parser.add_mutually_exclusive_group()
+    seed_group.add_argument("--seed", type=_parse_seed, default=None, help="Run seeded tests with this one seed")
+    seed_group.add_argument(
+        "--seeds",
+        type=_parse_seed_range,
+        default=None,
+        metavar="[START:]COUNT",
+        help="Seeds for `fn test_*(seed: u64)` (default: 0:8)",
+    )
     try:
         ns = parser.parse_args(list(argv))
     except SystemExit as exc:
@@ -2584,6 +2653,8 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
         rc, _outcomes = test_project(
             manifest,
             filter_substr=ns.filter,
+            only_failed=ns.failed,
+            shard=ns.shard,
             opt_override=opt_override,
             debug_info=debug_info,
             debug_lines_override=ns.debug_lines,
@@ -2598,6 +2669,7 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
             target_arch=ns.target_arch,
             cimport_preprocess_override=ns.cimport_preprocess,
             strict_syntax_override=ns.strict_syntax,
+            seeds=(ns.seed,) if ns.seed is not None else (ns.seeds or DEFAULT_TEST_SEEDS),
         )
         return rc
     except ZcError as err:
@@ -2626,32 +2698,6 @@ def cmd_clean(argv: Sequence[str], *, prog: str = "zc") -> int:
         return err.exit_code
 
 
-def cache_target_zcm_interface(
-    cache_dir: Path,
-    module_name: str,
-    source_path: Path,
-    dep_paths: Sequence[Path] = (),
-    capsule_sha256: bytes = b"\x00" * 32,
-) -> dict[str, Any]:
-    """Store or hit a zero-copy `.zcm` incremental module interface cache entry."""
-    from zclang.cangjie_chir_opt import ZcmModule, ZcmModuleCache, ZcmSymbol, compute_module_fingerprint
-
-    src_bytes = Path(source_path).read_bytes()
-    dep_bytes = [Path(p).read_bytes() for p in dep_paths if Path(p).is_file()]
-    fp = compute_module_fingerprint(src_bytes, dep_bytes)
-    cache = ZcmModuleCache(Path(cache_dir))
-    cached = cache.load(module_name, fp, capsule_sha256=capsule_sha256)
-    if cached is not None:
-        return {"hit": True, "fingerprint_hex": fp.hex(), "symbol_count": len(cached.symbols)}
-    mod = ZcmModule(
-        source_sha256=fp,
-        capsule_sha256=capsule_sha256,
-        symbols=[ZcmSymbol(name=module_name, flags=0, type_id=0)],
-    )
-    out_path = cache.store(module_name, mod)
-    return {"hit": False, "fingerprint_hex": fp.hex(), "path": str(out_path), "symbol_count": len(mod.symbols)}
-
-
 __all__ = [
     "parse_toml",
     "_parse_toml_fallback",
@@ -2665,7 +2711,6 @@ __all__ = [
     "TestOutcome",
     "test_project",
     "clean_project",
-    "cache_target_zcm_interface",
     "cmd_init",
     "cmd_build",
     "cmd_run",

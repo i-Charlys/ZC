@@ -1079,7 +1079,6 @@ def fuse_par_for_pair(
         tile=first.tile,
         halo=first.halo,
         threads=first.threads,
-        gravity=first.gravity,
     )
 
     # 5. Merge parameters preserving declaration order and dropping eliminated buffers
@@ -1676,9 +1675,11 @@ class _SpirvEmitter:
                 "i32": {"+": OP_I_ADD, "-": OP_I_SUB, "*": OP_I_MUL, "/": OP_S_DIV, "%": OP_S_REM},
                 "u32": {"+": OP_I_ADD, "-": OP_I_SUB, "*": OP_I_MUL, "/": OP_U_DIV, "%": OP_U_MOD},
             }
-            if op not in arith_map[ct]:
+            # `+% -% *%` ask for the wrapping result, which is what the integer opcodes give.
+            spv_op = op[:-1] if ct != "f32" and op in ("+%", "-%", "*%") else op
+            if spv_op not in arith_map[ct]:
                 raise SpirvCodegenError("E5105", f"unsupported SPIR-V binary operator {op!r}", e.span)
-            return _Val(self._emit_result(arith_map[ct][op], res_ty, lv.vid, rv.vid), ct)
+            return _Val(self._emit_result(arith_map[ct][spv_op], res_ty, lv.vid, rv.vid), ct)
 
         if isinstance(e, CastExpr):
             val = self.emit_expr(e.expr)
@@ -1808,6 +1809,8 @@ class _SpirvEmitter:
                     "i32": {"+": OP_I_ADD, "-": OP_I_SUB, "*": OP_I_MUL, "/": OP_S_DIV, "%": OP_S_REM},
                     "u32": {"+": OP_I_ADD, "-": OP_I_SUB, "*": OP_I_MUL, "/": OP_U_DIV, "%": OP_U_MOD},
                 }
+                for int_ty in ("i32", "u32"):
+                    op_map[int_ty].update({"&": OP_BITWISE_AND, "|": OP_BITWISE_OR, "^": OP_BITWISE_XOR})
                 if op_key not in op_map[elem_zct]:
                     raise SpirvCodegenError("E5105", f"unsupported compound assignment {op_key!r}=", st.span)
                 rhs = _Val(self._emit_result(op_map[elem_zct][op_key], self.b.scalar_type_id(elem_zct), cur.vid, rhs_coerced.vid), elem_zct)
@@ -2113,26 +2116,6 @@ def emit_spirv_par_for(
     )
 
 
-def verify_spirv_workgroup_sram(
-    rows: int,
-    cols: int,
-    *,
-    row_stride: Optional[int] = None,
-    swizzle_xor: bool = False,
-    num_banks: int = 32,
-) -> Any:
-    """Audit SPIR-V workgroup shared-memory tile bank conflicts on CPU (zero GPU required)."""
-    from zclang.gpu_layout_oracle import analyze_sram_banks
-
-    return analyze_sram_banks(
-        rows,
-        cols,
-        row_stride=row_stride,
-        swizzle_xor=swizzle_xor,
-        num_banks=num_banks,
-    )
-
-
 __all__ = [
     "SPIRV_MAGIC",
     "SPIRV_VERSION_1_3",
@@ -2148,5 +2131,4 @@ __all__ = [
     "validate_spirv_binary",
     "fuse_par_for_pair",
     "emit_spirv_par_for",
-    "verify_spirv_workgroup_sram",
 ]

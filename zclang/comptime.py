@@ -27,35 +27,24 @@ from zclang.ast import (
     CastExpr,
     ChainedCmpExpr,
     ChanNewExpr,
-    ChanType,
     ClosureExpr,
-    ClosureParam,
-    ColumnRef,
     ComptimeBlockExpr,
     ComptimeIfExpr,
     ComptimeIfTop,
     CondInit,
     ConstDef,
     ContinueStmt,
-    ContractDecl,
-    ContractMethod,
     CtorPat,
-    EnumDef,
     Expr,
     DeferStmt,
     ExprStmt,
-    ExternBlock,
-    Field,
     GhostStmt,
     FieldExpr,
     FixedArrayType,
-    FlagMember,
     FlagsDef,
     FnDef,
-    FnType,
     ForEachStmt,
     ForStmt,
-    GenericParam,
     IdentBind,
     IdentExpr,
     IfExpr,
@@ -63,46 +52,31 @@ from zclang.ast import (
     ImportDecl,
     IncrementalViewDef,
     IndexExpr,
-    LetBind,
     LetStmt,
     LinkDecl,
     LitExpr,
     LitPat,
     MatchArm,
     MatchExpr,
-    NamedType,
-    OpaqueDef,
-    OptionType,
     ParForStmt,
     ParReduceExpr,
     ParallelExpr,
-    Param,
-    PathExpr,
     Pattern,
     PhaseDef,
-    PhaseTransition,
-    SwarmInteractDef,
-    SwarmWireDef,
     PrimType,
     Program,
-    PtrType,
     RangeExpr,
     RangePat,
     RawBlockExpr,
-    RefType,
     RegionExpr,
-    ResultType,
     ReturnStmt,
     SizeofExpr,
-    SliceType,
     StateTransitionExpr,
     Stmt,
-    StructDef,
     StructLitExpr,
     SubSliceExpr,
     TableColumnDef,
     TableDef,
-    TableRef,
     TableStateDef,
     TernaryExpr,
     TopItem,
@@ -111,15 +85,12 @@ from zclang.ast import (
     TupleExpr,
     TupleIndexExpr,
     TuplePat,
-    TupleType,
     TypeExpr,
     UnaryExpr,
     UninitExpr,
     VarArrayLitExpr,
     VarArrayNewExpr,
-    VarArrayType,
     VarPat,
-    Variant,
     WhileStmt,
     WildcardPat,
 )
@@ -132,15 +103,6 @@ from zclang.typesys import parse_int_prim_name
 MAX_COMPTIME_STEPS = 100_000
 MAX_COMPTIME_DEPTH = 64
 MAX_COMPTIME_ARRAY_LEN = 65_536
-
-_COMPTIME_FATAL_KINDS = frozenset({
-    "comptime_div_zero",
-    "comptime_mod_zero",
-    "comptime_div_overflow",
-    "comptime_shift_oob",
-    "comptime_index_oob",
-    "comptime_budget",
-})
 
 
 @dataclass(frozen=True)
@@ -252,16 +214,14 @@ def _wrap_int(val: int, ty_name: Optional[str]) -> int:
 def _check_signed_comptime_bounds(
     val: int, ty_name: Optional[str], op: str, span: SourceSpan
 ) -> int:
-    """Reject typed signed integer overflow in comptime with E2010 and wrap unsigned arithmetic mod 2^W."""
+    """Reject typed signed integer overflow in comptime with E2010 (matching runtime trap)."""
     if ty_name is None:
         return val
     info = _int_bounds(ty_name)
     if info is None:
         return val
     lo, hi, is_signed, _bits = info
-    if not is_signed:
-        return _wrap_int(val, ty_name)
-    if val < lo or val > hi:
+    if is_signed and (val < lo or val > hi):
         raise ZcError.single(
             code="E2010",
             message=f"signed integer overflow in comptime `{op}`: {val} is outside `{ty_name}` range [{lo}, {hi}]",
@@ -437,7 +397,6 @@ class ComptimeEvaluator:
                 code="E2010",
                 message=f"comptime evaluation exceeded step limit ({self.max_steps}); possible infinite loop",
                 span=span,
-                kind="comptime_budget",
             )
 
     def _push_scope(self) -> None:
@@ -609,33 +568,23 @@ class ComptimeEvaluator:
             raise _ContinueSignal(stmt.label)
 
         if isinstance(stmt, ForEachStmt):
-            iter_v = self.eval_expr(stmt.iterable)
-            if isinstance(iter_v.val, list):
-                items_seq = iter_v.val
-            elif isinstance(iter_v.val, (bytes, bytearray)):
-                items_seq = [_CtVal(b, "u8") for b in iter_v.val]
-            else:
-                raise ZcError.single(
-                    code="E2010",
-                    message="comptime `for-in` iterable must be an array or byte slice",
-                    span=stmt.iterable.span,
-                )
-            for elem in items_seq:
-                self._tick(stmt.span)
-                self._push_scope()
-                self.scopes[-1][stmt.var] = _clone_ct(elem)
-                try:
-                    self.eval_block(stmt.body, create_scope=False)
-                except _ContinueSignal as cs:
-                    if cs.label is not None and cs.label != stmt.label:
-                        raise
-                except _BreakSignal as bs:
-                    if bs.label is not None and bs.label != stmt.label:
-                        raise
-                    break
-                finally:
-                    self._pop_scope()
-            return
+            new_iter = self._lower_expr(stmt.iterable)
+            self.ev._push_scope()
+            self.ev.scopes[-1][stmt.var] = _CtVal(_NON_CONST_SENTINEL, None)
+            try:
+                new_invs = tuple(self._lower_expr(inv) for inv in stmt.invariants)
+                new_body = self._lower_block(stmt.body)
+            finally:
+                self.ev._pop_scope()
+            return ForEachStmt(
+                var=stmt.var,
+                iterable=new_iter,
+                body=new_body,
+                span=stmt.span,
+                label=stmt.label,
+                attrs=stmt.attrs,
+                invariants=new_invs,
+            )
         if isinstance(stmt, ForStmt):
             start_v = self._expect_int(self.eval_expr(stmt.start), stmt.start.span)
             end_v = self._expect_int(self.eval_expr(stmt.end), stmt.end.span)
@@ -875,7 +824,6 @@ class ComptimeEvaluator:
                         code="E2010",
                         message="floating-point division by zero in comptime expression",
                         span=span,
-                        kind="comptime_div_zero",
                     )
                 return _CtVal(_round_ieee754(lf / rf, fty), fty)
             raise ZcError.single(
@@ -920,16 +868,6 @@ class ComptimeEvaluator:
                     code="E2010",
                     message="division by zero in comptime expression",
                     span=span,
-                    kind="comptime_div_zero",
-                )
-            ib = _int_bounds(ty) if ty is not None else None
-            min_v = ib[0] if (ib is not None and ib[2]) else (-(1 << 63) if ib is None else None)
-            if min_v is not None and li == min_v and ri == -1:
-                raise ZcError.single(
-                    code="E2010",
-                    message="signed integer division overflow in comptime expression",
-                    span=span,
-                    kind="comptime_div_overflow",
                 )
             return _CtVal(_check_signed_comptime_bounds(_trunc_div(li, ri), ty, "/", span), ty)
         if op == "%":
@@ -938,16 +876,6 @@ class ComptimeEvaluator:
                     code="E2010",
                     message="modulo by zero in comptime expression",
                     span=span,
-                    kind="comptime_mod_zero",
-                )
-            ib = _int_bounds(ty) if ty is not None else None
-            min_v = ib[0] if (ib is not None and ib[2]) else (-(1 << 63) if ib is None else None)
-            if min_v is not None and li == min_v and ri == -1:
-                raise ZcError.single(
-                    code="E2010",
-                    message="signed integer modulo overflow in comptime expression",
-                    span=span,
-                    kind="comptime_div_overflow",
                 )
             return _CtVal(_check_signed_comptime_bounds(_trunc_rem(li, ri), ty, "%", span), ty)
         if op == "+%":
@@ -967,28 +895,22 @@ class ComptimeEvaluator:
         if op == "^":
             return _CtVal(li ^ ri, ty)
         if op == "<<":
-            ib = _int_bounds(ty) if ty is not None else None
-            max_bits = ib[3] if ib is not None else 64
-            if ri < 0 or ri >= max_bits:
+            if ri < 0 or ri >= 64:
                 raise ZcError.single(
                     code="E2010",
                     message=f"shift count {ri} out of bounds in comptime expression",
                     span=span,
-                    kind="comptime_shift_oob",
                 )
             res = li << ri
             if ty is not None:
                 res = _wrap_int(res, ty)
             return _CtVal(res, ty)
         if op == ">>":
-            ib = _int_bounds(ty) if ty is not None else None
-            max_bits = ib[3] if ib is not None else 64
-            if ri < 0 or ri >= max_bits:
+            if ri < 0 or ri >= 64:
                 raise ZcError.single(
                     code="E2010",
                     message=f"shift count {ri} out of bounds in comptime expression",
                     span=span,
-                    kind="comptime_shift_oob",
                 )
             return _CtVal(li >> ri, ty)
 
@@ -1227,7 +1149,6 @@ class ComptimeEvaluator:
                         code="E2010",
                         message=f"comptime byte string index {idx} out of bounds (len={len(arr.val)})",
                         span=expr.span,
-                        kind="comptime_index_oob",
                     )
                 return _CtVal(arr.val[idx], "u8")
             if not isinstance(arr.val, list):
@@ -1241,7 +1162,6 @@ class ComptimeEvaluator:
                     code="E2010",
                     message=f"comptime array index {idx} out of bounds (len={len(arr.val)})",
                     span=expr.span,
-                    kind="comptime_index_oob",
                 )
             return _clone_ct(arr.val[idx])
 
@@ -1317,20 +1237,6 @@ class ComptimeEvaluator:
             hi = int(pat.end.value)
             return (lo <= val.val <= hi) if pat.inclusive else (lo <= val.val < hi)
         if isinstance(pat, VarPat):
-            cval: Optional[_CtVal] = None
-            shadowed_runtime = False
-            for sc in reversed(self.scopes):
-                if pat.name in sc:
-                    sv = sc[pat.name]
-                    if sv.is_const and sv.val is not _NON_CONST_SENTINEL:
-                        cval = sv
-                    else:
-                        shadowed_runtime = True
-                    break
-            if cval is None and not shadowed_runtime and pat.name in self.consts:
-                cval = self.consts[pat.name]
-            if cval is not None:
-                return (val.val == cval.val) and (type(val.val) is type(cval.val))
             binds[pat.name] = _clone_ct(val)
             return True
         if isinstance(pat, TuplePat):
@@ -1643,7 +1549,6 @@ class _ComptimeLowerer:
         cimport_headers: Tuple[str, ...],
         csource_files: Tuple[str, ...] = (),
         link_libs: Tuple[str, ...] = (),
-        private_symbol_origins: Tuple[Tuple[str, str, str, str], ...] = (),
     ) -> Program:
         out_items: List[TopItem] = []
         for item in items:
@@ -1659,7 +1564,6 @@ class _ComptimeLowerer:
                         target_name=item.target_name,
                         methods=tuple(self._lower_fn(m) for m in item.methods if not m.is_comptime),
                         span=item.span,
-                        target_type_args=item.target_type_args,
                     )
                 )
             elif isinstance(item, ConstDef):
@@ -1678,9 +1582,8 @@ class _ComptimeLowerer:
                     cv = self.ev.eval_expr(new_init)
                     cv = self.ev._coerce_for_type_expr(cv, item.type_expr, item.span)
                     self.ev.consts[item.name] = cv
-                except ZcError as exc:
-                    if any(d.kind in _COMPTIME_FATAL_KINDS for d in exc.diagnostics):
-                        raise
+                except ZcError:
+                    pass
                 out_items.append(new_cd)
             elif isinstance(item, TableDef):
                 new_cap = self._lower_expr(item.capacity) if item.capacity is not None else None
@@ -1695,28 +1598,6 @@ class _ComptimeLowerer:
                         capacity=new_cap,
                     )
                 )
-            elif isinstance(item, SwarmInteractDef):
-                self.ev._push_scope()
-                self.ev.scopes[-1][item.lhs.name] = _CtVal(_NON_CONST_SENTINEL, None)
-                self.ev.scopes[-1][item.rhs.name] = _CtVal(_NON_CONST_SENTINEL, None)
-                try:
-                    new_body_sw = self._lower_block(item.body)
-                finally:
-                    self.ev._pop_scope()
-                out_items.append(
-                    SwarmInteractDef(
-                        attrs=item.attrs,
-                        name=item.name,
-                        lhs=item.lhs,
-                        rhs=item.rhs,
-                        return_type=item.return_type,
-                        body=new_body_sw,
-                        span=item.span,
-                        is_pub=item.is_pub,
-                    )
-                )
-            elif isinstance(item, SwarmWireDef):
-                out_items.append(item)
             elif isinstance(item, PhaseDef):
                 self.ev._push_scope()
                 for p in item.params:
@@ -1737,6 +1618,9 @@ class _ComptimeLowerer:
                         span=item.span,
                         is_pub=item.is_pub,
                         exec_space=item.exec_space,
+                        every=item.every,
+                        after=item.after,
+                        optional=item.optional,
                     )
                 )
             else:
@@ -1747,7 +1631,6 @@ class _ComptimeLowerer:
             cimport_headers=cimport_headers,
             csource_files=csource_files,
             link_libs=link_libs,
-            private_symbol_origins=private_symbol_origins,
         )
 
     def _lower_fn(self, fdef: FnDef) -> FnDef:
@@ -1817,11 +1700,10 @@ class _ComptimeLowerer:
                 self.ev.reset_budget()
                 cv = self.ev.eval_expr(stmt.init)
                 cv = self.ev._coerce_for_type_expr(cv, stmt.type_expr, stmt.span)
-                self.ev.scopes[-1][stmt.bind.name] = _CtVal(cv.val, cv.ty_name, is_const=True)
+                self.ev.scopes[-1][stmt.bind.name] = cv
                 return
-            except ZcError as exc:
-                if any(d.kind in _COMPTIME_FATAL_KINDS for d in exc.diagnostics):
-                    raise
+            except ZcError:
+                pass
         names: List[str] = []
         self._collect_bind_names(stmt.bind, names)
         for nm in names:
@@ -1908,6 +1790,7 @@ class _ComptimeLowerer:
                 attrs=stmt.attrs,
                 invariants=new_invs,
                 decreases=new_dec,
+                repeat_guard=stmt.repeat_guard,
             )
         if isinstance(stmt, ForEachStmt):
             new_iter = self._lower_expr(stmt.iterable)
@@ -2148,7 +2031,6 @@ class _ComptimeLowerer:
                 name=expr.name,
                 fields=tuple((fn, self._lower_expr(fe)) for fn, fe in expr.fields),
                 span=expr.span,
-                type_args=expr.type_args,
             )
         if isinstance(expr, IndexExpr):
             return IndexExpr(
@@ -2275,1047 +2157,6 @@ class _ComptimeLowerer:
         return expr
 
 
-class _ModuleSymbolRenamer:
-    """Scope-aware AST renamer isolating non-`pub` module-private symbols (F12)."""
-
-    def __init__(
-        self,
-        *,
-        type_renames: Dict[str, str],
-        const_renames: Dict[str, str],
-        fn_renames: Dict[str, str],
-        table_renames: Dict[str, str],
-    ) -> None:
-        self.type_renames = type_renames
-        self.const_renames = const_renames
-        self.fn_renames = fn_renames
-        self.table_renames = table_renames
-        self._val_scopes: List[Set[str]] = []
-        self._type_scopes: List[Set[str]] = []
-
-    def _is_val_shadowed(self, name: str) -> bool:
-        return any(name in sc for sc in self._val_scopes)
-
-    def _is_type_shadowed(self, name: str) -> bool:
-        return any(name in sc for sc in self._type_scopes)
-
-    def _rename_val_ident(self, name: str) -> str:
-        if self._is_val_shadowed(name):
-            return name
-        if name in self.const_renames:
-            return self.const_renames[name]
-        if name in self.fn_renames:
-            return self.fn_renames[name]
-        if name in self.table_renames:
-            return self.table_renames[name]
-        if name in self.type_renames:
-            return self.type_renames[name]
-        return name
-
-    def _rename_type_name(self, name: str, *, allow_const: bool = False) -> str:
-        if self._is_type_shadowed(name):
-            return name
-        if name in self.type_renames:
-            return self.type_renames[name]
-        if allow_const and name in self.const_renames:
-            return self.const_renames[name]
-        return name
-
-    def _rename_dim(self, dim: Union[int, str], *, allow_type: bool = False) -> Union[int, str]:
-        if isinstance(dim, int):
-            return dim
-        if self._is_type_shadowed(dim):
-            return dim
-        if dim in self.const_renames:
-            return self.const_renames[dim]
-        if allow_type and dim in self.type_renames:
-            return self.type_renames[dim]
-        return dim
-
-    def _rename_type_args(
-        self, targs: Tuple[Union[TypeExpr, int], ...]
-    ) -> Tuple[Union[TypeExpr, int], ...]:
-        if not targs:
-            return ()
-        out: List[Union[TypeExpr, int]] = []
-        for ta in targs:
-            if isinstance(ta, int):
-                out.append(ta)
-            elif isinstance(ta, NamedType) and not ta.type_args:
-                out.append(
-                    NamedType(
-                        name=self._rename_type_name(ta.name, allow_const=True),
-                        span=ta.span,
-                        type_args=(),
-                    )
-                )
-            else:
-                out.append(self.rewrite_type(ta))
-        return tuple(out)
-
-    def rewrite_gparams(self, gparams: Tuple[GenericParam, ...]) -> Tuple[GenericParam, ...]:
-        if not gparams:
-            return ()
-        out: List[GenericParam] = []
-        for gp in gparams:
-            new_bounds = tuple(self._rename_type_name(b) for b in gp.bounds)
-            out.append(
-                GenericParam(
-                    name=gp.name,
-                    is_const=gp.is_const,
-                    const_type=gp.const_type,
-                    span=gp.span,
-                    bounds=new_bounds,
-                )
-            )
-        return tuple(out)
-
-    def rewrite_type(self, te: TypeExpr) -> TypeExpr:
-        if isinstance(te, NamedType):
-            return NamedType(
-                name=self._rename_type_name(te.name),
-                span=te.span,
-                type_args=self._rename_type_args(te.type_args),
-            )
-        if isinstance(te, FixedArrayType):
-            return FixedArrayType(
-                elem=self.rewrite_type(te.elem),
-                size=self._rename_dim(te.size, allow_type=True),
-                span=te.span,
-                is_const=te.is_const,
-            )
-        if isinstance(te, VarArrayType):
-            return VarArrayType(
-                elem=self.rewrite_type(te.elem),
-                span=te.span,
-                cap=self._rename_dim(te.cap) if te.cap is not None else None,
-                is_const=te.is_const,
-            )
-        if isinstance(te, SliceType):
-            return SliceType(elem=self.rewrite_type(te.elem), is_mut=te.is_mut, span=te.span)
-        if isinstance(te, ChanType):
-            return ChanType(
-                elem=self.rewrite_type(te.elem),
-                span=te.span,
-                cap=self._rename_dim(te.cap) if te.cap is not None else None,
-            )
-        if isinstance(te, OptionType):
-            return OptionType(elem=self.rewrite_type(te.elem), span=te.span)
-        if isinstance(te, ResultType):
-            return ResultType(
-                ok_type=self.rewrite_type(te.ok_type),
-                err_type=self.rewrite_type(te.err_type),
-                span=te.span,
-            )
-        if isinstance(te, PtrType):
-            return PtrType(elem=self.rewrite_type(te.elem), span=te.span, is_const=te.is_const)
-        if isinstance(te, RefType):
-            return RefType(elem=self.rewrite_type(te.elem), span=te.span)
-        if isinstance(te, FnType):
-            return FnType(
-                params=tuple(self.rewrite_type(p) for p in te.params),
-                return_type=self.rewrite_type(te.return_type) if te.return_type is not None else None,
-                span=te.span,
-            )
-        if isinstance(te, TupleType):
-            return TupleType(elems=tuple(self.rewrite_type(e) for e in te.elems), span=te.span)
-        return te
-
-    def _rewrite_param(self, p: Param) -> Param:
-        return Param(
-            mult=p.mult,
-            is_mut=p.is_mut,
-            name=p.name,
-            type_expr=self.rewrite_type(p.type_expr),
-            span=p.span,
-            is_self=p.is_self,
-            by_ref=p.by_ref,
-            is_const_type=p.is_const_type,
-        )
-
-    def _collect_bind_names(self, bind: LetBind, out: Set[str]) -> None:
-        if isinstance(bind, IdentBind):
-            out.add(bind.name)
-        elif isinstance(bind, TupleBind):
-            for el in bind.elems:
-                self._collect_bind_names(el, out)
-
-    def _rewrite_pattern(self, pat: Pattern, bound_out: Set[str]) -> Pattern:
-        if isinstance(pat, CtorPat):
-            new_en = self._rename_type_name(pat.enum_name) if pat.enum_name is not None else None
-            return CtorPat(
-                enum_name=new_en,
-                ctor_name=pat.ctor_name,
-                args=tuple(self._rewrite_pattern(a, bound_out) for a in pat.args),
-                span=pat.span,
-            )
-        if isinstance(pat, TuplePat):
-            return TuplePat(
-                elems=tuple(self._rewrite_pattern(e, bound_out) for e in pat.elems),
-                span=pat.span,
-            )
-        if isinstance(pat, VarPat):
-            if not self._is_val_shadowed(pat.name) and pat.name in self.const_renames:
-                return VarPat(name=self.const_renames[pat.name], span=pat.span)
-            bound_out.add(pat.name)
-            return pat
-        return pat
-
-    def _rewrite_cond_inits(
-        self, inits: Tuple[CondInit, ...], scope_vars: Set[str]
-    ) -> Tuple[CondInit, ...]:
-        if not inits:
-            return ()
-        out: List[CondInit] = []
-        for ci in inits:
-            new_te = self.rewrite_type(ci.type_expr) if ci.type_expr is not None else None
-            new_init = self.rewrite_expr(ci.init)
-            if ci.kind == "decl":
-                scope_vars.add(ci.name)
-            out.append(
-                CondInit(
-                    kind=ci.kind,
-                    name=ci.name,
-                    type_expr=new_te,
-                    init=new_init,
-                    span=ci.span,
-                )
-            )
-        return tuple(out)
-
-    def rewrite_block(self, block: Block) -> Block:
-        scope: Set[str] = set()
-        self._val_scopes.append(scope)
-        try:
-            new_stmts: List[Stmt] = []
-            for st in block.stmts:
-                new_st = self.rewrite_stmt(st, scope)
-                new_stmts.append(new_st)
-            new_tail = self.rewrite_expr(block.tail_expr) if block.tail_expr is not None else None
-            return Block(stmts=tuple(new_stmts), tail_expr=new_tail, span=block.span, label=block.label)
-        finally:
-            self._val_scopes.pop()
-
-    def rewrite_stmt(self, stmt: Stmt, cur_scope: Set[str]) -> Stmt:
-        if isinstance(stmt, LetStmt):
-            new_te = self.rewrite_type(stmt.type_expr) if stmt.type_expr is not None else None
-            new_init = self.rewrite_expr(stmt.init) if stmt.init is not None else None
-            self._collect_bind_names(stmt.bind, cur_scope)
-            return LetStmt(
-                attrs=stmt.attrs,
-                bind=stmt.bind,
-                type_expr=new_te,
-                init=new_init,
-                span=stmt.span,
-                is_const=stmt.is_const,
-                is_uninit=stmt.is_uninit,
-            )
-        if isinstance(stmt, BlockYieldStmt):
-            return BlockYieldStmt(
-                value=self.rewrite_expr(stmt.value) if stmt.value is not None else None,
-                span=stmt.span,
-                label=stmt.label,
-            )
-        if isinstance(stmt, AssignStmt):
-            return AssignStmt(
-                target=self.rewrite_expr(stmt.target),  # type: ignore[arg-type]
-                value=self.rewrite_expr(stmt.value),
-                span=stmt.span,
-                op=stmt.op,
-            )
-        if isinstance(stmt, WhileStmt):
-            wscope: Set[str] = set()
-            self._val_scopes.append(wscope)
-            try:
-                new_cis = self._rewrite_cond_inits(stmt.cond_inits, wscope)
-                new_cond = self.rewrite_expr(stmt.cond)
-                new_invs = tuple(self.rewrite_expr(inv) for inv in stmt.invariants)
-                new_dec = self.rewrite_expr(stmt.decreases) if stmt.decreases is not None else None
-                new_body = self.rewrite_block(stmt.body)
-            finally:
-                self._val_scopes.pop()
-            return WhileStmt(
-                cond=new_cond,
-                body=new_body,
-                span=stmt.span,
-                label=stmt.label,
-                cond_inits=new_cis,
-                is_bare_decl_cond=stmt.is_bare_decl_cond,
-                attrs=stmt.attrs,
-                invariants=new_invs,
-                decreases=new_dec,
-            )
-        if isinstance(stmt, ForStmt):
-            new_s = self.rewrite_expr(stmt.start)
-            new_e = self.rewrite_expr(stmt.end)
-            self._val_scopes.append({stmt.var})
-            try:
-                new_invs = tuple(self.rewrite_expr(inv) for inv in stmt.invariants)
-                new_dec = self.rewrite_expr(stmt.decreases) if stmt.decreases is not None else None
-                new_body = self.rewrite_block(stmt.body)
-            finally:
-                self._val_scopes.pop()
-            return ForStmt(
-                var=stmt.var,
-                start=new_s,
-                end=new_e,
-                body=new_body,
-                span=stmt.span,
-                label=stmt.label,
-                inclusive=stmt.inclusive,
-                attrs=stmt.attrs,
-                invariants=new_invs,
-                decreases=new_dec,
-            )
-        if isinstance(stmt, ForEachStmt):
-            new_it = self.rewrite_expr(stmt.iterable)
-            self._val_scopes.append({stmt.var})
-            try:
-                new_invs = tuple(self.rewrite_expr(inv) for inv in stmt.invariants)
-                new_body = self.rewrite_block(stmt.body)
-            finally:
-                self._val_scopes.pop()
-            return ForEachStmt(
-                var=stmt.var,
-                iterable=new_it,
-                body=new_body,
-                span=stmt.span,
-                label=stmt.label,
-                attrs=stmt.attrs,
-                invariants=new_invs,
-            )
-        if isinstance(stmt, ParForStmt):
-            new_s = self.rewrite_expr(stmt.start)
-            new_e = self.rewrite_expr(stmt.end)
-            new_gidx = self.rewrite_expr(stmt.gpu_index) if stmt.gpu_index is not None else None
-            new_tile = self.rewrite_expr(stmt.tile) if stmt.tile is not None else None
-            new_halo = self.rewrite_expr(stmt.halo) if stmt.halo is not None else None
-            new_thr = self.rewrite_expr(stmt.threads) if stmt.threads is not None else None
-            self._val_scopes.append({stmt.var})
-            try:
-                new_body = self.rewrite_block(stmt.body)
-            finally:
-                self._val_scopes.pop()
-            return ParForStmt(
-                var=stmt.var,
-                start=new_s,
-                end=new_e,
-                body=new_body,
-                span=stmt.span,
-                inclusive=stmt.inclusive,
-                attrs=stmt.attrs,
-                exec_space=stmt.exec_space,
-                gpu_index=new_gidx,
-                tile=new_tile,
-                halo=new_halo,
-                threads=new_thr,
-            )
-        if isinstance(stmt, ReturnStmt):
-            return ReturnStmt(
-                value=self.rewrite_expr(stmt.value) if stmt.value is not None else None,
-                span=stmt.span,
-            )
-        if isinstance(stmt, ExprStmt):
-            return ExprStmt(expr=self.rewrite_expr(stmt.expr), span=stmt.span)
-        return stmt
-
-    def rewrite_expr(self, expr: Expr) -> Expr:
-        if isinstance(expr, IdentExpr):
-            return IdentExpr(name=self._rename_val_ident(expr.name), span=expr.span)
-        if isinstance(expr, PathExpr):
-            return PathExpr(
-                qualifier=self._rename_type_name(expr.qualifier),
-                member=expr.member,
-                span=expr.span,
-                type_args=self._rename_type_args(expr.type_args),
-            )
-        if isinstance(expr, StructLitExpr):
-            return StructLitExpr(
-                name=self._rename_type_name(expr.name),
-                fields=tuple((fn, self.rewrite_expr(fe)) for fn, fe in expr.fields),
-                span=expr.span,
-                type_args=self._rename_type_args(expr.type_args),
-            )
-        if isinstance(expr, CallExpr):
-            return CallExpr(
-                callee=self.rewrite_expr(expr.callee),
-                args=tuple(self.rewrite_expr(a) for a in expr.args),
-                span=expr.span,
-                turbofish_args=self._rename_type_args(expr.turbofish_args),
-            )
-        if isinstance(expr, FieldExpr):
-            return FieldExpr(
-                target=self.rewrite_expr(expr.target),
-                field=expr.field,
-                span=expr.span,
-            )
-        if isinstance(expr, TupleIndexExpr):
-            return TupleIndexExpr(
-                target=self.rewrite_expr(expr.target),
-                index=expr.index,
-                span=expr.span,
-            )
-        if isinstance(expr, IndexExpr):
-            return IndexExpr(
-                target=self.rewrite_expr(expr.target),
-                index=self.rewrite_expr(expr.index),
-                span=expr.span,
-            )
-        if isinstance(expr, SubSliceExpr):
-            return SubSliceExpr(
-                target=self.rewrite_expr(expr.target),
-                start=self.rewrite_expr(expr.start),
-                end=self.rewrite_expr(expr.end),
-                is_mut=expr.is_mut,
-                span=expr.span,
-                inclusive=expr.inclusive,
-            )
-        if isinstance(expr, Block):
-            return self.rewrite_block(expr)
-        if isinstance(expr, ComptimeBlockExpr):
-            return ComptimeBlockExpr(body=self.rewrite_block(expr.body), span=expr.span)
-        if isinstance(expr, ComptimeIfExpr):
-            new_cond = self.rewrite_expr(expr.cond)
-            new_then = self.rewrite_block(expr.then_block)
-            new_else: Optional[Union[ComptimeIfExpr, Block]] = None
-            if isinstance(expr.else_branch, ComptimeIfExpr):
-                new_else = self.rewrite_expr(expr.else_branch)  # type: ignore[assignment]
-            elif isinstance(expr.else_branch, Block):
-                new_else = self.rewrite_block(expr.else_branch)
-            return ComptimeIfExpr(
-                cond=new_cond,
-                then_block=new_then,
-                else_branch=new_else,
-                span=expr.span,
-            )
-        if isinstance(expr, IfExpr):
-            iscope: Set[str] = set()
-            self._val_scopes.append(iscope)
-            try:
-                new_cis = self._rewrite_cond_inits(expr.cond_inits, iscope)
-                new_cond = self.rewrite_expr(expr.cond)
-                new_then = self.rewrite_block(expr.then_block)
-                new_else_i: Optional[Union[IfExpr, Block]] = None
-                if isinstance(expr.else_branch, IfExpr):
-                    new_else_i = self.rewrite_expr(expr.else_branch)  # type: ignore[assignment]
-                elif isinstance(expr.else_branch, Block):
-                    new_else_i = self.rewrite_block(expr.else_branch)
-            finally:
-                self._val_scopes.pop()
-            return IfExpr(
-                cond=new_cond,
-                then_block=new_then,
-                else_branch=new_else_i,
-                span=expr.span,
-                branch_hint=expr.branch_hint,
-                cond_inits=new_cis,
-                is_bare_decl_cond=expr.is_bare_decl_cond,
-            )
-        if isinstance(expr, MatchExpr):
-            new_scrut = self.rewrite_expr(expr.scrutinee)
-            new_arms: List[MatchArm] = []
-            for arm in expr.arms:
-                arm_bound: Set[str] = set()
-                new_pat = self._rewrite_pattern(arm.pattern, arm_bound)
-                self._val_scopes.append(arm_bound)
-                try:
-                    new_body = self.rewrite_expr(arm.body)
-                finally:
-                    self._val_scopes.pop()
-                new_arms.append(MatchArm(pattern=new_pat, body=new_body, span=arm.span))
-            return MatchExpr(scrutinee=new_scrut, arms=tuple(new_arms), span=expr.span)
-        if isinstance(expr, RegionExpr):
-            return RegionExpr(body=self.rewrite_block(expr.body), span=expr.span)
-        if isinstance(expr, RawBlockExpr):
-            return RawBlockExpr(body=self.rewrite_block(expr.body), span=expr.span)
-        if isinstance(expr, ParallelExpr):
-            return ParallelExpr(
-                left=self.rewrite_expr(expr.left),
-                right=self.rewrite_expr(expr.right),
-                shared=self.rewrite_expr(expr.shared),
-                span=expr.span,
-            )
-        if isinstance(expr, ParReduceExpr):
-            new_s = self.rewrite_expr(expr.start)
-            new_e = self.rewrite_expr(expr.end)
-            new_gidx = self.rewrite_expr(expr.gpu_index) if expr.gpu_index is not None else None
-            new_tile = self.rewrite_expr(expr.tile) if expr.tile is not None else None
-            new_halo = self.rewrite_expr(expr.halo) if expr.halo is not None else None
-            new_thr = self.rewrite_expr(expr.threads) if expr.threads is not None else None
-            self._val_scopes.append({expr.var})
-            try:
-                new_body = self.rewrite_block(expr.body)
-            finally:
-                self._val_scopes.pop()
-            return ParReduceExpr(
-                op=expr.op,
-                var=expr.var,
-                start=new_s,
-                end=new_e,
-                body=new_body,
-                span=expr.span,
-                inclusive=expr.inclusive,
-                exec_space=expr.exec_space,
-                gpu_index=new_gidx,
-                tile=new_tile,
-                halo=new_halo,
-                threads=new_thr,
-            )
-        if isinstance(expr, ClosureExpr):
-            new_params = tuple(
-                ClosureParam(
-                    name=p.name,
-                    type_expr=self.rewrite_type(p.type_expr) if p.type_expr is not None else None,
-                    span=p.span,
-                )
-                for p in expr.params
-            )
-            new_ret = self.rewrite_type(expr.return_type) if expr.return_type is not None else None
-            self._val_scopes.append({p.name for p in expr.params})
-            try:
-                new_body = self.rewrite_expr(expr.body)
-            finally:
-                self._val_scopes.pop()
-            return ClosureExpr(
-                params=new_params,
-                return_type=new_ret,
-                body=new_body,
-                span=expr.span,
-            )
-        if isinstance(expr, BinExpr):
-            return BinExpr(
-                op=expr.op,
-                left=self.rewrite_expr(expr.left),
-                right=self.rewrite_expr(expr.right),
-                span=expr.span,
-            )
-        if isinstance(expr, ChainedCmpExpr):
-            return ChainedCmpExpr(
-                operands=tuple(self.rewrite_expr(o) for o in expr.operands),
-                ops=expr.ops,
-                span=expr.span,
-            )
-        if isinstance(expr, TernaryExpr):
-            return TernaryExpr(
-                cond=self.rewrite_expr(expr.cond),
-                then_expr=self.rewrite_expr(expr.then_expr),
-                else_expr=self.rewrite_expr(expr.else_expr),
-                span=expr.span,
-            )
-        if isinstance(expr, UnaryExpr):
-            return UnaryExpr(op=expr.op, operand=self.rewrite_expr(expr.operand), span=expr.span)
-        if isinstance(expr, TryExpr):
-            return TryExpr(expr=self.rewrite_expr(expr.expr), span=expr.span)
-        if isinstance(expr, CastExpr):
-            return CastExpr(
-                expr=self.rewrite_expr(expr.expr),
-                target_type=self.rewrite_type(expr.target_type),
-                span=expr.span,
-            )
-        if isinstance(expr, SizeofExpr):
-            return SizeofExpr(target_type=self.rewrite_type(expr.target_type), span=expr.span)
-        if isinstance(expr, VarArrayNewExpr):
-            return VarArrayNewExpr(
-                elem_type=self.rewrite_type(expr.elem_type),
-                cap=self.rewrite_expr(expr.cap),
-                span=expr.span,
-            )
-        if isinstance(expr, VarArrayLitExpr):
-            return VarArrayLitExpr(
-                elem_type=self.rewrite_type(expr.elem_type),
-                elems=tuple(self.rewrite_expr(e) for e in expr.elems),
-                span=expr.span,
-            )
-        if isinstance(expr, ArrayRepeatExpr):
-            return ArrayRepeatExpr(
-                value=self.rewrite_expr(expr.value),
-                count=self._rename_dim(expr.count),
-                span=expr.span,
-            )
-        if isinstance(expr, ArrayLitExpr):
-            return ArrayLitExpr(elems=tuple(self.rewrite_expr(e) for e in expr.elems), span=expr.span)
-        if isinstance(expr, ArrayFillExpr):
-            return ArrayFillExpr(
-                prefix=tuple(self.rewrite_expr(e) for e in expr.prefix),
-                entries=tuple(
-                    ArrayInitEntry(
-                        start=self.rewrite_expr(ent.start),
-                        end=self.rewrite_expr(ent.end) if ent.end is not None else None,
-                        inclusive=ent.inclusive,
-                        value=self.rewrite_expr(ent.value),
-                        span=ent.span,
-                    )
-                    for ent in expr.entries
-                ),
-                fill=self.rewrite_expr(expr.fill) if expr.fill is not None else None,
-                span=expr.span,
-            )
-        if isinstance(expr, RangeExpr):
-            return RangeExpr(
-                start=self.rewrite_expr(expr.start),
-                end=self.rewrite_expr(expr.end),
-                span=expr.span,
-                inclusive=expr.inclusive,
-            )
-        if isinstance(expr, ChanNewExpr):
-            return ChanNewExpr(
-                elem_type=self.rewrite_type(expr.elem_type),
-                producers=self.rewrite_expr(expr.producers) if expr.producers is not None else None,
-                cap=self.rewrite_expr(expr.cap),
-                span=expr.span,
-            )
-        if isinstance(expr, TupleExpr):
-            return TupleExpr(elems=tuple(self.rewrite_expr(e) for e in expr.elems), span=expr.span)
-        return expr
-
-    def _rewrite_fn(self, fdef: FnDef, *, is_method: bool) -> FnDef:
-        new_gparams = self.rewrite_gparams(fdef.generic_params)
-        self._type_scopes.append({gp.name for gp in new_gparams})
-        try:
-            new_params = tuple(self._rewrite_param(p) for p in fdef.params)
-            new_ret = self.rewrite_type(fdef.return_type) if fdef.return_type is not None else None
-            self._val_scopes.append({p.name for p in new_params})
-            try:
-                new_reqs = tuple(self.rewrite_expr(r) for r in fdef.requires)
-                self._val_scopes[-1].add("result")
-                new_enss = tuple(self.rewrite_expr(e) for e in fdef.ensures)
-                new_body = self.rewrite_block(fdef.body)
-            finally:
-                self._val_scopes.pop()
-        finally:
-            self._type_scopes.pop()
-        new_name = fdef.name if is_method else self.fn_renames.get(fdef.name, fdef.name)
-        new_target = (
-            self.type_renames.get(fdef.impl_target, fdef.impl_target)
-            if fdef.impl_target is not None
-            else None
-        )
-        return FnDef(
-            attrs=fdef.attrs,
-            name=new_name,
-            params=new_params,
-            return_type=new_ret,
-            body=new_body,
-            span=fdef.span,
-            is_pub=fdef.is_pub,
-            extern_abi=fdef.extern_abi,
-            generic_params=new_gparams,
-            impl_target=new_target,
-            is_comptime=fdef.is_comptime,
-            requires=new_reqs,
-            ensures=new_enss,
-        )
-
-    def _rewrite_table_ref(self, tr: TableRef) -> TableRef:
-        return TableRef(
-            table=self.table_renames.get(tr.table, tr.table),
-            state=tr.state,
-            span=tr.span,
-        )
-
-    def _rewrite_col_def(self, c: TableColumnDef) -> TableColumnDef:
-        return TableColumnDef(
-            name=c.name,
-            type_expr=self.rewrite_type(c.type_expr),
-            span=c.span,
-            is_pub=c.is_pub,
-            attrs=c.attrs,
-            invariants=tuple(self.rewrite_expr(inv) for inv in c.invariants),
-        )
-
-    def rewrite_items(self, items: Sequence[TopItem]) -> Tuple[TopItem, ...]:
-        out: List[TopItem] = []
-        for item in items:
-            if isinstance(item, ComptimeIfTop):
-                out.append(
-                    ComptimeIfTop(
-                        cond=self.rewrite_expr(item.cond),
-                        then_items=self.rewrite_items(item.then_items),
-                        else_items=self.rewrite_items(item.else_items),
-                        span=item.span,
-                    )
-                )
-            elif isinstance(item, FnDef):
-                out.append(self._rewrite_fn(item, is_method=False))
-            elif isinstance(item, ImplBlock):
-                new_gparams = self.rewrite_gparams(item.generic_params)
-                self._type_scopes.append({gp.name for gp in new_gparams})
-                try:
-                    new_tname = self.type_renames.get(item.target_name, item.target_name)
-                    new_targs = self._rename_type_args(item.target_type_args)
-                    new_methods = tuple(self._rewrite_fn(m, is_method=True) for m in item.methods)
-                finally:
-                    self._type_scopes.pop()
-                out.append(
-                    ImplBlock(
-                        attrs=item.attrs,
-                        generic_params=new_gparams,
-                        target_name=new_tname,
-                        methods=new_methods,
-                        span=item.span,
-                        target_type_args=new_targs,
-                    )
-                )
-            elif isinstance(item, StructDef):
-                new_gparams = self.rewrite_gparams(item.generic_params)
-                self._type_scopes.append({gp.name for gp in new_gparams})
-                try:
-                    new_fields = tuple(
-                        Field(
-                            name=f.name,
-                            type_expr=self.rewrite_type(f.type_expr),
-                            span=f.span,
-                            is_pub=f.is_pub,
-                            is_const=f.is_const,
-                        )
-                        for f in item.fields
-                    )
-                finally:
-                    self._type_scopes.pop()
-                out.append(
-                    StructDef(
-                        attrs=item.attrs,
-                        name=self.type_renames.get(item.name, item.name),
-                        fields=new_fields,
-                        span=item.span,
-                        is_pub=item.is_pub,
-                        layout=item.layout,
-                        cimport_header=item.cimport_header,
-                        generic_params=new_gparams,
-                        is_linear=item.is_linear,
-                    )
-                )
-            elif isinstance(item, EnumDef):
-                new_ut = self.rewrite_type(item.underlying_type) if item.underlying_type is not None else None
-                new_vars = tuple(
-                    Variant(
-                        name=v.name,
-                        payload_types=tuple(self.rewrite_type(pt) for pt in v.payload_types),
-                        span=v.span,
-                        discriminant=self.rewrite_expr(v.discriminant) if v.discriminant is not None else None,
-                    )
-                    for v in item.variants
-                )
-                out.append(
-                    EnumDef(
-                        attrs=item.attrs,
-                        name=self.type_renames.get(item.name, item.name),
-                        variants=new_vars,
-                        span=item.span,
-                        is_pub=item.is_pub,
-                        underlying_type=new_ut,
-                    )
-                )
-            elif isinstance(item, FlagsDef):
-                new_ut = self.rewrite_type(item.underlying_type) if item.underlying_type is not None else None
-                new_mems = tuple(
-                    FlagMember(
-                        name=m.name,
-                        value=self.rewrite_expr(m.value) if m.value is not None else None,
-                        span=m.span,
-                    )
-                    for m in item.members
-                )
-                out.append(
-                    FlagsDef(
-                        attrs=item.attrs,
-                        name=self.type_renames.get(item.name, item.name),
-                        underlying_type=new_ut,
-                        members=new_mems,
-                        span=item.span,
-                        is_pub=item.is_pub,
-                    )
-                )
-            elif isinstance(item, OpaqueDef):
-                out.append(
-                    OpaqueDef(
-                        attrs=item.attrs,
-                        name=self.type_renames.get(item.name, item.name),
-                        span=item.span,
-                        is_pub=item.is_pub,
-                        cimport_header=item.cimport_header,
-                        cimport_is_ptr_typedef=item.cimport_is_ptr_typedef,
-                    )
-                )
-            elif isinstance(item, ContractDecl):
-                new_tps = self.rewrite_gparams(item.type_params)
-                self._type_scopes.append({gp.name for gp in new_tps})
-                try:
-                    new_cms = tuple(
-                        ContractMethod(
-                            name=cm.name,
-                            params=tuple(self._rewrite_param(p) for p in cm.params),
-                            return_type=(
-                                self.rewrite_type(cm.return_type) if cm.return_type is not None else None
-                            ),
-                            span=cm.span,
-                        )
-                        for cm in item.methods
-                    )
-                finally:
-                    self._type_scopes.pop()
-                out.append(
-                    ContractDecl(
-                        attrs=item.attrs,
-                        name=self.type_renames.get(item.name, item.name),
-                        type_params=new_tps,
-                        methods=new_cms,
-                        span=item.span,
-                        is_pub=item.is_pub,
-                    )
-                )
-            elif isinstance(item, ConstDef):
-                out.append(
-                    ConstDef(
-                        attrs=item.attrs,
-                        name=self.const_renames.get(item.name, item.name),
-                        type_expr=self.rewrite_type(item.type_expr) if item.type_expr is not None else None,
-                        init=self.rewrite_expr(item.init),
-                        span=item.span,
-                        is_pub=item.is_pub,
-                    )
-                )
-            elif isinstance(item, TableDef):
-                new_states = tuple(
-                    TableStateDef(
-                        name=st.name,
-                        columns=tuple(self._rewrite_col_def(c) for c in st.columns),
-                        span=st.span,
-                        attrs=st.attrs,
-                        invariants=tuple(self.rewrite_expr(inv) for inv in st.invariants),
-                    )
-                    for st in item.states
-                )
-                new_cols = tuple(self._rewrite_col_def(c) for c in item.columns)
-                new_cap = self.rewrite_expr(item.capacity) if item.capacity is not None else None
-                out.append(
-                    TableDef(
-                        attrs=item.attrs,
-                        name=self.table_renames.get(item.name, item.name),
-                        states=new_states,
-                        columns=new_cols,
-                        span=item.span,
-                        is_pub=item.is_pub,
-                        capacity=new_cap,
-                    )
-                )
-            elif isinstance(item, IncrementalViewDef):
-                vscope: Set[str] = set()
-                if item.source_alias:
-                    vscope.add(item.source_alias)
-                if item.join_alias:
-                    vscope.add(item.join_alias)
-                self._val_scopes.append(vscope)
-                try:
-                    out.append(
-                        IncrementalViewDef(
-                            attrs=item.attrs,
-                            name=self.table_renames.get(item.name, item.name),
-                            query_kind=item.query_kind,
-                            source=self._rewrite_table_ref(item.source),
-                            span=item.span,
-                            is_pub=item.is_pub,
-                            source_alias=item.source_alias,
-                            join_source=(
-                                self._rewrite_table_ref(item.join_source)
-                                if item.join_source is not None
-                                else None
-                            ),
-                            join_alias=item.join_alias,
-                            on_expr=self.rewrite_expr(item.on_expr) if item.on_expr is not None else None,
-                            fixpoint_op=item.fixpoint_op,
-                            via_source=(
-                                self._rewrite_table_ref(item.via_source)
-                                if item.via_source is not None
-                                else None
-                            ),
-                            where_expr=(
-                                self.rewrite_expr(item.where_expr) if item.where_expr is not None else None
-                            ),
-                            group_by_expr=(
-                                self.rewrite_expr(item.group_by_expr)
-                                if item.group_by_expr is not None
-                                else None
-                            ),
-                            select_expr=(
-                                self.rewrite_expr(item.select_expr) if item.select_expr is not None else None
-                            ),
-                            agg_op=item.agg_op,
-                            agg_expr=self.rewrite_expr(item.agg_expr) if item.agg_expr is not None else None,
-                        )
-                    )
-                finally:
-                    self._val_scopes.pop()
-            elif isinstance(item, PhaseDef):
-                new_params = tuple(self._rewrite_param(p) for p in item.params)
-                new_reads = tuple(
-                    ColumnRef(
-                        table=self.table_renames.get(r.table, r.table),
-                        state=r.state,
-                        column=r.column,
-                        span=r.span,
-                    )
-                    for r in item.reads
-                )
-                new_writes = tuple(
-                    ColumnRef(
-                        table=self.table_renames.get(w.table, w.table),
-                        state=w.state,
-                        column=w.column,
-                        span=w.span,
-                    )
-                    for w in item.writes
-                )
-                new_trans = tuple(
-                    PhaseTransition(
-                        table=self.table_renames.get(tr.table, tr.table),
-                        from_state=tr.from_state,
-                        to_state=tr.to_state,
-                        span=tr.span,
-                    )
-                    for tr in item.transitions
-                )
-                self._val_scopes.append({p.name for p in new_params})
-                try:
-                    new_body = self.rewrite_block(item.body)
-                finally:
-                    self._val_scopes.pop()
-                out.append(
-                    PhaseDef(
-                        attrs=item.attrs,
-                        name=self.table_renames.get(item.name, item.name),
-                        params=new_params,
-                        reads=new_reads,
-                        writes=new_writes,
-                        transitions=new_trans,
-                        body=new_body,
-                        span=item.span,
-                        is_pub=item.is_pub,
-                        exec_space=item.exec_space,
-                    )
-                )
-            else:
-                out.append(item)
-        return tuple(out)
-
-
-def _isolate_module_private_items(
-    items: Tuple[TopItem, ...],
-    mod_id: int,
-    def_file: str,
-    type_aliases: Tuple[Tuple[str, Any], ...] = (),
-) -> Tuple[Tuple[TopItem, ...], List[Tuple[str, str, str, str]], Tuple[Tuple[str, Any], ...]]:
-    """Mangle non-`pub` items in an imported module that opts into `pub` visibility."""
-
-    def _has_any_pub(seq: Sequence[TopItem]) -> bool:
-        if type_aliases:
-            return True
-        for it in seq:
-            if isinstance(it, ComptimeIfTop):
-                if _has_any_pub(it.then_items) or _has_any_pub(it.else_items):
-                    return True
-            elif isinstance(it, StructDef):
-                if it.is_pub or any(f.is_pub for f in it.fields):
-                    return True
-            elif isinstance(it, ImplBlock):
-                if any(m.is_pub for m in it.methods):
-                    return True
-            elif getattr(it, "is_pub", False):
-                return True
-        return False
-
-    if not _has_any_pub(items):
-        return items, [], type_aliases
-
-    prefix = f"zcm{mod_id}__"
-    type_renames: Dict[str, str] = {}
-    const_renames: Dict[str, str] = {}
-    fn_renames: Dict[str, str] = {}
-    table_renames: Dict[str, str] = {}
-    origins: List[Tuple[str, str, str, str]] = []
-    seen_origin: Set[Tuple[str, str]] = set()
-
-    def _record(orig: str, mangled: str, kind: str) -> None:
-        key = (orig, kind)
-        if key not in seen_origin:
-            seen_origin.add(key)
-            origins.append((orig, mangled, kind, def_file))
-
-    def _collect(seq: Sequence[TopItem]) -> None:
-        for it in seq:
-            if isinstance(it, ComptimeIfTop):
-                _collect(it.then_items)
-                _collect(it.else_items)
-                continue
-            if isinstance(it, ExternBlock):
-                continue
-            if isinstance(it, StructDef):
-                if not it.is_pub and it.cimport_header is None:
-                    m = f"{prefix}{it.name}"
-                    type_renames[it.name] = m
-                    _record(it.name, m, "struct")
-            elif isinstance(it, EnumDef):
-                if not it.is_pub:
-                    m = f"{prefix}{it.name}"
-                    type_renames[it.name] = m
-                    _record(it.name, m, "enum")
-            elif isinstance(it, FlagsDef):
-                if not it.is_pub:
-                    m = f"{prefix}{it.name}"
-                    type_renames[it.name] = m
-                    _record(it.name, m, "flags")
-            elif isinstance(it, OpaqueDef):
-                if not it.is_pub and it.cimport_header is None:
-                    m = f"{prefix}{it.name}"
-                    type_renames[it.name] = m
-                    _record(it.name, m, "opaque")
-            elif isinstance(it, ContractDecl):
-                if not it.is_pub:
-                    m = f"{prefix}{it.name}"
-                    type_renames[it.name] = m
-                    _record(it.name, m, "contract")
-            elif isinstance(it, ConstDef):
-                if not it.is_pub:
-                    m = f"{prefix}{it.name}"
-                    const_renames[it.name] = m
-                    _record(it.name, m, "constant")
-            elif isinstance(it, FnDef):
-                if not it.is_pub and it.extern_abi is None and it.name != "main":
-                    m = f"{prefix}{it.name}"
-                    fn_renames[it.name] = m
-                    _record(it.name, m, "function")
-            elif isinstance(it, TableDef):
-                if not it.is_pub:
-                    m = f"{prefix}{it.name}"
-                    table_renames[it.name] = m
-                    _record(it.name, m, "table")
-            elif isinstance(it, IncrementalViewDef):
-                if not it.is_pub:
-                    m = f"{prefix}{it.name}"
-                    table_renames[it.name] = m
-                    _record(it.name, m, "view")
-            elif isinstance(it, PhaseDef):
-                if not it.is_pub:
-                    m = f"{prefix}{it.name}"
-                    table_renames[it.name] = m
-                    _record(it.name, m, "phase")
-
-    _collect(items)
-    if not (type_renames or const_renames or fn_renames or table_renames):
-        return items, [], type_aliases
-
-    renamer = _ModuleSymbolRenamer(
-        type_renames=type_renames,
-        const_renames=const_renames,
-        fn_renames=fn_renames,
-        table_renames=table_renames,
-    )
-    rewritten_aliases = tuple(
-        (aname, renamer.rewrite_type(atarget)) for aname, atarget in type_aliases
-    )
-    return renamer.rewrite_items(items), origins, rewritten_aliases
-
-
 def expand_imports_cimports_and_comptime(
     prog: Program,
     filename: str = "<input>",
@@ -3328,14 +2169,10 @@ def expand_imports_cimports_and_comptime(
     cimport_cc: Optional[str] = None,
     cimport_defines: Sequence[str] = (),
     dep_tracker: Optional[Dict[str, List[Path]]] = None,
-    strict_syntax: bool = False,
 ) -> Tuple[Program, Tuple[Path, ...]]:
     """Expand `import`, `cimport`, `csource`, `link`, top-level `comptime if`, `comptime fn`, and `comptime { ... }`."""
-    stdlib_dir = Path(stdlib_dir)
-    csrc_dir = Path(csrc_dir)
     tgt = target if target is not None else resolve_target_info()
     evaluator = ComptimeEvaluator(tgt)
-    imported_type_aliases: Dict[str, Any] = {}
 
     merged: List[TopItem] = []
     loaded_zc: Set[Path] = set()
@@ -3348,8 +2185,6 @@ def expand_imports_cimports_and_comptime(
     csource_files: List[str] = list(prog.csource_files)
     seen_csources: Set[Path] = {Path(p).resolve() for p in csource_files}
     module_links: Dict[Path, List[str]] = {}
-    all_private_origins: List[Tuple[str, str, str, str]] = list(prog.private_symbol_origins)
-    next_mod_id = 1
 
     def _dedupe_links_last(libs: Sequence[str]) -> List[str]:
         seen: Set[str] = set()
@@ -3384,7 +2219,6 @@ def expand_imports_cimports_and_comptime(
         own_links: List[str],
         imported_links: List[str],
     ) -> None:
-        nonlocal next_mod_id
         # Pre-register any `comptime fn` in this item list so earlier `comptime if` / `const` can call them
         for it in items:
             if isinstance(it, FnDef) and it.is_comptime:
@@ -3426,29 +2260,13 @@ def expand_imports_cimports_and_comptime(
                         span=item.span,
                         exit_code=EXIT_CLI_IO,
                     ) from exc
-                if strict_syntax:
-                    from zclang.strict_syntax import check_strict_syntax
-
-                    strict_errs = check_strict_syntax(imp_src, filename=str(target_path))
-                    if strict_errs:
-                        diags = []
-                        for se in strict_errs:
-                            diags.extend(se.diagnostics)
-                        raise ZcError(diags)
                 imp_prog = parse_source(imp_src, filename=str(target_path))
-                imp_items, mod_origins, imp_aliases = _isolate_module_private_items(
-                    imp_prog.items, next_mod_id, str(target_path), imp_prog.type_aliases
-                )
-                imported_type_aliases.update(dict(imp_aliases))
-                if mod_origins:
-                    next_mod_id += 1
-                    all_private_origins.extend(mod_origins)
                 if dep_tracker is not None:
                     dep_tracker.setdefault("zc_files", []).append(target_path)
                 child_own: List[str] = list(imp_prog.link_libs)
                 child_imp: List[str] = []
                 zc_stack.append(target_path)
-                _process_items(imp_items, target_path.parent, child_own, child_imp)
+                _process_items(imp_prog.items, target_path.parent, child_own, child_imp)
                 zc_stack.pop()
                 loaded_zc.add(target_path)
                 child_links = _dedupe_links_last([*child_own, *child_imp])
@@ -3466,6 +2284,9 @@ def expand_imports_cimports_and_comptime(
                         span=item.span,
                         exit_code=EXIT_CLI_IO,
                     )
+                if dep_tracker is not None and item.span is not None:
+                    # C code can run on its own (constructors): `[caps]` needs to know who adds it.
+                    dep_tracker.setdefault("c_attach", []).append((item.span.file, "csource", item.path, item.span))
                 canon_cs = found_cs.resolve()
                 if canon_cs not in seen_csources:
                     seen_csources.add(canon_cs)
@@ -3473,6 +2294,9 @@ def expand_imports_cimports_and_comptime(
                 continue
 
             if isinstance(item, LinkDecl):
+                if dep_tracker is not None and item.span is not None:
+                    # C code can run on its own (constructors): `[caps]` needs to know who adds it.
+                    dep_tracker.setdefault("c_attach", []).append((item.span.file, "link", item.lib, item.span))
                 own_links.append(item.lib)
                 continue
 
@@ -3486,6 +2310,9 @@ def expand_imports_cimports_and_comptime(
                         span=item.span,
                         exit_code=EXIT_CLI_IO,
                     )
+                if dep_tracker is not None and item.span is not None:
+                    # C code can run on its own (constructors): `[caps]` needs to know who adds it.
+                    dep_tracker.setdefault("c_attach", []).append((item.span.file, "cimport", item.path, item.span))
                 hdr_path, inc_root = found_hdr
                 canon = hdr_path.resolve()
                 if canon in loaded_c_headers:
@@ -3531,10 +2358,9 @@ def expand_imports_cimports_and_comptime(
                     cv = evaluator.eval_expr(item.init)
                     cv = evaluator._coerce_for_type_expr(cv, item.type_expr, item.span)
                     evaluator.consts[item.name] = cv
-                except ZcError as exc:
-                    if any(d.kind in _COMPTIME_FATAL_KINDS for d in exc.diagnostics):
-                        raise
+                except ZcError:
                     # Will be lowered/validated in Pass 2 or typecheck
+                    pass
                 merged.append(item)
                 continue
 
@@ -3548,9 +2374,6 @@ def expand_imports_cimports_and_comptime(
         loaded_zc.add(root_key)
     link_libs = _dedupe_links_last([*root_own_links, *root_imported_links])
 
-    from zclang.desugar import desugar_program
-
-    merged = list(desugar_program(merged, imported_type_aliases))
     lowerer = _ComptimeLowerer(evaluator)
     lowered_prog = lowerer.lower_program(
         merged,
@@ -3558,9 +2381,10 @@ def expand_imports_cimports_and_comptime(
         tuple(cimport_headers),
         csource_files=tuple(csource_files),
         link_libs=tuple(link_libs),
-        private_symbol_origins=tuple(all_private_origins),
     )
-    return lowered_prog, tuple(cimport_header_dirs)
+    from zclang.tasks import lower_tasks
+
+    return lower_tasks(lowered_prog), tuple(cimport_header_dirs)
 
 
 __all__ = [

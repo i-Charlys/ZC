@@ -286,7 +286,6 @@ jobs:
             "$HOME/.elan/bin/elan" toolchain install leanprover/lean4:v4.36.0
           fi
           "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin/lean" --version
-          echo "$HOME/.elan/toolchains/leanprover--lean4---v4.36.0/bin" >> "$GITHUB_PATH"
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
 
       - name: Verify ALL standalone Lean 4.36.0 Core modules (-DwarningAsError=true, 0 sorry, axioms) & SHA-256 parity

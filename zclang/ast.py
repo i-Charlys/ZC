@@ -73,8 +73,6 @@ class Program(AstNode):
     cimport_headers: Tuple[str, ...] = ()
     csource_files: Tuple[str, ...] = ()
     link_libs: Tuple[str, ...] = ()
-    private_symbol_origins: Tuple[Tuple[str, str, str, str], ...] = ()
-    type_aliases: Tuple[Tuple[str, "TypeExpr"], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -133,7 +131,6 @@ class Field(AstNode):
     type_expr: TypeExpr
     span: SourceSpan
     is_pub: bool = False
-    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -228,7 +225,6 @@ class Param(AstNode):
     span: SourceSpan
     is_self: bool = False
     by_ref: bool = False
-    is_const_type: bool = False
 
 
 @dataclass(frozen=True)
@@ -254,20 +250,9 @@ class ExternBlock(TopItem):
 
 @dataclass(frozen=True)
 class ImportDecl(TopItem):
-    """Top-level module import declaration `import \"relative/path.zc\" [as alias]`."""
+    """Top-level module import declaration `import \"relative/path.zc\";`."""
 
     path: str
-    span: SourceSpan
-    alias: Optional[str] = None
-
-
-@dataclass(frozen=True)
-class TypeAliasDef(TopItem):
-    """Transparent type alias `[pub] type Name = Type` (resolved away before type checking)."""
-
-    name: str
-    target: TypeExpr
-    is_pub: bool
     span: SourceSpan
 
 
@@ -293,6 +278,17 @@ class LinkDecl(TopItem):
 
     lib: str
     span: SourceSpan
+
+
+@dataclass(frozen=True)
+class RefinementTypeDef(TopItem):
+    """`[pub] type Name = Base where pred`: `Base` values for which `pred(self)` holds."""
+
+    name: str
+    base: TypeExpr
+    pred: Expr
+    span: SourceSpan
+    is_pub: bool = False
 
 
 @dataclass(frozen=True)
@@ -345,7 +341,6 @@ class ImplBlock(TopItem):
     target_name: str
     methods: Tuple[FnDef, ...]
     span: SourceSpan
-    target_type_args: Tuple[Union[TypeExpr, int], ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -459,45 +454,6 @@ class PhaseTransition(AstNode):
 
 
 @dataclass(frozen=True)
-class SwarmInteractDef(TopItem):
-    """Active-pair interaction rule `[pub] swarm interact name(a: T1 >< b: T2) [-> Ret] { ... }`."""
-
-    attrs: Tuple[Attr, ...]
-    name: str
-    lhs: Param
-    rhs: Param
-    return_type: Optional[TypeExpr]
-    body: Block
-    span: SourceSpan
-    is_pub: bool = False
-
-    def to_fn_def(self) -> FnDef:
-        return FnDef(
-            attrs=self.attrs,
-            name=self.name,
-            generic_params=(),
-            params=(self.lhs, self.rhs),
-            return_type=self.return_type,
-            body=self.body,
-            span=self.span,
-            is_pub=self.is_pub,
-        )
-
-
-@dataclass(frozen=True)
-class SwarmWireDef(TopItem):
-    """Sovereign IPC wire contract `[pub] swarm wire name(payload: T, escrow: E, mode: "...")`."""
-
-    attrs: Tuple[Attr, ...]
-    name: str
-    payload_type: TypeExpr
-    escrow_type: TypeExpr
-    mode: str
-    span: SourceSpan
-    is_pub: bool = False
-
-
-@dataclass(frozen=True)
 class PhaseDef(TopItem):
     """Effect-declared phase `[pub] phase Name[(params)] [reads(...)] [writes(...)] [transitions(...)] [on space] { ... }`."""
 
@@ -511,6 +467,9 @@ class PhaseDef(TopItem):
     span: SourceSpan
     is_pub: bool = False
     exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpus" | "all"
+    every: Optional[Expr] = None  # `every N`: due when the instant % N == `after`
+    after: Optional[Expr] = None
+    optional: bool = False  # `run_phases_within` may skip it when time runs short
 
 
 # ---------------------------------------------------------------------------
@@ -533,7 +492,6 @@ class FixedArrayType(TypeExpr):
     elem: TypeExpr
     size: Union[int, str]
     span: SourceSpan
-    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -552,7 +510,6 @@ class VarArrayType(TypeExpr):
     elem: TypeExpr
     span: SourceSpan
     cap: Optional[Union[int, str]] = None
-    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -737,6 +694,8 @@ class WhileStmt(Stmt):
     attrs: Tuple[Attr, ...] = ()
     invariants: Tuple[Expr, ...] = ()
     decreases: Optional[Expr] = None
+    # `decreases(_)`: no measure, the program traps if the loop repeats a state.
+    repeat_guard: bool = False
 
 
 @dataclass(frozen=True)
@@ -779,12 +738,11 @@ class ParForStmt(Stmt):
     span: SourceSpan
     inclusive: bool = False
     attrs: Tuple[Attr, ...] = ()
-    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "swarm" | "gpu" | "gpu_idx" | "gpus" | "all"
+    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpu_idx" | "gpus" | "all"
     gpu_index: Optional[Expr] = None
     tile: Optional[Expr] = None
     halo: Optional[Expr] = None
     threads: Optional[Expr] = None
-    gravity: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
@@ -792,14 +750,6 @@ class ReturnStmt(Stmt):
     """`return [Expr];`."""
 
     value: Optional[Expr]
-    span: SourceSpan
-
-
-@dataclass(frozen=True)
-class DeferStmt(Stmt):
-    """`defer Stmt` / `defer { ... }` — runs at scope exit in LIFO order (lowered away by `desugar`)."""
-
-    body: Block
     span: SourceSpan
 
 
@@ -1005,12 +955,11 @@ class ParReduceExpr(Expr):
     body: Block
     span: SourceSpan
     inclusive: bool = False
-    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "swarm" | "gpu" | "gpu_idx" | "gpus" | "all"
+    exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpu_idx" | "gpus" | "all"
     gpu_index: Optional[Expr] = None
     tile: Optional[Expr] = None
     halo: Optional[Expr] = None
     threads: Optional[Expr] = None
-    gravity: Optional[Expr] = None
 
 
 @dataclass(frozen=True)
@@ -1226,7 +1175,6 @@ class PathExpr(Expr):
     qualifier: str
     member: str
     span: SourceSpan
-    type_args: Tuple[Union[TypeExpr, int], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -1299,8 +1247,6 @@ def is_lvalue(expr: Expr) -> bool:
 
 
 __all__ = [
-    "DeferStmt",
-    "TypeAliasDef",
     "SourceSpan",
     "AstNode",
     "TopItem",
@@ -1344,8 +1290,6 @@ __all__ = [
     "ColumnRef",
     "PhaseTransition",
     "PhaseDef",
-    "SwarmInteractDef",
-    "SwarmWireDef",
     "PrimType",
     "FixedArrayType",
     "NamedType",

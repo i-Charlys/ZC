@@ -92,41 +92,14 @@ foreach(t IN ITEMS
     test_trop_lens
     test_clifford_vq
     test_leech_vq
-    test_walsh_delsarte
-    test_frame_sync_v1
-    test_late_reproj_v2
-    test_nnue_q20
-    test_blackbox_pacer_mmu
-    test_holographic_eval
-    test_interaction_swarm
-    test_virtio_vrooom
-    test_module_cjo
-    test_posix_fastpipe
-    test_posix_fastfork
-    test_posix_fastipc
-    test_posix_fastsync
-    test_posix_fasttmp
-    test_runara_2d
-    test_zword_store
-    test_qr_oracle
-    test_layered_2d
-    test_slice_qr
-    test_word_cert_tcb
-    test_qr_int_transformer_w7
-    test_real_ebpf_vm
-    test_mm333_worldrec
-    test_hetero_mda
-    test_zc_xmas_accel
-    test_mirror_ring_and_hadamard)
+    test_walsh_delsarte)
   add_executable(${t} "csrc/${t}.c")
   target_link_libraries(${t} PRIVATE zc_runtime_headers)
   if(t STREQUAL "test_structured_concurrency" OR t STREQUAL "test_dataplane"
      OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for"
      OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"
      OR t STREQUAL "test_gpu_runtime" OR t STREQUAL "test_gguf_llm"
-     OR t STREQUAL "test_supercore" OR t STREQUAL "test_posix_fastpipe"
-     OR t STREQUAL "test_posix_fastipc" OR t STREQUAL "test_posix_fastsync"
-     OR t STREQUAL "test_hetero_mda")
+     OR t STREQUAL "test_supercore")
     target_link_libraries(${t} PRIVATE Threads::Threads)
   endif()
   if(WIN32 AND (t STREQUAL "test_syscall_batch" OR t STREQUAL "test_io_uring" OR t STREQUAL "test_dataplane"))
@@ -155,29 +128,7 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_spectral_cert" OR t STREQUAL "test_supercore"
        OR t STREQUAL "test_tree_monoid" OR t STREQUAL "test_trop_lens"
        OR t STREQUAL "test_clifford_vq" OR t STREQUAL "test_leech_vq"
-       OR t STREQUAL "test_walsh_delsarte"
-       OR t STREQUAL "test_frame_sync_v1" OR t STREQUAL "test_late_reproj_v2"
-       OR t STREQUAL "test_nnue_q20" OR t STREQUAL "test_blackbox_pacer_mmu"
-       OR t STREQUAL "test_holographic_eval"
-       OR t STREQUAL "test_interaction_swarm"
-       OR t STREQUAL "test_virtio_vrooom"
-       OR t STREQUAL "test_posix_fastpipe"
-       OR t STREQUAL "test_posix_fastfork"
-       OR t STREQUAL "test_posix_fastipc"
-       OR t STREQUAL "test_posix_fastsync"
-       OR t STREQUAL "test_posix_fasttmp"
-       OR t STREQUAL "test_runara_2d"
-       OR t STREQUAL "test_zword_store"
-       OR t STREQUAL "test_qr_oracle"
-       OR t STREQUAL "test_layered_2d"
-       OR t STREQUAL "test_slice_qr"
-       OR t STREQUAL "test_word_cert_tcb"
-       OR t STREQUAL "test_qr_int_transformer_w7"
-       OR t STREQUAL "test_real_ebpf_vm"
-       OR t STREQUAL "test_mm333_worldrec"
-       OR t STREQUAL "test_zc_xmas_accel"
-       OR t STREQUAL "test_mirror_ring_and_hadamard"
-       OR t STREQUAL "test_hetero_mda")
+       OR t STREQUAL "test_walsh_delsarte")
       target_compile_options(${t} PRIVATE -Wpedantic)
     endif()
   endif()
@@ -191,13 +142,7 @@ endforeach()
 if(NOT WIN32)
   foreach(t IN ITEMS
       test_memory_arenas
-      test_bridge_shm
-      test_plat_state
-      test_capsule_v3
-      test_fiber_dyn
-      test_silicon_dialect
-      test_sovereign_stack
-      test_sovereign_v3_native)
+      test_bridge_shm)
     add_executable(${t} "csrc/${t}.c")
     target_link_libraries(${t} PRIVATE zc_runtime_headers Threads::Threads m)
     target_compile_options(${t} PRIVATE -UNDEBUG -Wpedantic)

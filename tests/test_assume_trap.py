@@ -13,7 +13,7 @@ ZC_BIN = ROOT / "bin" / "zc"
 
 def _emit_c(src: pathlib.Path, out_c: pathlib.Path, *extra_flags: str) -> str:
     res = subprocess.run(
-        [sys.executable, "-B", str(ZC_BIN), str(src), "--emit-c", str(out_c), *extra_flags],
+        [sys.executable, str(ZC_BIN), str(src), "--emit-c", str(out_c), *extra_flags],
         cwd=str(ROOT),
         capture_output=True,
         text=True,
@@ -69,7 +69,7 @@ fn main() -> i64 {
 
         for flags in [("--contracts=debug",), ("--opt=O0",)]:
             res = subprocess.run(
-                [sys.executable, "-B", str(ZC_BIN), str(src), "--run", *flags],
+                [sys.executable, str(ZC_BIN), str(src), "--run", *flags],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,

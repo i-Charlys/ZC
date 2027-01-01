@@ -1,0 +1,67 @@
+// std/bytes.zc — a file as a slice, and byte search and compare 32 bytes per step.
+//
+// Kept apart from std/string: the self-hosted compiler builds std/string and
+// does not know the vector builtins yet.
+
+extern "C" {
+    fn zc_std_mmap_static(path: const *u8, path_len: i64, out_len: *i64, out_err: *i32) -> const *u8
+}
+
+// The whole file as a slice, readable from `par for`. It stays mapped until the
+// program ends, so it cannot dangle. Files of 4 GiB and more are refused (-27),
+// and another process truncating the file while it is read stops the program.
+pub fn bytes_map(path: const u8[]) -> const u8[] ! i32 {
+    len_buf := [0i64; 1]
+    err_buf := [0i32; 1]
+    p := zc_std_mmap_static(as_bytes_ptr(path), path.len, as_ptr(len_buf), as_ptr(err_buf))
+    if err_buf[0] != 0i32 => return Err(err_buf[0])
+    view: const u8[] := raw { raw_slice(p, len_buf[0]) }
+    Ok(view)
+}
+
+// Index of the first `needle`, or -1. 32 bytes per step.
+pub fn bytes_find(s: const u8[], needle: u8) -> i64 {
+    blocks := s.len / 32
+    pat := u8x32_splat(needle)
+    for b in 0..blocks {
+        hit := u8x32_movemask(u8x32_eq(u8x32_load(s, b * 32), pat))
+        if hit != 0u32 => return b * 32 + i64(u64_trailing_zeros(u64(hit)))
+    }
+    if blocks * 32 == s.len => return -1
+    if s.len >= 32 {
+        // the last 32 bytes again: everything before the tail was already searched
+        hit := u8x32_movemask(u8x32_eq(u8x32_load(s, s.len - 32), pat))
+        if hit != 0u32 => return s.len - 32 + i64(u64_trailing_zeros(u64(hit)))
+        return -1
+    }
+    for j in 0..s.len {
+        if s[j] == needle => return j
+    }
+    -1
+}
+
+// Index of the first byte where `a` and `b` differ; the shorter length if none does.
+pub fn bytes_mismatch(a: const u8[], b: const u8[]) -> i64 {
+    n := min(a.len, b.len)
+    blocks := n / 128
+    for k in 0..blocks {
+        i := k * 128
+        e0 := u8x32_eq(u8x32_load(a, i), u8x32_load(b, i))
+        e1 := u8x32_eq(u8x32_load(a, i + 32), u8x32_load(b, i + 32))
+        e2 := u8x32_eq(u8x32_load(a, i + 64), u8x32_load(b, i + 64))
+        e3 := u8x32_eq(u8x32_load(a, i + 96), u8x32_load(b, i + 96))
+        if u8x32_movemask(u8x32_and(u8x32_and(e0, e1), u8x32_and(e2, e3))) != 0xFFFF_FFFFu32 {
+            m0 := ~u8x32_movemask(e0)
+            if m0 != 0u32 => return i + i64(u64_trailing_zeros(u64(m0)))
+            m1 := ~u8x32_movemask(e1)
+            if m1 != 0u32 => return i + 32 + i64(u64_trailing_zeros(u64(m1)))
+            m2 := ~u8x32_movemask(e2)
+            if m2 != 0u32 => return i + 64 + i64(u64_trailing_zeros(u64(m2)))
+            return i + 96 + i64(u64_trailing_zeros(u64(~u8x32_movemask(e3))))
+        }
+    }
+    for j in blocks * 128..n {
+        if a[j] != b[j] => return j
+    }
+    n
+}

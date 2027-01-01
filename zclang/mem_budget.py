@@ -19,49 +19,20 @@ from typing import Any, Dict, List, Mapping, Optional, Sequence, Set, Tuple, Uni
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.ast import (
-    ArrayFillExpr,
-    ArrayLitExpr,
-    ArrayRepeatExpr,
-    AssignStmt,
-    BinExpr,
     Block,
-    BlockYieldStmt,
-    CallExpr,
-    CastExpr,
-    ChainedCmpExpr,
-    ClosureExpr,
-    DeferStmt,
     Expr,
-    ExprStmt,
-    FieldExpr,
     FnDef,
-    ForEachStmt,
     ForStmt,
-    GhostStmt,
     IdentBind,
     IfExpr,
     ImplBlock,
-    IndexExpr,
-    LetBind,
     LetStmt,
     MatchExpr,
     ParForStmt,
-    ParReduceExpr,
-    ParallelExpr,
     Program,
-    RangeExpr,
     RawBlockExpr,
     RegionExpr,
-    ReturnStmt,
     Stmt,
-    StructLitExpr,
-    SubSliceExpr,
-    TernaryExpr,
-    TryExpr,
-    TupleBind,
-    TupleExpr,
-    TupleIndexExpr,
-    UnaryExpr,
     WhileStmt,
 )
 from zclang.errors import EXIT_AARA, Diagnostic, SourceSpan, ZcError
@@ -69,15 +40,12 @@ from zclang.loop_fusion import LoopFusionReport
 from zclang.phase_scheduler import PhaseScheduleReport
 from zclang.storage_coloring import StorageClass, StorageColorReport
 from zclang.typesys import (
-    MAX_STATIC_BSS_BYTES,
     EnumTy,
     FixedArrayTy,
     StructTy,
     TupleTy,
     TypeCheckResult,
     c_size_estimate,
-    checked_static_byte_size,
-    format_byte_size,
 )
 
 
@@ -2160,6 +2128,23 @@ def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, S
     """Collect local variable names bound to `FixedArrayTy` per function."""
     result: Dict[str, Set[str]] = {}
 
+    def _walk_expr(fn_name: str, expr: Optional[Expr]) -> None:
+        if expr is None:
+            return
+        if isinstance(expr, Block):
+            for st in expr.stmts:
+                _walk_stmt(fn_name, st)
+            _walk_expr(fn_name, expr.tail_expr)
+        elif isinstance(expr, (RegionExpr, RawBlockExpr)):
+            _walk_expr(fn_name, expr.body)
+        elif isinstance(expr, IfExpr):
+            _walk_expr(fn_name, expr.then_block)
+            if expr.else_branch is not None:
+                _walk_expr(fn_name, expr.else_branch)
+        elif isinstance(expr, MatchExpr):
+            for arm in expr.arms:
+                _walk_expr(fn_name, arm.body)
+
     def _type_contains_fixed_array(ty: Optional[Type]) -> bool:
         if ty is None:
             return False
@@ -2171,119 +2156,15 @@ def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, S
             return any(_type_contains_fixed_array(f.ty) for f in tc.structs[ty.name].fields)
         return False
 
-    def _walk_bind(fn_name: str, bind: LetBind) -> None:
-        if isinstance(bind, IdentBind):
-            bty = tc.bind_types.get(id(bind))
-            if _type_contains_fixed_array(bty):
-                result.setdefault(fn_name, set()).add(bind.name)
-        elif isinstance(bind, TupleBind):
-            for el in bind.elems:
-                _walk_bind(fn_name, el)
-
-    def _walk_expr(fn_name: str, expr: Optional[Expr]) -> None:
-        if expr is None:
-            return
-        if isinstance(expr, Block):
-            for st in expr.stmts:
-                _walk_stmt(fn_name, st)
-            _walk_expr(fn_name, expr.tail_expr)
-        elif isinstance(expr, (RegionExpr, RawBlockExpr)):
-            _walk_expr(fn_name, expr.body)
-        elif isinstance(expr, IfExpr):
-            for ci in expr.cond_inits:
-                if ci.kind == "decl":
-                    bty = tc.bind_types.get(id(ci))
-                    if _type_contains_fixed_array(bty):
-                        result.setdefault(fn_name, set()).add(ci.name)
-                _walk_expr(fn_name, ci.init)
-            _walk_expr(fn_name, expr.cond)
-            _walk_expr(fn_name, expr.then_block)
-            if expr.else_branch is not None:
-                _walk_expr(fn_name, expr.else_branch)
-        elif isinstance(expr, MatchExpr):
-            _walk_expr(fn_name, expr.scrutinee)
-            for arm in expr.arms:
-                _walk_expr(fn_name, arm.body)
-        elif isinstance(expr, TernaryExpr):
-            _walk_expr(fn_name, expr.cond)
-            _walk_expr(fn_name, expr.then_expr)
-            _walk_expr(fn_name, expr.else_expr)
-        elif isinstance(expr, BinExpr):
-            _walk_expr(fn_name, expr.left)
-            _walk_expr(fn_name, expr.right)
-        elif isinstance(expr, ChainedCmpExpr):
-            for opnd in expr.operands:
-                _walk_expr(fn_name, opnd)
-        elif isinstance(expr, UnaryExpr):
-            _walk_expr(fn_name, expr.operand)
-        elif isinstance(expr, (CastExpr, TryExpr)):
-            _walk_expr(fn_name, expr.expr)
-        elif isinstance(expr, CallExpr):
-            _walk_expr(fn_name, expr.callee)
-            for a in expr.args:
-                _walk_expr(fn_name, a)
-        elif isinstance(expr, (FieldExpr, TupleIndexExpr)):
-            _walk_expr(fn_name, expr.target)
-        elif isinstance(expr, IndexExpr):
-            _walk_expr(fn_name, expr.target)
-            _walk_expr(fn_name, expr.index)
-        elif isinstance(expr, SubSliceExpr):
-            _walk_expr(fn_name, expr.target)
-            _walk_expr(fn_name, expr.start)
-            _walk_expr(fn_name, expr.end)
-        elif isinstance(expr, RangeExpr):
-            _walk_expr(fn_name, expr.start)
-            _walk_expr(fn_name, expr.end)
-        elif isinstance(expr, (TupleExpr, ArrayLitExpr)):
-            for el in expr.elems:
-                _walk_expr(fn_name, el)
-        elif isinstance(expr, StructLitExpr):
-            for _, fexpr in expr.fields:
-                _walk_expr(fn_name, fexpr)
-        elif isinstance(expr, ArrayRepeatExpr):
-            _walk_expr(fn_name, expr.value)
-        elif isinstance(expr, ArrayFillExpr):
-            _walk_expr(fn_name, expr.count)
-            _walk_expr(fn_name, expr.value)
-        elif isinstance(expr, ClosureExpr):
-            _walk_expr(fn_name, expr.body)
-        elif isinstance(expr, ParReduceExpr):
-            _walk_expr(fn_name, expr.start)
-            _walk_expr(fn_name, expr.end)
-            _walk_expr(fn_name, expr.body)
-        elif isinstance(expr, ParallelExpr):
-            _walk_expr(fn_name, expr.left)
-            _walk_expr(fn_name, expr.right)
-
     def _walk_stmt(fn_name: str, stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
-            _walk_bind(fn_name, stmt.bind)
+            if isinstance(stmt.bind, IdentBind):
+                bty = tc.bind_types.get(id(stmt.bind))
+                if _type_contains_fixed_array(bty):
+                    result.setdefault(fn_name, set()).add(stmt.bind.name)
             if stmt.init is not None:
                 _walk_expr(fn_name, stmt.init)
-        elif isinstance(stmt, ExprStmt):
-            _walk_expr(fn_name, stmt.expr)
-        elif isinstance(stmt, AssignStmt):
-            _walk_expr(fn_name, stmt.target)
-            _walk_expr(fn_name, stmt.value)
-        elif isinstance(stmt, (ReturnStmt, BlockYieldStmt)):
-            _walk_expr(fn_name, stmt.value)
-        elif isinstance(stmt, WhileStmt):
-            for ci in stmt.cond_inits:
-                if ci.kind == "decl":
-                    bty = tc.bind_types.get(id(ci))
-                    if _type_contains_fixed_array(bty):
-                        result.setdefault(fn_name, set()).add(ci.name)
-                _walk_expr(fn_name, ci.init)
-            _walk_expr(fn_name, stmt.cond)
-            _walk_expr(fn_name, stmt.body)
-        elif isinstance(stmt, (ForStmt, ParForStmt)):
-            _walk_expr(fn_name, stmt.start)
-            _walk_expr(fn_name, stmt.end)
-            _walk_expr(fn_name, stmt.body)
-        elif isinstance(stmt, ForEachStmt):
-            _walk_expr(fn_name, stmt.iterable)
-            _walk_expr(fn_name, stmt.body)
-        elif isinstance(stmt, (DeferStmt, GhostStmt)):
+        elif isinstance(stmt, (ForStmt, ParForStmt, WhileStmt)):
             _walk_expr(fn_name, stmt.body)
 
     for item in prog.items:
@@ -2336,13 +2217,13 @@ def analyze_program_mem_budget(
     for cname in sorted(tc.consts.keys()):
         cinfo = tc.consts[cname]
         if isinstance(cinfo.ty, (FixedArrayTy, StructTy, TupleTy, EnumTy)):
-            static_globals_bytes += max(0, checked_static_byte_size(cinfo.ty, tc.enums, tc.structs))
+            static_globals_bytes += max(0, c_size_estimate(cinfo.ty, tc.enums, tc.structs))
     for finfo in tc.fns.values():
         for ma in finfo.attrs:
             if ma.name in ("memo", "memo_ring") and ma.args and isinstance(ma.args[0].value, int):
                 cap_n = max(0, ma.args[0].value)
-                key_sz = max(1, checked_static_byte_size(finfo.params[0].ty, tc.enums, tc.structs)) if finfo.params else 8
-                val_sz = max(1, checked_static_byte_size(finfo.return_type, tc.enums, tc.structs))
+                key_sz = max(1, c_size_estimate(finfo.params[0].ty, tc.enums, tc.structs)) if finfo.params else 8
+                val_sz = max(1, c_size_estimate(finfo.return_type, tc.enums, tc.structs))
                 # Static `.bss` arrays: values + keys + validity bitmap (`uint8_t[cap_n]`)
                 static_globals_bytes += cap_n * (key_sz + val_sz + 1)
 
@@ -2379,7 +2260,7 @@ def analyze_program_mem_budget(
         tinfo = tc.tables[tname]
         for st in tinfo.states:
             for col in st.columns:
-                col_elem_sz = max(1, checked_static_byte_size(col.ty, tc.enums, tc.structs))
+                col_elem_sz = max(1, c_size_estimate(col.ty, tc.enums, tc.structs))
                 col_size = tinfo.capacity * col_elem_sz
                 col_align = (
                     64
@@ -2534,19 +2415,6 @@ def analyze_program_mem_budget(
             emitted_ram_bytes=report.emitted_ram_bytes,
             actual_emitted_bytes=report.actual_emitted_bytes,
             overlay_saved_bytes=report.overlay_saved_bytes,
-        )
-
-    if enforce and static_globals_bytes > MAX_STATIC_BSS_BYTES:
-        raise ZcError.single(
-            code="E5601",
-            message=(
-                f"static `.bss` globals require {static_globals_bytes} B ({format_byte_size(static_globals_bytes)}), "
-                f"exceeding the maximum static data limit of {MAX_STATIC_BSS_BYTES} B (256 MiB)"
-            ),
-            span=budget_span or prog.span,
-            exit_code=EXIT_AARA,
-            kind="static_bss_overflow",
-            facts={"size_bytes": static_globals_bytes, "limit_bytes": MAX_STATIC_BSS_BYTES},
         )
 
     if enforce and eff_budget is not None and not report.is_ok:
@@ -3015,219 +2883,4 @@ __all__ = [
     "TreeEvalSpec",
     "FourTierPlan",
     "plan_four_tier_tree_budget",
-    "AllocWitnessChain",
-    "find_shortest_alloc_witnesses",
-    "format_budget_audit_tsv",
-    "audit_program_zero_alloc_witnesses",
 ]
-
-
-# ---------------------------------------------------------------------------
-# Shortest-Hop Zero-Alloc Witness Chains (Blood `budget_audit.blood`)
-# ---------------------------------------------------------------------------
-
-
-@dataclass(frozen=True)
-class AllocWitnessChain:
-    """Shortest call chain connecting a zero-alloc budgeted entry to a heap allocator."""
-
-    entry_fn: str
-    path: Tuple[str, ...]
-    offending_cause: str
-
-    @property
-    def hops(self) -> int:
-        return max(0, len(self.path) - 1)
-
-    def format_chain(self) -> str:
-        return f"{' -> '.join(self.path)} ({self.offending_cause})"
-
-
-def find_shortest_alloc_witnesses(
-    call_graph: Mapping[str, Sequence[str]],
-    budgeted_entries: Sequence[str],
-    direct_allocators: Mapping[str, str],
-) -> Tuple[AllocWitnessChain, ...]:
-    """Deterministic BFS returning the shortest-hop witness chain per budgeted entry."""
-    from collections import deque
-
-    witnesses: List[AllocWitnessChain] = []
-    for entry in sorted(set(budgeted_entries)):
-        if entry in direct_allocators:
-            witnesses.append(
-                AllocWitnessChain(
-                    entry_fn=entry,
-                    path=(entry,),
-                    offending_cause=direct_allocators[entry],
-                )
-            )
-            continue
-        q: deque[Tuple[str, Tuple[str, ...]]] = deque([(entry, (entry,))])
-        seen: Set[str] = {entry}
-        found: Optional[AllocWitnessChain] = None
-        while q:
-            cur, cur_path = q.popleft()
-            for callee in sorted(set(call_graph.get(cur, ()))):
-                if callee in direct_allocators:
-                    found = AllocWitnessChain(
-                        entry_fn=entry,
-                        path=cur_path + (callee,),
-                        offending_cause=direct_allocators[callee],
-                    )
-                    break
-                if callee not in seen:
-                    seen.add(callee)
-                    q.append((callee, cur_path + (callee,)))
-            if found is not None:
-                break
-        if found is not None:
-            witnesses.append(found)
-    return tuple(witnesses)
-
-
-def format_budget_audit_tsv(witnesses: Sequence[AllocWitnessChain]) -> str:
-    """Format Blood `budget_audit.blood`-style TSV provenance report."""
-    lines = ["entry_fn\thops\tcause\twitness_chain"]
-    for w in witnesses:
-        lines.append(f"{w.entry_fn}\t{w.hops}\t{w.offending_cause}\t{w.format_chain()}")
-    return "\n".join(lines) + "\n"
-
-
-def _collect_zc_calls_in_expr(expr: Optional[Expr], callees: Set[str], alloc_hits: List[str], forbidden: Set[str]) -> None:
-    if expr is None:
-        return
-    if isinstance(expr, CallExpr):
-        cname = ""
-        if hasattr(expr.callee, "name") and isinstance(getattr(expr.callee, "name"), str):
-            cname = getattr(expr.callee, "name")
-        elif isinstance(expr.callee, FieldExpr):
-            cname = expr.callee.field
-        if cname:
-            callees.add(cname)
-            if cname in forbidden:
-                alloc_hits.append(f"call:{cname}")
-        _collect_zc_calls_in_expr(expr.callee, callees, alloc_hits, forbidden)
-        for a in expr.args:
-            _collect_zc_calls_in_expr(a, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, RawBlockExpr):
-        raw_txt = str(getattr(expr, "code", "") or getattr(expr, "body", "") or "")
-        for tok in ("malloc", "calloc", "realloc"):
-            if re.search(rf"\b{tok}\s*\(", raw_txt):
-                alloc_hits.append(f"raw:{tok}")
-        return
-    if isinstance(expr, Block):
-        _collect_zc_calls_in_block(expr, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, BinExpr):
-        _collect_zc_calls_in_expr(expr.left, callees, alloc_hits, forbidden)
-        _collect_zc_calls_in_expr(expr.right, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, UnaryExpr):
-        _collect_zc_calls_in_expr(expr.operand, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, CastExpr):
-        _collect_zc_calls_in_expr(expr.expr, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, TryExpr):
-        _collect_zc_calls_in_expr(expr.expr, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, IndexExpr):
-        _collect_zc_calls_in_expr(expr.target, callees, alloc_hits, forbidden)
-        _collect_zc_calls_in_expr(expr.index, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, FieldExpr):
-        _collect_zc_calls_in_expr(expr.target, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, IfExpr):
-        _collect_zc_calls_in_expr(expr.cond, callees, alloc_hits, forbidden)
-        _collect_zc_calls_in_expr(expr.then_block, callees, alloc_hits, forbidden)
-        if expr.else_branch is not None:
-            _collect_zc_calls_in_expr(expr.else_branch, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, TernaryExpr):
-        _collect_zc_calls_in_expr(expr.cond, callees, alloc_hits, forbidden)
-        _collect_zc_calls_in_expr(expr.then_expr, callees, alloc_hits, forbidden)
-        _collect_zc_calls_in_expr(expr.else_expr, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, (TupleExpr, ArrayLitExpr)):
-        for el in expr.elems:
-            _collect_zc_calls_in_expr(el, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, ArrayRepeatExpr):
-        _collect_zc_calls_in_expr(expr.value, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, StructLitExpr):
-        for _, fv in expr.fields:
-            _collect_zc_calls_in_expr(fv, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, ClosureExpr):
-        _collect_zc_calls_in_expr(expr.body, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, MatchExpr):
-        _collect_zc_calls_in_expr(expr.subject, callees, alloc_hits, forbidden)
-        for arm in expr.arms:
-            _collect_zc_calls_in_expr(getattr(arm, "guard", None), callees, alloc_hits, forbidden)
-            _collect_zc_calls_in_expr(getattr(arm, "body", None), callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, RegionExpr):
-        _collect_zc_calls_in_expr(expr.body, callees, alloc_hits, forbidden)
-        return
-    if isinstance(expr, ParReduceExpr):
-        _collect_zc_calls_in_expr(expr.body, callees, alloc_hits, forbidden)
-        return
-
-
-def _collect_zc_calls_in_block(blk: Block, callees: Set[str], alloc_hits: List[str], forbidden: Set[str]) -> None:
-    for st in blk.stmts:
-        if isinstance(st, LetStmt):
-            _collect_zc_calls_in_expr(st.init, callees, alloc_hits, forbidden)
-        elif isinstance(st, AssignStmt):
-            _collect_zc_calls_in_expr(st.target, callees, alloc_hits, forbidden)
-            _collect_zc_calls_in_expr(st.value, callees, alloc_hits, forbidden)
-        elif isinstance(st, ExprStmt):
-            _collect_zc_calls_in_expr(st.expr, callees, alloc_hits, forbidden)
-        elif isinstance(st, ReturnStmt):
-            _collect_zc_calls_in_expr(st.value, callees, alloc_hits, forbidden)
-        elif isinstance(st, BlockYieldStmt):
-            _collect_zc_calls_in_expr(st.value, callees, alloc_hits, forbidden)
-        elif isinstance(st, DeferStmt):
-            _collect_zc_calls_in_expr(st.body, callees, alloc_hits, forbidden)
-        elif isinstance(st, WhileStmt):
-            _collect_zc_calls_in_expr(st.cond, callees, alloc_hits, forbidden)
-            _collect_zc_calls_in_block(st.body, callees, alloc_hits, forbidden)
-        elif isinstance(st, (ForStmt, ForEachStmt, ParForStmt)):
-            _collect_zc_calls_in_block(st.body, callees, alloc_hits, forbidden)
-    tail = getattr(blk, "tail", None)
-    if tail is not None:
-        _collect_zc_calls_in_expr(tail, callees, alloc_hits, forbidden)
-
-
-def audit_program_zero_alloc_witnesses(
-    program: Program,
-    budgeted_fns: Sequence[str],
-    *,
-    forbidden_calls: Sequence[str] = ("malloc", "calloc", "realloc", "free", "alloc", "heap_alloc"),
-) -> Tuple[AllocWitnessChain, ...]:
-    """Build static ZC call graph and emit shortest-hop zero-alloc violation witnesses."""
-    forbidden = set(forbidden_calls)
-    call_graph: Dict[str, List[str]] = {}
-    direct_allocators: Dict[str, str] = {}
-
-    def _visit_fn(fn: FnDef) -> None:
-        callees: Set[str] = set()
-        alloc_hits: List[str] = []
-        if fn.body is not None:
-            _collect_zc_calls_in_block(fn.body, callees, alloc_hits, forbidden)
-        call_graph[fn.name] = sorted(callees)
-        if alloc_hits:
-            direct_allocators[fn.name] = alloc_hits[0]
-
-    for item in program.items:
-        if isinstance(item, FnDef):
-            _visit_fn(item)
-        elif isinstance(item, ImplBlock):
-            for m in item.methods:
-                _visit_fn(m)
-
-    return find_shortest_alloc_witnesses(call_graph, budgeted_fns, direct_allocators)

@@ -46,11 +46,6 @@ ZC_RD_MAX_DEPTH = 32
 ZC_IM_CELL_BYTES = 24
 ZCRUDP_PAGE_SIZE = 4096
 ZC_PP_MAX_SHARD_PAGES = 64
-ZC_CLOSURE_ENV_MAX = 512
-MAX_STATIC_OBJECT_BYTES: int = 256 * 1024 * 1024
-MAX_STATIC_BSS_BYTES: int = 256 * 1024 * 1024
-MAX_TOTAL_STATIC_BSS_BYTES: int = 512 * 1024 * 1024
-MAX_STACK_FRAME_BYTES: int = 4 * 1024 * 1024
 
 
 class Mult(str, Enum):
@@ -146,48 +141,35 @@ class StructTy(Type):
 
 @dataclass(frozen=True)
 class VarArrayTy(Type):
-    """`T[..]` variable-size O(1)-indexed array type."""
+    """`VarArray<T>` variable-size O(1)-indexed array type."""
 
     elem: Type
 
     def pretty(self) -> str:
-        return f"{self.elem.pretty()}[..]"
+        return f"VarArray<{self.elem.pretty()}>"
 
 
-@dataclass(frozen=True, init=False)
+@dataclass(frozen=True)
 class SliceTy(Type):
-    """Unboxed borrowed contiguous slice type `const T[]` or `T[]`."""
+    """Unboxed borrowed contiguous slice type `Slice<T>` or `MutSlice<T>`."""
 
     elem: Type
     is_mut: bool = False
 
-    def __init__(
-        self,
-        elem: Type,
-        is_mut: bool = False,
-        *,
-        mutable: Optional[bool] = None,
-    ) -> None:
-        object.__setattr__(self, "elem", elem)
-        object.__setattr__(self, "is_mut", bool(mutable) if mutable is not None else bool(is_mut))
-
-    @property
-    def mutable(self) -> bool:
-        return self.is_mut
-
     def pretty(self) -> str:
-        return f"{self.elem.pretty()}[]" if self.is_mut else f"const {self.elem.pretty()}[]"
+        prefix = "MutSlice" if self.is_mut else "Slice"
+        return f"{prefix}<{self.elem.pretty()}>"
 
 
 @dataclass(frozen=True)
 class FixedArrayTy(Type):
-    """Fixed-size static array type `T[N]`."""
+    """Fixed-size static array type `[T; N]`."""
 
     elem: Type
     size: int
 
     def pretty(self) -> str:
-        return f"{self.elem.pretty()}[{self.size}]"
+        return f"[{self.elem.pretty()}; {self.size}]"
 
 
 @dataclass(frozen=True)
@@ -202,30 +184,28 @@ class ChanTy(Type):
 
 @dataclass(frozen=True)
 class OptionTy(Type):
-    """`?T` built-in sum type (`Some(T)` | `none`)."""
+    """`Option<T>` built-in sum type (`Some(T)` | `None`)."""
 
     elem: Type
 
     def pretty(self) -> str:
-        if isinstance(self.elem, OptionTy):
-            return f"? {self.elem.pretty()}"
-        return f"?{self.elem.pretty()}"
+        return f"Option<{self.elem.pretty()}>"
 
 
 @dataclass(frozen=True)
 class ResultTy(Type):
-    """`T ! E` built-in zero-heap tagged result type (`Ok(T)` | `Err(E)`)."""
+    """`Result<T, E>` built-in zero-heap tagged result type (`Ok(T)` | `Err(E)`)."""
 
     ok: Type
     err: Type
 
     def pretty(self) -> str:
-        return f"{self.ok.pretty()} ! {self.err.pretty()}"
+        return f"Result<{self.ok.pretty()}, {self.err.pretty()}>"
 
 
 @dataclass(frozen=True)
 class PtrTy(Type):
-    """`*T` or `const *T` FFI/raw pointer type."""
+    """`ptr<T>` or `*T` / `const *T` FFI/raw pointer type."""
 
     elem: Type
     is_const: bool = False
@@ -233,7 +213,7 @@ class PtrTy(Type):
     def pretty(self) -> str:
         if self.is_const:
             return f"const *{self.elem.pretty()}"
-        return f"*{self.elem.pretty()}"
+        return f"ptr<{self.elem.pretty()}>"
 
 
 @dataclass(frozen=True)
@@ -390,8 +370,6 @@ I16_TY = PrimTy("i16")
 I32_TY = PrimTy("i32")
 I64_TY = PrimTy("i64")
 U64_TY = PrimTy("u64")
-ISIZE_TY = I64_TY
-USIZE_TY = U64_TY
 F32_TY = PrimTy("f32")
 F64_TY = PrimTy("f64")
 U8X16_TY = PrimTy("u8x16")
@@ -406,7 +384,6 @@ BOOL_TY = PrimTy("bool")
 UNIT_TY = PrimTy("unit")
 VOID_TY = PrimTy("void")
 CSTR_TY = PrimTy("cstr")
-DYN_TY = PrimTy("dyn")
 UNKNOWN_TY = UnknownTy()
 
 SIGNED_INT_TYPES: Tuple[PrimTy, ...] = (I8_TY, I16_TY, I32_TY, I64_TY)
@@ -557,7 +534,6 @@ class StructFieldInfo:
     is_pub: bool = False
     bit_offset: Optional[int] = None
     bit_width: Optional[int] = None
-    is_const: bool = False
 
 
 @dataclass(frozen=True)
@@ -577,7 +553,6 @@ class StructDefInfo:
     is_pub: bool = False
     cimport_header: Optional[str] = None
     is_linear: bool = False
-    flattened_opt_fields: Tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -618,8 +593,6 @@ class ConstDefInfo:
     attrs: Tuple[Attr, ...]
     ast_node: ConstDef
     is_pub: bool = False
-    const_bool: Optional[bool] = None
-    const_ctor: Optional[VarPatCtorInfo] = None
 
 
 @dataclass(frozen=True)
@@ -634,7 +607,6 @@ class ParamInfo:
     ast_node: Param
     is_self: bool = False
     by_ref: bool = False
-    is_const_type: bool = False
 
 
 @dataclass(frozen=True)
@@ -676,15 +648,12 @@ class FnTypeInfo:
 
 @dataclass(frozen=True)
 class VarPatCtorInfo:
-    """Disambiguation record for a `VarPat` or `IdentExpr`/`PathExpr` resolving to a 0-ary constructor or constant."""
+    """Disambiguation record for a `VarPat` or `IdentExpr`/`PathExpr` resolving to a 0-ary constructor."""
 
     enum_name: str
     ctor_name: str
     tag: int
     is_option: bool = False
-    is_const: bool = False
-    const_value: Optional[Union[int, bool]] = None
-    const_ty: Optional[Type] = None
 
 
 @dataclass(frozen=True)
@@ -748,6 +717,27 @@ class IncrementalViewInfo:
     is_pub: bool = False
 
 
+# A wave goes to several cores only if that can save at least this much: waking
+# sleeping workers costs some microseconds.
+PHASE_WAVE_MIN_GAIN_NS = 50_000
+
+
+@dataclass(frozen=True)
+class PhaseTraits:
+    """What a phase does beyond the columns it declares, through its calls too.
+
+    Two phases of a wave share no column, but they may still meet on a table's rows,
+    on an incremental view or in C code."""
+
+    structural: Tuple[str, ...] = ()  # tables whose rows or snapshot buffers it changes
+    touched: Tuple[str, ...] = ()  # every table it uses at all
+    written: Tuple[str, ...] = ()
+    views: Tuple[str, ...] = ()  # views it reads or syncs
+    extern: bool = False  # calls C
+    raw: bool = False
+    whole: Tuple[str, ...] = ()  # tables it reads by whole rows (`get`, snapshots...)
+
+
 @dataclass(frozen=True)
 class PhaseInfo:
     """Resolved `phase` declaration with expanded `(table, state, column)` footprints."""
@@ -760,6 +750,9 @@ class PhaseInfo:
     exec_space: str
     ast_node: PhaseDef
     is_pub: bool = False
+    every: int = 1  # rhythm: due when the instant of `run_phases_at` % every == after
+    after: int = 0
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -769,13 +762,26 @@ class ForEachInfo:
     table_name: str
     state_name: str
     is_instance: bool = False
+    upto_view: Optional[str] = None  # `for e in MinView.upto(limit)`
 
 
 @dataclass(frozen=True)
 class RunPhasesInfo:
-    """Resolved `run_phases(P1, P2, ...)` schedule invocation metadata."""
+    """Resolved `run_phases(...)`, its timed and budgeted forms, or `run_until_idle(...)`."""
 
     phase_names: Tuple[str, ...]
+    timed: bool = False  # the first argument is the instant
+    budgeted: bool = False  # then comes the time budget in nanoseconds
+    # One ordinary call per phase, in the order written.
+    calls: Tuple[Any, ...] = ()
+    # `run_until_idle` only: (table, state) each phase waits for, and which ones are walls.
+    until_idle: bool = False
+    waits: Tuple[Tuple[str, str], ...] = ()
+    walls: Tuple[bool, ...] = ()
+    # Wall-less rounds after which the scheduler traps.
+    bound: int = 0
+    # `#[task]` functions it drives, as (step, due, rearm, watch) calls, also in `calls`.
+    tasks: Tuple[Tuple[Any, Any, Any, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -832,15 +838,13 @@ class TypedProgram:
     phases: Dict[str, PhaseInfo] = field(default_factory=dict)
     for_each_info: Dict[int, ForEachInfo] = field(default_factory=dict)
     run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
+    # One function per phase, see `zclang.phase_cycle`.
+    phase_fns: Tuple[Any, ...] = ()
     table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
-    dyn_fast_int_call_ids: Set[int] = field(default_factory=set)
-    dyn_lattice_summary: Dict[str, int] = field(default_factory=dict)
-    silicon_ops: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    sovereign_fns: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    holographic_laws: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    swarm_rules: Dict[str, Dict[str, Any]] = field(default_factory=dict)
-    swarm_wires: Dict[str, Dict[str, Any]] = field(default_factory=dict)
+    # Columns each phase really reads (`reads(...)` may list more, `writes(...)` may hide some).
+    phase_used_reads: Dict[str, Set[Tuple[str, str, str]]] = field(default_factory=dict)
+    phase_traits: Dict[str, PhaseTraits] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -895,6 +899,14 @@ class TypeCheckResult:
     @property
     def ident_ctors(self) -> Dict[int, VarPatCtorInfo]:
         return self.typed_program.ident_ctors
+
+    @property
+    def phase_traits(self) -> Dict[str, PhaseTraits]:
+        return self.typed_program.phase_traits
+
+    @property
+    def phase_used_reads(self) -> Dict[str, Set[Tuple[str, str, str]]]:
+        return self.typed_program.phase_used_reads
 
     @property
     def call_targets(self) -> Dict[int, CallTargetInfo]:
@@ -969,14 +981,6 @@ class TypeCheckResult:
         return self.typed_program.run_phases_calls
 
     @property
-    def dyn_fast_int_call_ids(self) -> Set[int]:
-        return self.typed_program.dyn_fast_int_call_ids
-
-    @property
-    def dyn_lattice_summary(self) -> Dict[str, int]:
-        return self.typed_program.dyn_lattice_summary
-
-    @property
     def table_apply_calls(self) -> Dict[int, TableApplyInfo]:
         return self.typed_program.table_apply_calls
 
@@ -1035,7 +1039,6 @@ def is_scalar(ty: Type) -> bool:
             "unit",
             "void",
             "cstr",
-            "dyn",
         )
     if isinstance(ty, (PtrTy, FlagsTy, RowHandleTy)):
         return True
@@ -1321,103 +1324,6 @@ def soa_conflict_free_stride_bytes(raw_bytes: int, line_bytes: int = 128) -> int
     return odd_lines * line_bytes
 
 
-def option_niche_info(
-    ty: OptionTy,
-    enums: Optional[Mapping[str, EnumDefInfo]] = None,
-) -> Optional[Tuple[str, int, int, int, int, int]]:
-    """Return `(c_backing_ty, byte_size, align, none_val_int, remaining_niches, step_dir)`
-    when `OptionTy` has a lossless 1-byte niche encoding, or `None` otherwise.
-
-    Strictly conservative: never niche-packs raw `PtrTy` (C `*T` allows `Some(NULL)`),
-    never NaN-boxes `f32`/`f64` (preserves bit-exact NaN payloads and `-ffast-math` safety),
-    and never stores tags inside struct padding.
-    """
-    elem = ty.elem
-    if elem == BOOL_TY:
-        return ("uint8_t", 1, 1, 2, 253, 1)
-    if isinstance(elem, EnumTy) and enums is not None:
-        einfo = enums.get(elem.name)
-        if (
-            einfo is not None
-            and einfo.underlying_type == U8_TY
-            and not einfo.is_recursive
-            and len(einfo.variants) <= 255
-            and all((not v.payload_types) and 0 <= v.tag <= 254 for v in einfo.variants)
-        ):
-            max_tag = max((v.tag for v in einfo.variants), default=-1)
-            return ("uint8_t", 1, 1, 255, 254 - max_tag, -1)
-    if isinstance(elem, OptionTy):
-        inner = option_niche_info(elem, enums)
-        if inner is not None and inner[4] >= 1:
-            return (inner[0], inner[1], inner[2], inner[3] + inner[5], inner[4] - 1, inner[5])
-    return None
-
-
-def contains_vararray_type(
-    ty: Type,
-    enums: Optional[Mapping[str, EnumDefInfo]] = None,
-    structs: Optional[Mapping[str, StructDefInfo]] = None,
-    _seen: Optional[Set[str]] = None,
-) -> bool:
-    """Return True if `ty` directly or transitively contains a dynamic `VarArrayTy`."""
-    if isinstance(ty, VarArrayTy):
-        return True
-    if isinstance(ty, (OptionTy, FixedArrayTy)):
-        return contains_vararray_type(ty.elem, enums, structs, _seen)
-    if isinstance(ty, ResultTy):
-        return contains_vararray_type(ty.ok, enums, structs, _seen) or contains_vararray_type(
-            ty.err, enums, structs, _seen
-        )
-    if isinstance(ty, TupleTy):
-        return any(contains_vararray_type(e, enums, structs, _seen) for e in ty.elems)
-    seen = set(_seen) if _seen is not None else set()
-    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
-        key = f"S:{ty.name}"
-        if key in seen:
-            return False
-        seen.add(key)
-        return any(contains_vararray_type(f.ty, enums, structs, seen) for f in structs[ty.name].fields)
-    if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
-        key = f"E:{ty.name}"
-        if key in seen:
-            return False
-        seen.add(key)
-        return any(
-            contains_vararray_type(pt, enums, structs, seen)
-            for v in enums[ty.name].variants
-            for pt in v.payload_types
-        )
-    return False
-
-
-def struct_physical_members(
-    sinfo: StructDefInfo,
-    enums: Optional[Mapping[str, EnumDefInfo]] = None,
-    structs: Optional[Mapping[str, StructDefInfo]] = None,
-    _seen: Optional[Set[str]] = None,
-) -> List[Tuple[str, str, Type]]:
-    """Return physical C11 struct members as `(field_name, sub_kind, ty)`.
-
-    `sub_kind` is `""` for regular fields, or `"val"` / `"some"` for non-niche
-    `OptionTy` fields flattened into the parent struct to eliminate dead padding.
-    """
-    ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
-    if not sinfo.flattened_opt_fields:
-        return [(f.name, "", f.ty) for f in ordered]
-    flat_set = set(sinfo.flattened_opt_fields)
-    expanded: List[Tuple[int, int, str, str, Type]] = []
-    for f in sinfo.fields:
-        if f.name in flat_set and isinstance(f.ty, OptionTy):
-            expanded.append((f.index, 0, f.name, "val", f.ty.elem))
-            expanded.append((f.index, 1, f.name, "some", BOOL_TY))
-        else:
-            expanded.append((f.index, 0, f.name, "", f.ty))
-    expanded.sort(
-        key=lambda item: (-c_align_of(item[4], enums, structs, _seen), item[0], item[1])
-    )
-    return [(name, sub, mty) for _, _, name, sub, mty in expanded]
-
-
 def c_align_of(
     ty: Type,
     enums: Optional[Mapping[str, EnumDefInfo]] = None,
@@ -1433,7 +1339,7 @@ def c_align_of(
             return 32
         if ty.name in ("u8x16", "i32x4", "u32x4", "f32x4"):
             return 16
-        if ty.name in ("f64", "cstr", "dyn"):
+        if ty.name in ("f64", "cstr"):
             return 8
         if ty.name == "f32":
             return 4
@@ -1454,10 +1360,7 @@ def c_align_of(
             return 1
         return max(c_align_of(e, enums, structs, _seen) for e in ty.elems)
     if isinstance(ty, OptionTy):
-        niche = option_niche_info(ty, enums)
-        if niche is not None:
-            return niche[2]
-        return max(1, c_align_of(ty.elem, enums, structs, _seen))
+        return max(4, c_align_of(ty.elem, enums, structs, _seen))
     if isinstance(ty, ResultTy):
         return max(
             4,
@@ -1513,7 +1416,7 @@ def c_size_estimate(
             return 32
         if ty.name in ("u8x16", "i32x4", "u32x4", "f32x4"):
             return 16
-        if ty.name in ("f64", "cstr", "dyn"):
+        if ty.name in ("f64", "cstr"):
             return 8
         if ty.name == "f32":
             return 4
@@ -1560,13 +1463,11 @@ def c_size_estimate(
             offset = _align_up(offset, a) + s
         return _align_up(offset, max_align)
     if isinstance(ty, OptionTy):
-        niche = option_niche_info(ty, enums)
-        if niche is not None:
-            return niche[1]
         elem_align = c_align_of(ty.elem, enums, structs, _seen)
         elem_size = c_size_estimate(ty.elem, enums, structs, _seen)
-        max_align = max(1, elem_align)
-        return _align_up(elem_size + 1, max_align)
+        max_align = max(4, elem_align)
+        offset = _align_up(4, elem_align) + elem_size
+        return _align_up(offset, max_align)
     if isinstance(ty, ResultTy):
         ok_align = c_align_of(ty.ok, enums, structs, _seen)
         err_align = c_align_of(ty.err, enums, structs, _seen)
@@ -1586,12 +1487,12 @@ def c_size_estimate(
         if key in seen:
             return 0
         seen.add(key)
-        members = struct_physical_members(sinfo, enums, structs, seen)
+        ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
         offset = 0
         max_align = 1
-        for _, _, mty in members:
-            a = c_align_of(mty, enums, structs, seen)
-            s = c_size_estimate(mty, enums, structs, seen)
+        for f in ordered:
+            a = c_align_of(f.ty, enums, structs, seen)
+            s = c_size_estimate(f.ty, enums, structs, seen)
             max_align = max(max_align, a)
             offset = _align_up(offset, a) + s
         return _align_up(offset, max_align)
@@ -1626,247 +1527,6 @@ def c_size_estimate(
     return 8
 
 
-def _closure_field_layout(
-    ty: Type,
-    enums: Optional[Mapping[str, EnumDefInfo]],
-    structs: Optional[Mapping[str, StructDefInfo]],
-    fn_env_bytes: int,
-    _seen: Optional[Set[str]] = None,
-) -> Tuple[int, int]:
-    """Return conservative C11 `(size, align)` for a field stored inside `ZcCloEnv_k`."""
-    if isinstance(ty, FnTy):
-        env_sz = _align_up(max(1, fn_env_bytes), 16)
-        return (16 + env_sz, 16)
-    if isinstance(ty, VarArrayTy):
-        # Actual sizeof(ZcRtAnyArray) == 56 (align 8); 64 is conservative across ABIs.
-        return (64, 8)
-    if isinstance(ty, SliceTy):
-        # Covers dual-TBAA `{ const uint8_t *data; const T *typed; uint32_t len; }` (24 B).
-        return (24, 8)
-    if isinstance(ty, ChanTy):
-        return (64, 8)
-    if isinstance(ty, FixedArrayTy):
-        if (
-            isinstance(ty.elem, StructTy)
-            and structs is not None
-            and ty.elem.name in structs
-            and structs[ty.elem.name].layout == "soa"
-        ):
-            sinfo = structs[ty.elem.name]
-            total = 0
-            for f in sinfo.fields:
-                fsz, _fal = _closure_field_layout(f.ty, enums, structs, fn_env_bytes, _seen)
-                total += soa_conflict_free_stride_bytes(ty.size * max(1, fsz), 128)
-            return (max(1, total), 128)
-        elem_sz, elem_al = _closure_field_layout(ty.elem, enums, structs, fn_env_bytes, _seen)
-        elem_al = max(1, elem_al)
-        elem_sz = max(1, elem_sz)
-        return (_align_up(elem_sz, elem_al) * ty.size, elem_al)
-    if isinstance(ty, TupleTy):
-        if not ty.elems:
-            return (1, 1)
-        offset = 0
-        max_align = 1
-        for elem in ty.elems:
-            s, a = _closure_field_layout(elem, enums, structs, fn_env_bytes, _seen)
-            max_align = max(max_align, a)
-            offset = _align_up(offset, a) + s
-        return (max(1, _align_up(offset, max_align)), max_align)
-    if isinstance(ty, OptionTy):
-        elem_sz, elem_al = _closure_field_layout(ty.elem, enums, structs, fn_env_bytes, _seen)
-        max_align = max(4, elem_al)
-        offset = _align_up(4, elem_al) + elem_sz
-        return (_align_up(offset, max_align), max_align)
-    if isinstance(ty, ResultTy):
-        ok_sz, ok_al = _closure_field_layout(ty.ok, enums, structs, fn_env_bytes, _seen)
-        err_sz, err_al = _closure_field_layout(ty.err, enums, structs, fn_env_bytes, _seen)
-        p_al = max(ok_al, err_al)
-        p_sz = max(ok_sz, err_sz)
-        max_align = max(4, p_al)
-        offset = _align_up(4, p_al) + p_sz
-        return (_align_up(offset, max_align), max_align)
-    seen = set(_seen) if _seen is not None else set()
-    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
-        sinfo = structs[ty.name]
-        if sinfo.layout == "packed":
-            return (max(1, (sinfo.total_bits + 7) // 8), 1)
-        key = f"S:{ty.name}"
-        if key in seen:
-            return (1, 1)
-        seen.add(key)
-        ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
-        if not ordered:
-            return (1, 1)
-        offset = 0
-        max_align = 1
-        for f in ordered:
-            s, a = _closure_field_layout(f.ty, enums, structs, fn_env_bytes, seen)
-            max_align = max(max_align, a)
-            offset = _align_up(offset, a) + s
-        return (max(1, _align_up(offset, max_align)), max_align)
-    if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
-        einfo = enums[ty.name]
-        if einfo.underlying_type is not None:
-            return _closure_field_layout(einfo.underlying_type, enums, structs, fn_env_bytes, seen)
-        if einfo.is_recursive:
-            return (ZC_IM_CELL_BYTES, 8)
-        key = f"E:{ty.name}"
-        if key in seen:
-            return (ZC_IM_CELL_BYTES, 8)
-        seen.add(key)
-        max_payload = 0
-        max_align = 4
-        for v in einfo.variants:
-            p_off = 0
-            p_align = 1
-            for pt in v.payload_types:
-                s, a = _closure_field_layout(pt, enums, structs, fn_env_bytes, seen)
-                p_align = max(p_align, a)
-                p_off = _align_up(p_off, a) + s
-            p_total = _align_up(p_off, p_align)
-            max_align = max(max_align, p_align)
-            if p_total > max_payload:
-                max_payload = p_total
-        total = _align_up(4, max_align) + max_payload
-        return (_align_up(total, max_align), max_align)
-    sz = c_size_estimate(ty, enums, structs, _seen)
-    al = c_align_of(ty, enums, structs, _seen)
-    return (max(1, sz), max(1, al))
-
-
-def closure_env_size_estimate(
-    cap_types: Sequence[Type],
-    enums: Optional[Mapping[str, EnumDefInfo]] = None,
-    structs: Optional[Mapping[str, StructDefInfo]] = None,
-    *,
-    fn_env_bytes: int = 64,
-) -> int:
-    """Compute exact/conservative C11 `sizeof(ZcCloEnv_k)` for a closure's captured field types."""
-    if not cap_types:
-        return 1
-    offset = 0
-    max_align = 1
-    for cty in cap_types:
-        sz, al = _closure_field_layout(cty, enums, structs, fn_env_bytes)
-        max_align = max(max_align, al)
-        offset = _align_up(offset, al) + sz
-    return max(1, _align_up(offset, max_align))
-
-
-def checked_static_byte_size(
-    ty: Type,
-    enums: Optional[Mapping[str, EnumDefInfo]] = None,
-    structs: Optional[Mapping[str, StructDefInfo]] = None,
-    _seen: Optional[Set[str]] = None,
-) -> int:
-    """Exact arbitrary-precision byte size for static stack/BSS cap checks (treats `unit` array elems as 1 B)."""
-    if isinstance(ty, FixedArrayTy):
-        if (
-            isinstance(ty.elem, StructTy)
-            and structs is not None
-            and ty.elem.name in structs
-            and structs[ty.elem.name].layout == "soa"
-        ):
-            sinfo = structs[ty.elem.name]
-            total = 0
-            for f in sinfo.fields:
-                fsz = max(1, checked_static_byte_size(f.ty, enums, structs, _seen))
-                total += soa_conflict_free_stride_bytes(ty.size * fsz, 128)
-            return total
-        elem_align = max(1, c_align_of(ty.elem, enums, structs, _seen))
-        elem_size = max(1, checked_static_byte_size(ty.elem, enums, structs, _seen))
-        return _align_up(elem_size, elem_align) * ty.size
-    if isinstance(ty, TupleTy):
-        offset = 0
-        max_align = 1
-        for elem in ty.elems:
-            a = max(1, c_align_of(elem, enums, structs, _seen))
-            s = checked_static_byte_size(elem, enums, structs, _seen)
-            max_align = max(max_align, a)
-            offset = _align_up(offset, a) + s
-        return _align_up(offset, max_align)
-    if isinstance(ty, OptionTy):
-        elem_align = max(1, c_align_of(ty.elem, enums, structs, _seen))
-        elem_size = checked_static_byte_size(ty.elem, enums, structs, _seen)
-        max_align = max(4, elem_align)
-        offset = _align_up(4, elem_align) + elem_size
-        return _align_up(offset, max_align)
-    if isinstance(ty, ResultTy):
-        ok_align = max(1, c_align_of(ty.ok, enums, structs, _seen))
-        err_align = max(1, c_align_of(ty.err, enums, structs, _seen))
-        ok_size = checked_static_byte_size(ty.ok, enums, structs, _seen)
-        err_size = checked_static_byte_size(ty.err, enums, structs, _seen)
-        p_align = max(ok_align, err_align)
-        p_size = max(ok_size, err_size)
-        max_align = max(4, p_align)
-        offset = _align_up(4, p_align) + p_size
-        return _align_up(offset, max_align)
-    seen = set(_seen) if _seen is not None else set()
-    if isinstance(ty, StructTy) and structs is not None and ty.name in structs:
-        sinfo = structs[ty.name]
-        if sinfo.layout == "packed":
-            return max(1, (sinfo.total_bits + 7) // 8)
-        key = f"S:{ty.name}"
-        if key in seen:
-            return 0
-        seen.add(key)
-        ordered = sinfo.emitted_fields if sinfo.emitted_fields else sinfo.fields
-        offset = 0
-        max_align = 1
-        for f in ordered:
-            a = max(1, c_align_of(f.ty, enums, structs, seen))
-            s = checked_static_byte_size(f.ty, enums, structs, seen)
-            max_align = max(max_align, a)
-            offset = _align_up(offset, a) + s
-        return _align_up(offset, max_align)
-    if isinstance(ty, EnumTy) and enums is not None and ty.name in enums:
-        einfo = enums[ty.name]
-        if einfo.underlying_type is not None:
-            return checked_static_byte_size(einfo.underlying_type, enums, structs, _seen)
-        if einfo.is_recursive:
-            return ZC_IM_CELL_BYTES
-        key = f"E:{ty.name}"
-        if key in seen:
-            return ZC_IM_CELL_BYTES
-        seen.add(key)
-        max_payload_size = 0
-        max_align = 4
-        for v in einfo.variants:
-            p_off = 0
-            p_align = 1
-            for pt in v.payload_types:
-                a = max(1, c_align_of(pt, enums, structs, seen))
-                s = checked_static_byte_size(pt, enums, structs, seen)
-                p_align = max(p_align, a)
-                p_off = _align_up(p_off, a) + s
-            p_total = _align_up(p_off, p_align)
-            max_align = max(max_align, p_align)
-            if p_total > max_payload_size:
-                max_payload_size = p_total
-        total = _align_up(4, max_align) + max_payload_size
-        return _align_up(total, max_align)
-    return c_size_estimate(ty, enums, structs, _seen)
-
-
-def format_byte_size(n: int) -> str:
-    """Format an exact integer byte count into human-readable binary units without floats."""
-    units = (
-        (1 << 40, "TiB"),
-        (1 << 30, "GiB"),
-        (1 << 20, "MiB"),
-        (1 << 10, "KiB"),
-    )
-    for unit_bytes, label in units:
-        if n >= unit_bytes:
-            whole = n // unit_bytes
-            rem = n % unit_bytes
-            if rem == 0:
-                return f"{whole} {label}"
-            frac = (rem * 100) // unit_bytes
-            return f"{whole}.{frac:02d} {label}"
-    return f"{n} B"
-
-
 def resolve_type_expr(
     texpr: TypeExpr,
     enums: Mapping[str, object],
@@ -1879,10 +1539,6 @@ def resolve_type_expr(
 ) -> Type:
     """Resolve an AST `TypeExpr` into a semantic `Type`, raising `ZcError(E2001)` if unknown."""
     if isinstance(texpr, PrimType):
-        if texpr.name == "usize":
-            return U64_TY
-        if texpr.name == "isize":
-            return I64_TY
         if texpr.name == "void" and not allow_void:
             raise ZcError.single(
                 code="E2001",
@@ -2241,11 +1897,6 @@ __all__ = [
     "ZC_IM_CELL_BYTES",
     "ZCRUDP_PAGE_SIZE",
     "ZC_PP_MAX_SHARD_PAGES",
-    "ZC_CLOSURE_ENV_MAX",
-    "MAX_STATIC_OBJECT_BYTES",
-    "MAX_STATIC_BSS_BYTES",
-    "MAX_TOTAL_STATIC_BSS_BYTES",
-    "MAX_STACK_FRAME_BYTES",
     "Mult",
     "mult_from_qual",
     "Type",
@@ -2299,7 +1950,6 @@ __all__ = [
     "UNIT_TY",
     "VOID_TY",
     "CSTR_TY",
-    "DYN_TY",
     "UNKNOWN_TY",
     "SIGNED_INT_TYPES",
     "UNSIGNED_INT_TYPES",
@@ -2353,14 +2003,8 @@ __all__ = [
     "is_flat_value_enum",
     "contains_ptr_type",
     "contains_slice_type",
-    "contains_vararray_type",
-    "option_niche_info",
-    "struct_physical_members",
     "c_align_of",
     "c_size_estimate",
-    "closure_env_size_estimate",
-    "checked_static_byte_size",
-    "format_byte_size",
     "resolve_type_expr",
     "is_ffi_allowed_type",
     "is_exported_c_abi_type",

@@ -1003,7 +1003,7 @@ class _Fn:
     def slot(self, e: CIndex) -> str:
         """`a[i]` on a local array, which ZC bounds-checks."""
         i, it, lit = self.expr(e.index)
-        index = f"{lit}usize" if lit is not None and lit >= 0 else f"usize({i})"
+        index = f"usize({i})"
         return f"{_ident(e.base.name)}[{index}]"
 
     def declare_struct(self, st: CVarDecl, ty: Ty) -> None:
