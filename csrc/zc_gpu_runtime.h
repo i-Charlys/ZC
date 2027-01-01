@@ -43,8 +43,10 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <stdlib.h>
 #include <string.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#  include <intrin.h>
+#endif
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -1167,7 +1169,11 @@ static inline double zc_gpu_combine_f64(ZcGpuRedOp op, double a, double b) {
 
 static inline void zc_gpu_overflow_trap(void) {
     (void)fputs("zclang runtime trap: signed integer overflow in par reduce\n", stderr);
-    abort();
+#if defined(_MSC_VER) && !defined(__clang__)
+    __debugbreak();
+#else
+    __builtin_abort(); /* no <stdlib.h> in this header */
+#endif
 }
 
 static inline int64_t zc_gpu_combine_i64(ZcGpuRedOp op, int64_t a, int64_t b) {
