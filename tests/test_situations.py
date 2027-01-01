@@ -358,6 +358,51 @@ def test_rows_left_untouched_through_interruptions() -> None:
         assert c_code.count("zc_table_lazy_enter(&") == 2  # Tick and Regen
 
 
+# A phase loop that could both leave its rows untouched and read `e.kind` straight
+# from the column: it must do the first only, or it would read the rows of the
+# table at the positions of the situations. Another loop then reads what it wrote.
+UNTOUCHED_AND_COLUMNS = """
+import "std/io"
+
+table T [cap 4096] { state A { kind: u32, ready: u32 } }
+
+phase Tick reads(T.A.kind, T.A.ready) writes(T.A.ready) {
+    for e in T.A {
+        e.ready = (e.ready +% e.kind) % 11u32
+    }
+}
+
+fn total(w: &[u32; 16]) -> u64 {
+    acc: u64 := 0
+    for e in T.A { acc = acc *% 31 +% w[e.ready] as u64 +% e.kind as u64 }
+    acc
+}
+
+fn main() -> i64 {
+    // Many equal rows first, so that situation `n` is not row `n`.
+    for _i in 0..300 { _ := T.spawn_A(0u32, 0u32) }
+    for i in 0..3700 { _ := T.spawn_A(u32(i * 13 % 8), u32(i % 3)) }
+    w: [u32; 16] := [1u32; 16]
+    for i in 0..16 { w[i] = u32(i) }
+    for tick in 0..50 {
+        run_phases(Tick)
+        if tick % 7 == 0 { print_i64(c"total", i64(total(w) % 1000000)) }
+    }
+    0
+}
+"""
+
+
+def test_untouched_rows_are_not_read_as_columns() -> None:
+    with tempfile.TemporaryDirectory(prefix="zc_sit_") as d:
+        td = Path(d)
+        plain = _build_and_run(UNTOUCHED_AND_COLUMNS, td, "plain", no_situations=True, opt="O3")
+        lazy = _build_and_run(UNTOUCHED_AND_COLUMNS, td, "lazy", opt="O3")
+        c_code = (td / "lazy.c").read_text()
+        assert "zc_table_lazy_enter(&" in c_code
+        assert plain and plain == lazy, f"plain={plain!r} lazy={lazy!r}"
+
+
 def test_mixed_columns_views_and_changing_rows() -> None:
     _same_as_per_row(MIXED, 1)
 
