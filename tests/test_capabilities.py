@@ -54,6 +54,8 @@ REJECTED = {
     "#[caps()]\nfn f(g: fn(i64) -> i64) -> i64 { g(1) }": ("E5302", "cannot take a function value"),
     "#[caps()]\nfn f(h: Hook) -> i64 { h.run(1) }": ("E5302", "cannot take a function value"),
     "#[caps(disk)]\nfn f() -> i64 { 0 }": ("E5302", "unknown capability `disk`"),
+    "#[cap()]\nfn f() -> i64 { 0 }": ("E5302", "did you mean `#[caps]`"),
+    "#[determinstic]\nfn f() -> i64 { 0 }": ("E5302", "did you mean `#[deterministic]`"),
     # These three were accepted before: a direct C call, a `defer`, an index expression.
     "#[deterministic]\nfn f() -> u64 { my_c_thing() }": ("E5301", "my_c_thing"),
     "#[deterministic]\nfn f() -> u64 { i := 0u64\n defer { i = now_ns() }\n return i }": ("E5301", "now_ns"),

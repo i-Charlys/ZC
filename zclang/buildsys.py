@@ -2176,7 +2176,7 @@ def _failed_tests_file(manifest: ZcManifest) -> Path:
 
 def _read_failed_tests(manifest: ZcManifest) -> Set[str]:
     try:
-        return set(_failed_tests_file(manifest).read_text(encoding="utf-8").split())
+        return set(_failed_tests_file(manifest).read_text(encoding="utf-8").splitlines())  # paths may hold spaces
     except (OSError, UnicodeDecodeError):
         return set()
 
@@ -2213,6 +2213,7 @@ def test_project(
     strict_syntax_override: Optional[bool] = None,
     seeds: Sequence[int] = DEFAULT_TEST_SEEDS,
     only_failed: bool = False,
+    shard: Optional[Tuple[int, int]] = None,
     stream: TextIO = sys.stdout,
 ) -> Tuple[int, List[TestOutcome]]:
     """Discover and run all project tests (`tests/*.zc` and `src/*.zc` `fn test_*()`)."""
@@ -2255,6 +2256,9 @@ def test_project(
         else:
             print("no recorded failure among these tests, running all of them", file=stream)
 
+    if shard is not None:
+        index, count = shard
+        tests = tests[index - 1 :: count]  # discovery order is stable, so shards never overlap
     t_start = time.monotonic()
     print(f"running {len(tests)} test{'s' if len(tests) != 1 else ''}", file=stream)
     outcomes: List[TestOutcome] = []
@@ -2551,6 +2555,17 @@ def _parse_seed(text: str) -> int:
     return value
 
 
+def _parse_shard(text: str) -> Tuple[int, int]:
+    index_s, sep, count_s = text.partition("/")
+    try:
+        index, count = int(index_s), int(count_s) if sep else 0
+    except ValueError:
+        index = count = 0
+    if not 1 <= index <= count:
+        raise argparse.ArgumentTypeError("expected I/N with 1 <= I <= N, for example 2/4")
+    return index, count
+
+
 def _parse_seed_range(text: str) -> range:
     start_s, sep, count_s = text.rpartition(":")
     start = _parse_seed(start_s) if sep else 0
@@ -2568,6 +2583,9 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
     _add_common_build_flags(parser, allow_lib=False)
     parser.add_argument("--filter", default=None, help="Run only tests whose name contains this substring")
     parser.add_argument("--failed", action="store_true", help="Run only the tests that failed in an earlier run")
+    parser.add_argument(
+        "--shard", type=_parse_shard, default=None, metavar="I/N", help="Run part I of N, to split tests across machines"
+    )
     seed_group = parser.add_mutually_exclusive_group()
     seed_group.add_argument("--seed", type=_parse_seed, default=None, help="Run seeded tests with this one seed")
     seed_group.add_argument(
@@ -2590,6 +2608,7 @@ def cmd_test(argv: Sequence[str], *, prog: str = "zc") -> int:
             manifest,
             filter_substr=ns.filter,
             only_failed=ns.failed,
+            shard=ns.shard,
             opt_override=opt_override,
             debug_info=debug_info,
             debug_lines_override=ns.debug_lines,

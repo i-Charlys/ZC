@@ -38,7 +38,7 @@ def main() -> int:
         for old in tests.glob("*.zc"):
             old.unlink()
         (tests / "good.zc").write_text(GOOD, encoding="utf-8")
-        bad = tests / "bad.zc"
+        bad = tests / "bad one.zc"  # a space in the name must survive the record
         bad.write_text(BAD, encoding="utf-8")
 
         # Nothing recorded yet: everything runs.
@@ -49,7 +49,12 @@ def main() -> int:
         bad.write_text(FIXED, encoding="utf-8")
         check(zc(proj, "test", "--failed"), 0, "running 1 test\n", "test_b ... PASS")
         check(zc(proj, "test", "--failed"), 0, "no recorded failure", "test_a ... PASS", "test_c ... PASS")
-    print("OK rerun of failed tests")
+        # Two shards cover the three tests once each.
+        parts = [zc(proj, "test", "--shard", f"{i}/2").stdout for i in (1, 2)]
+        for name in ("test_a", "test_b", "test_c"):
+            assert sum(f"::{name} ... PASS" in p for p in parts) == 1, parts
+        check(zc(proj, "test", "--shard", "3/2"), 1, "expected I/N")
+    print("OK rerun of failed tests and shards")
     return 0
 
 

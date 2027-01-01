@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 from dataclasses import dataclass, fields, is_dataclass
+from difflib import get_close_matches
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
@@ -10312,6 +10313,18 @@ class TypeChecker:
             if not isinstance(item, FnDef):
                 continue
             for attr in item.attrs:
+                if attr.name not in ("caps", "deterministic"):
+                    # A misspelt restriction must not be silently ignored.
+                    close = get_close_matches(attr.name, ("caps", "deterministic"), n=1, cutoff=0.75)
+                    if close:
+                        self.errors.error(
+                            code="E5302",
+                            message=f"unknown attribute `#[{attr.name}]` on `{item.name}`; did you mean `#[{close[0]}]`?",
+                            span=attr.span,
+                            hint=f"write `#[{close[0]}]`, or remove the attribute",
+                            kind="unknown_capability",
+                            facts={"fn": item.name, "attribute": attr.name},
+                        )
                 if attr.name == "deterministic":
                     self._check_fn_caps(item, frozenset({"stdout"}), deterministic=True)
                 elif attr.name == "caps":
