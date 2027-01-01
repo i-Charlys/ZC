@@ -97,6 +97,14 @@ mesure. Sur la VM (x86 AVX-512, 4 cœurs), ms, même empreinte partout :
 | écrit simplement (un élément après l'autre) | 174 | 175 | 497 | 174 |
 | réécrit à la main (128 éléments de front) | 27 | 27 | 142 | 29 |
 
+Options sur la VM : C `gcc -O3 -march=native -fopenmp`, Rust `opt-level=3`,
+`target-cpu=native`, `codegen-units=1`, Go `go build` (`GOAMD64=v3` ne change
+rien ici), ZC `zc --march native` (gcc `-O3`). Sur le M1, `-mcpu=native`.
+
+Sans l'option pour le processeur, ZC passe de 174 à 520 ms (simple) et de 29 à
+235 ms (par voies), et le C écrit pareil fait les mêmes temps : c'est le réglage
+par défaut de gcc, qui vise tous les processeurs x86.
+
 - La réécriture donne 6 fois, dans les trois langages compilés par vecteurs. Le
   compilateur Go ne vectorise pas.
 - En ZC, la version réécrite restait sur un élément à la fois. Le compilateur
@@ -121,6 +129,11 @@ passes concordantes sauf mention, rustc 1.95.0, gcc 15.2.1, Go 1.27.5), ms :
   au moins aussi bien que ZC sur la carte.
 - Reste à prendre : que le compilateur fasse ce regroupement par voies depuis le
   code simple (120 ms vers 30). gcc et rustc ne le font pas sur ce programme.
+
+Sur un i7-12700K (autre fil, options natives) : ZC simple 38 ms, ZC par voies
+11, C par voies 10. Les versions C et Rust d'alors rendaient une mauvaise
+empreinte à 20 fils en parts égales (parts non multiples de la largeur des
+voies, corrigé depuis) ; cette ligne-là serait à remesurer.
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 

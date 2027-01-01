@@ -277,8 +277,9 @@ fn lanes(out: &mut [u32], a: &[u32], b: &[u32], k: u32) {
 }
 type F = fn(&mut [u32], &[u32], &[u32], u32);
 fn run(f: F, dynamic: bool, t: usize, out: &mut [u32], a: &[u32], b: &[u32], k: u32) {
-    // one packet per thread when static, many small ones taken on demand when dynamic
-    let size = if dynamic { PACKET } else { (N + t - 1) / t };
+    // one packet per thread when static, many small ones taken on demand when dynamic;
+    // a multiple of the lane width either way
+    let size = if dynamic { PACKET } else { ((N + t - 1) / t).next_multiple_of(128) };
     let parts: Vec<Mutex<&mut [u32]>> = out.chunks_mut(size).map(Mutex::new).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {
