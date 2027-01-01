@@ -11,6 +11,14 @@ Syntactic estimate (tree-sitter), not a proof. Needs `tree_sitter` and
   forever   `for (;;)`, `while (1)` -> service loop or exit by `break`
   data      the exit depends on memory or a call (lists, probing, polling)
             -> needs an invariant, a step budget or cycle detection
+
+A second line refines `variant` and `data`:
+  variant/ordered   the condition orders the moving variable against a bound,
+                    the shape `zc` accepts with no clause
+  variant/other     `x != 0`, `x`, ...: a measure must be found or written
+  data/guardable    changes only plain variables, no call, no inner `while`:
+                    the shape `decreases(_)` accepts
+  data/other        none of the above
 """
 
 from __future__ import annotations
@@ -110,6 +118,55 @@ def classify(loop: Node) -> str:
     return "data"
 
 
+def ordered(cond: Node, moving: dict[str, set[str]]) -> bool:
+    """A conjunct of `cond` bounds a variable on the side it moves towards."""
+    while cond.type == "parenthesized_expression":
+        cond = cond.named_children[0]
+    if cond.type != "binary_expression":
+        return False
+    op = text(cond.child_by_field_name("operator"))
+    left, right = cond.child_by_field_name("left"), cond.child_by_field_name("right")
+    if op == "&&":
+        return ordered(left, moving) or ordered(right, moving)
+    if op not in ("<", "<=", ">", ">="):
+        return False
+    up_left = "up" if op.startswith("<") else "down"
+    for side, want in ((left, up_left), (right, "down" if up_left == "up" else "up")):
+        kinds = moving.get(text(side)) if side.type == "identifier" else None
+        if kinds and (kinds == {want} or "halve" in kinds):
+            return True
+    return False
+
+
+def guardable(loop: Node) -> bool:
+    changed = False
+    for c in walk(loop):
+        if c.type in ("call_expression", "goto_statement", "gnu_asm_expression"):
+            return False
+        if c.type in ("while_statement", "do_statement") and c.id != loop.id:
+            return False
+        if c.type == "pointer_expression" and text(c).startswith("&"):
+            return False
+        if c.type in ("update_expression", "assignment_expression"):
+            target = c.child_by_field_name("argument" if c.type == "update_expression" else "left")
+            if target is None or target.type != "identifier":
+                return False
+            changed = True
+    return changed
+
+
+def refine(loop: Node, kind: str) -> str:
+    if kind == "data":
+        return "data/guardable" if guardable(loop) else "data/other"
+    if kind == "variant":
+        moving: dict[str, set[str]] = collections.defaultdict(set)
+        for field in ("body", "update", "condition"):
+            for name, ways in writes(loop.child_by_field_name(field)).items():
+                moving[name] |= ways
+        return "variant/ordered" if ordered(loop.child_by_field_name("condition"), moving) else "variant/other"
+    return kind
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("roots", nargs="+", type=Path)
@@ -117,6 +174,7 @@ def main() -> int:
     args = ap.parse_args()
     total: collections.Counter = collections.Counter()
     detail: collections.Counter = collections.Counter()
+    fine: collections.Counter = collections.Counter()
     examples: dict[str, list[str]] = collections.defaultdict(list)
     for root in args.roots:
         per: collections.Counter = collections.Counter()
@@ -129,6 +187,7 @@ def main() -> int:
                 if kind == "not a loop":
                     continue
                 per[kind] += 1
+                fine[refine(node, kind)] += 1
                 body = node.child_by_field_name("body")
                 if kind == "forever":
                     detail["forever: waits on I/O"] += bool(WAITS.search(node.text))
@@ -141,6 +200,7 @@ def main() -> int:
         total += per
     n = sum(total.values())
     print("total", n, "  ".join(f"{k}={total[k]} ({100 * total[k] // max(n, 1)}%)" for k in ("counted", "variant", "forever", "data")))
+    print(dict(sorted(fine.items())))
     print(dict(detail))
     for kind, lines in examples.items():
         print(f"--- {kind}", *lines, sep="\n")
