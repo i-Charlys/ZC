@@ -95,6 +95,39 @@ fn main() -> i64 {
                 )
 
 
+def test_i64_add_sub_boundaries() -> None:
+    """Both signs of the second operand, on both sides of the i64 limit, at run time."""
+    head = """
+fn add(a: i64, b: i64) -> i64 { a + b }
+fn sub(a: i64, b: i64) -> i64 { a - b }
+fn main() -> i64 {
+    big := 9223372036854775807
+    low := -9223372036854775807 - 1
+"""
+    fine = head + """
+    if add(big, 0) != big { return 1 }
+    if add(big - 1, 1) != big { return 2 }
+    if add(low + 1, -1) != low { return 3 }
+    if add(big, low) != -1 { return 4 }
+    if sub(low, 0) != low { return 5 }
+    if sub(low + 1, 1) != low { return 6 }
+    if sub(big - 1, -1) != big { return 7 }
+    if sub(-1, big) != low { return 8 }
+    0
+}
+"""
+    traps = ("add(big, 1)", "add(1, big)", "add(low, -1)", "sub(low, 1)", "sub(big, -1)", "sub(0, low)")
+    for cc in ("gcc", "clang"):
+        for opt in ("O0", "O3"):
+            res = _run_zc(fine, cc, opt)
+            assert res.returncode == 0, f"in-range i64 ops ({cc} -{opt}) rc={res.returncode}: {res.stderr}"
+            for call in traps:
+                res = _run_zc(head + f"    {call}\n}}\n", cc, opt)
+                assert res.returncode != 0 and "overflow" in res.stderr, (
+                    f"{call} ({cc} -{opt}) should trap (rc={res.returncode}): {res.stderr}"
+                )
+
+
 def test_wrapping_ops_wrap_cleanly() -> None:
     code = """
 fn main() -> i64 {
@@ -117,7 +150,7 @@ fn main() -> i64 {
 
 
 if __name__ == "__main__":
-    for fn in [test_signed_overflow_traps_across_cc_and_opt, test_wrapping_ops_wrap_cleanly]:
+    for fn in [test_signed_overflow_traps_across_cc_and_opt, test_i64_add_sub_boundaries, test_wrapping_ops_wrap_cleanly]:
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 2/2 PASSED")
+    print("ALL 3/3 PASSED")
