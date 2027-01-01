@@ -564,6 +564,7 @@ s := par(all) reduce(+) i in 0..n { a[i] * b[i] }     // deterministic associati
 ```
 
 - Adjacent `for`/`par for` loops over identical `[lo, hi)` ranges are fused automatically when legal, contracting dead temporaries into registers (`#[no_fuse]`, `--no-fusion`, `--dump-fusion`).
+- A `par for` (or `par reduce`) under 128 iterations stays on one thread unless an iteration can run a loop; then it splits from 2 iterations.
 
 ### `par reduce` Semantics Matrix
 
