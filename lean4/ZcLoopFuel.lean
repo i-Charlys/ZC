@@ -133,4 +133,7 @@ theorem run_gives_up_iff_diverges {N : Nat} (step : σ → Option σ) (code : σ
   · intro h hnone
     exact h ⟨N, hnone⟩
 
+#print axioms not_halts_of_repeat
+#print axioms run_gives_up_iff_diverges
+
 end ZcLoopFuel
