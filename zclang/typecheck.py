@@ -301,6 +301,12 @@ _SIMD_PURE_BUILTINS: Dict[str, Tuple[Tuple[Type, ...], Type]] = {
     "u8x32_shr4": ((U8X32_TY,), U8X32_TY),
     "u8x32_tbl": ((U8X16_TY, U8X32_TY), U8X32_TY),
     "u8x32_tbl32": ((U8X32_TY, U8X32_TY), U8X32_TY),
+    "u8x32_eq": ((U8X32_TY, U8X32_TY), U8X32_TY),
+    "u8x32_movemask": ((U8X32_TY,), U32_TY),
+    "u8x16_eq": ((U8X16_TY, U8X16_TY), U8X16_TY),
+    "u8x16_movemask": ((U8X16_TY,), U32_TY),
+    "u64_trailing_zeros": ((U64_TY,), U32_TY),
+    "u64_mul_hi": ((U64_TY, U64_TY), U64_TY),
     "f32x8_splat": ((F32_TY,), F32X8_TY),
     "f32x8_add": ((F32X8_TY, F32X8_TY), F32X8_TY),
     "f32x8_sub": ((F32X8_TY, F32X8_TY), F32X8_TY),
@@ -447,6 +453,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "raw_read",
         "raw_write",
         "ptr_add",
+        "raw_slice",
         "sizeof",
         "magic_div_u32_buf",
         "magic_mod_u32_buf",
@@ -4437,6 +4444,43 @@ class TypeChecker:
         )
         return self._record_expr(expr, expected)
 
+    def _check_raw_slice(self, expr: CallExpr, expected: Type) -> Type:
+        """`raw_slice(p, n)`: a `T[]` view of `n` elements at `p`, inside `raw { ... }`.
+
+        The caller vouches that the memory holds `n` aligned `T` for as long as the slice lives.
+        """
+        if self._raw_depth <= 0:
+            raise ZcError.single(
+                code="E2008",
+                message="`raw_slice(...)` is only allowed inside a `raw { ... }` block",
+                span=expr.span,
+                hint="wrap `raw_slice(...)` in `raw { ... }`",
+            )
+        if not isinstance(expected, SliceTy):
+            self._raise_type_mismatch(expected, SliceTy(U8_TY, is_mut=False), expr.span)
+        if len(expr.args) != 2:
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` expects 2 arguments (ptr, len), found {len(expr.args)}",
+                span=expr.span,
+            )
+        pty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+        if not isinstance(pty, PtrTy) or pty.elem not in (U8_TY, expected.elem):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` requires `*u8` or `*{expected.elem.pretty()}`, found `{pty.pretty()}`",
+                span=expr.args[0].span,
+            )
+        if pty.is_const and expected.is_mut:
+            raise ZcError.single(
+                code="E2001",
+                message="a read-only pointer only gives a `const` slice",
+                span=expr.args[0].span,
+            )
+        self._with_extern_arg(False, lambda: self._check_expr(expr.args[1], I64_TY))
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="raw_slice")
+        return self._record_expr(expr, expected)
+
     def _check_expr(self, expr: Expr, expected: Type) -> Type:
         if is_error_type(expected):
             if isinstance(expr, HoleExpr):
@@ -4833,6 +4877,9 @@ class TypeChecker:
                         kind="result_err", name="Err", enum_name="Result", tag=1
                     )
                 return self._record_expr(expr, expected)
+
+            if isinstance(expr.callee, IdentExpr) and expr.callee.name == "raw_slice" and self._lookup("raw_slice") is None:
+                return self._check_raw_slice(expr, expected)
 
             if isinstance(expr.callee, IdentExpr) and expr.callee.name == "select" and self._lookup("select") is None:
                 if len(expr.args) != 3:
@@ -7409,6 +7456,13 @@ class TypeChecker:
                     )
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="abs")
                 return self._record_expr(expr, rty)
+
+            if name == "raw_slice":
+                raise ZcError.single(
+                    code="E2001",
+                    message="`raw_slice` takes its element type from the destination: write `xs: T[] := raw { raw_slice(p, n) }`",
+                    span=expr.span,
+                )
 
             if name in ("raw_read", "raw_write", "ptr_add"):
                 if self._raw_depth <= 0:
