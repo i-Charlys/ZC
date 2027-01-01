@@ -22,6 +22,7 @@
  *   ZC_VK_SHARE=0..100  percent of the rows given to Vulkan (default 50), or
  *                       `vary`: another part at each loop, so that rows change sides
  *   ZC_VK_DEVICE=N      physical device number (default: best non-CPU, else first)
+ *   ZC_VK_THREADS=N     CPU threads for the rows and the copies (default: all cores)
  *   ZC_VK_TRACE=1       print on stderr which side ran which rows
  */
 #ifndef ZC_VK_RUNTIME_H
@@ -36,6 +37,10 @@
 #include <time.h>
 
 #include "zc_par_for.h"
+
+#if !defined(_WIN32)
+#include <unistd.h>
+#endif
 
 #define ZC_VK_MAX_ARGS 16
 #define ZC_VK_MAX_PUSH 32 /* 32-bit words, the minimum every device accepts */
@@ -53,7 +58,8 @@ typedef struct {
 typedef struct {
     uint64_t copy_in_ns;
     uint64_t trip_ns;   /* submit to finished, as the host clock sees it */
-    uint64_t device_ns; /* the shader alone, by the device clock; 0 if unknown */
+    uint64_t device_ns; /* the shader alone, by the device clock; 0 if unknown or not believable */
+    uint64_t elapsed_ns; /* submit to collect: never less than the shader time */
     uint64_t copy_out_ns;
 } ZcVkTimes;
 
@@ -110,6 +116,7 @@ static struct {
     VkPhysicalDeviceProperties props;
     VkQueryPool stamps; /* null when the queue has no timestamps */
     uint64_t launch_ns; /* last measured send + wake-up cost */
+    int clock_bad;      /* the device timestamps disagreed with the host clock */
     pthread_mutex_t lock; /* held from begin to end */
 } zc_vk = {.lock = PTHREAD_MUTEX_INITIALIZER};
 #endif
@@ -133,6 +140,40 @@ typedef struct ZcVkKernel_ {
 #endif
 } ZcVkKernel;
 
+/* `zc_par_for_range` runs on one thread when asked for 0, so the count is explicit. */
+static inline uint32_t zc_vk_threads(void) {
+    long n = 1;
+    const char *e = getenv("ZC_VK_THREADS");
+    if (e != NULL) {
+        n = strtol(e, NULL, 10);
+    } else {
+#ifdef _SC_NPROCESSORS_ONLN
+        n = sysconf(_SC_NPROCESSORS_ONLN);
+#else
+        n = ZC_PAR_MAX_THREADS;
+#endif
+    }
+    return n < 1 ? 1u : n > (long)ZC_PAR_MAX_THREADS ? ZC_PAR_MAX_THREADS : (uint32_t)n;
+}
+
+typedef struct {
+    uint8_t *dst;
+    const uint8_t *src;
+} ZcVkCopy;
+
+static inline void zc_vk_copy_part(int64_t lo, int64_t hi, uint32_t worker, void *ctx) {
+    (void)worker;
+    const ZcVkCopy *c = (const ZcVkCopy *)ctx;
+    memcpy(c->dst + lo, c->src + lo, (size_t)(hi - lo));
+}
+
+/* Copies are shared between the cores: reading device memory can be very slow
+ * per core (about 250 MB/s on an Apple M1). Small ones stay on this thread. */
+static inline void zc_vk_copy(void *dst, const void *src, uint64_t bytes) {
+    ZcVkCopy c = {(uint8_t *)dst, (const uint8_t *)src};
+    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_copy_part, &c);
+}
+
 static inline int zc_vk_trace(void) {
     const char *e = getenv("ZC_VK_TRACE");
     return e != NULL && e[0] == '1';
@@ -142,7 +183,7 @@ static inline void zc_vk_all_cpu(int64_t lo, int64_t hi, ZcParRangeFn fn, void *
     if (zc_vk_trace()) {
         fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)hi, why);
     }
-    zc_par_for_range(lo, hi, 1024, 0u, fn, ctx);
+    zc_par_for_range(lo, hi, 1024, zc_vk_threads(), fn, ctx);
 }
 
 #ifdef ZC_VK_AVAILABLE
@@ -423,7 +464,7 @@ static inline int zc_vk_submit_locked(ZcVkKernel *k, const ZcVkArg *args, const 
          * so that rows which store nothing keep their old value. */
         uint64_t from = (uint64_t)((int64_t)mid + a->min_off);
         uint64_t to = (uint64_t)((int64_t)hi + a->max_off);
-        memcpy((uint8_t *)k->map[i] + from * 4u, (const uint8_t *)a->data + from * 4u, (to - from) * 4u);
+        zc_vk_copy((uint8_t *)k->map[i] + from * 4u, (const uint8_t *)a->data + from * 4u, (to - from) * 4u);
     }
     job->sent_ns = zc_vk_now();
     job->times.copy_in_ns = job->sent_ns - t0;
@@ -576,16 +617,28 @@ static inline int zc_vk_end(ZcVkJob *job) {
     uint64_t t0 = zc_vk_now();
     job->times.trip_ns = waited ? t0 - job->sent_ns : 0;
     uint64_t stamp[2];
-    if (zc_vk.stamps != VK_NULL_HANDLE &&
+    if (!zc_vk.clock_bad && zc_vk.stamps != VK_NULL_HANDLE &&
         zc_p_vkGetQueryPoolResults(zc_vk.dev, zc_vk.stamps, 0, 2, sizeof(stamp), stamp, sizeof(stamp[0]),
                                    VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) {
         job->times.device_ns =
             (uint64_t)((double)(stamp[1] - stamp[0]) * (double)zc_vk.props.limits.timestampPeriod);
     }
+    /* Some drivers report device times that cannot be true (Honeykrisp in Mesa
+     * 25.1: 50 us for a 15 ms trip). When the host saw the end itself, the shader
+     * time must fill the trip up to the cost of sending and waking up. */
+    const uint64_t trip = job->times.trip_ns, dev = job->times.device_ns;
+    if (trip != 0 && dev != 0) {
+        const uint64_t slack = zc_vk.launch_ns * 4u > UINT64_C(1000000) ? zc_vk.launch_ns * 4u : UINT64_C(1000000);
+        if (dev > trip + slack || trip > dev + slack) {
+            zc_vk.clock_bad = 1;
+            job->times.device_ns = 0;
+        }
+    }
+    job->times.elapsed_ns = t0 - job->sent_ns;
     for (uint32_t i = 0; i < k->nargs; ++i) {
         if (job->args[i].written) {
-            memcpy((uint8_t *)job->args[i].data + job->lo * 4u, (const uint8_t *)k->map[i] + job->lo * 4u,
-                   (job->hi - job->lo) * 4u);
+            zc_vk_copy((uint8_t *)job->args[i].data + job->lo * 4u, (const uint8_t *)k->map[i] + job->lo * 4u,
+                       (job->hi - job->lo) * 4u);
         }
     }
     job->times.copy_out_ns = zc_vk_now() - t0;
@@ -644,7 +697,7 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
         return;
     }
     if (mid > lo) {
-        zc_par_for_range(lo, mid, 1024, 0u, cpu_fn, ctx);
+        zc_par_for_range(lo, mid, 1024, zc_vk_threads(), cpu_fn, ctx);
     }
     if (zc_vk_end(&job) != 0) {
         zc_vk_all_cpu(mid, hi, cpu_fn, ctx, "device lost");
@@ -654,9 +707,11 @@ static inline void zc_vk_for(ZcVkKernel *k, const ZcVkArg *args, const uint32_t 
 #ifdef ZC_VK_AVAILABLE
         fprintf(stderr, "zc-vk: cpu [%lld,%lld) vulkan [%lld,%lld) on %s", (long long)lo, (long long)mid,
                 (long long)mid, (long long)hi, zc_vk.props.deviceName);
-        fprintf(stderr, " (copy in %llu us, trip %llu us, shader %llu us, copy out %llu us)\n",
+        fprintf(stderr, " (copy in %llu us, trip %llu us, shader %llu us%s, copy out %llu us, %u threads)\n",
                 (unsigned long long)(job.times.copy_in_ns / 1000), (unsigned long long)(job.times.trip_ns / 1000),
-                (unsigned long long)(job.times.device_ns / 1000), (unsigned long long)(job.times.copy_out_ns / 1000));
+                (unsigned long long)(job.times.device_ns / 1000),
+                zc_vk.clock_bad ? " [device clock rejected]" : "",
+                (unsigned long long)(job.times.copy_out_ns / 1000), zc_vk_threads());
 #endif
     }
 }
@@ -718,11 +773,18 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
 #else
     /* Copies plus the cost of sending and waking up, never the time the shader ran:
      * `transfer_ns + compute_ns` counts it once. */
-    if (t->device_ns != 0 && t->trip_ns > t->device_ns) {
-        zc_vk.launch_ns = t->trip_ns - t->device_ns;
+    if (t->device_ns != 0) {
+        if (t->trip_ns > t->device_ns) {
+            zc_vk.launch_ns = t->trip_ns - t->device_ns;
+        }
+        *compute_ns = t->device_ns;
+    } else {
+        /* No device clock: the host clock, which is an upper bound when the
+         * device finished before anyone waited. */
+        uint64_t seen = t->trip_ns != 0 ? t->trip_ns : t->elapsed_ns;
+        *compute_ns = seen > zc_vk.launch_ns ? seen - zc_vk.launch_ns : seen;
     }
-    *transfer_ns = t->copy_in_ns + t->copy_out_ns + (t->device_ns != 0 ? zc_vk.launch_ns : 0);
-    *compute_ns = t->device_ns != 0 ? t->device_ns : t->trip_ns;
+    *transfer_ns = t->copy_in_ns + t->copy_out_ns + zc_vk.launch_ns;
     return true;
 #endif
 }
