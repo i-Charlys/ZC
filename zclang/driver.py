@@ -2130,6 +2130,46 @@ def plan_emit_lib_commands(
     }
 
 
+def _print_critical_path(
+    prog: Any,
+    tc: Any,
+    phase_rep: Optional[Any],
+    durations_path: Optional[str],
+    cores: int,
+    svg_path: Optional[str],
+    filename: str,
+) -> None:
+    from zclang import critical_path as cp
+    from zclang.phase_parallel import wave_may_share_cores
+
+    durations = None
+    if durations_path is not None:
+        try:
+            durations = cp.load_durations(Path(durations_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ZcError.single(code="E5404", message=f"cannot read durations `{durations_path}`: {exc}")
+    rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
+    if not rep_p.schedules:
+        print("Critical path: (no phases declared)")
+        return
+    for idx, plan in enumerate(rep_p.schedules, start=1):
+        subs = analyze_dbsp_views(prog, tc).subscribers if tc.incremental_views else {}
+        rep = cp.analyze(
+            cp.steps_of_schedule(plan, tc, durations),
+            cores,
+            measured=durations is not None,
+            may_share=lambda wave: wave_may_share_cores(
+                [plan.phase_order[i] for i in wave], tc.phase_traits, subs
+            ),
+        )
+        print(cp.format_report(rep))
+        if svg_path is not None:
+            out = Path(svg_path)
+            if len(rep_p.schedules) > 1:
+                out = out.with_name(f"{out.stem}_{idx}{out.suffix}")
+            out.write_text(cp.render_svg(rep, f"Critical path: {Path(filename).name}"), encoding="utf-8")
+
+
 def compile_source(
     source: str,
     *,
@@ -2172,6 +2212,11 @@ def compile_source(
     dump_phases: bool = False,
     dump_situations: bool = False,
     no_situations: bool = False,
+    phase_times: bool = False,
+    critical_path: bool = False,
+    durations_path: Optional[str] = None,
+    cores: int = 4,
+    critical_svg: Optional[str] = None,
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
@@ -2264,6 +2309,9 @@ def compile_source(
         rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
         print(rep_p.format_human())
 
+    if critical_path or critical_svg:
+        _print_critical_path(prog, tc, phase_rep, durations_path, cores, critical_svg, filename)
+
     if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations:
         return EXIT_OK, None, analysis_dict, warnings
 
@@ -2288,6 +2336,7 @@ def compile_source(
         gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
+        phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
         # The cache is static memory: `--tiny` and `--ram-budget` keep the plain loop.
         situations=not (no_situations or tiny or ram_budget is not None),
@@ -2824,6 +2873,31 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="no_situations",
         action="store_true",
         help="Compute every table row, never reuse the result of an identical one",
+    )
+    parser.add_argument(
+        "--phase-times",
+        dest="phase_times",
+        action="store_true",
+        help="Time every phase; the program writes the totals to $ZC_PHASE_TIMES (or stderr) on exit",
+    )
+    parser.add_argument(
+        "--critical-path",
+        dest="critical_path",
+        action="store_true",
+        help="Print the PERT table of each run_phases call: earliest/latest start, slack, longest chain",
+    )
+    parser.add_argument(
+        "--durations",
+        dest="durations",
+        default=None,
+        help="Phase durations for --critical-path (the file a --phase-times program wrote)",
+    )
+    parser.add_argument("--cores", dest="cores", type=int, default=4, help="Core count for --critical-path")
+    parser.add_argument(
+        "--critical-svg",
+        dest="critical_svg",
+        default=None,
+        help="Draw the critical path chart to this SVG file",
     )
     parser.add_argument(
         "--no-fusion",
@@ -5273,6 +5347,8 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         and not ns.dump_dbsp
         and not ns.dump_phases
         and not ns.dump_situations
+        and not ns.critical_path
+        and not ns.critical_svg
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
@@ -5369,6 +5445,11 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 dump_phases=ns.dump_phases,
                 dump_situations=ns.dump_situations,
                 no_situations=ns.no_situations,
+                phase_times=ns.phase_times,
+                critical_path=ns.critical_path,
+                durations_path=ns.durations,
+                cores=ns.cores,
+                critical_svg=ns.critical_svg,
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
