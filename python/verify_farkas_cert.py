@@ -129,15 +129,19 @@ def verify_cert_bundle(cert_dict):
 def _pivot(T, basis, p, q):
     """Exact rational Gauss-Jordan pivot on (p, q)."""
     piv = T[p][q]
-    row_p = [v / piv for v in T[p]]
+    row_p = [v / piv if v else v for v in T[p]]
     T[p] = row_p
+    # tableaux are sparse: only the columns the pivot row fills can change
+    filled = [(k, v) for k, v in enumerate(row_p) if v]
     for i in range(len(T)):
         if i == p:
             continue
         factor = T[i][q]
-        if factor != 0:
-            row_i = T[i]
-            T[i] = [row_i[k] - factor * row_p[k] for k in range(len(row_p))]
+        if factor:
+            row_i = list(T[i])
+            for k, v in filled:
+                row_i[k] -= factor * v
+            T[i] = row_i
     basis[p] = q
 
 
@@ -181,7 +185,29 @@ def _simplex_minimize(T, basis, n_active_cols, max_iter=50000):
     raise RuntimeError("Simplex iteration limit exceeded")
 
 
+_LP_MEMO = {}
+
+
+def _copy_lp(v):
+    if isinstance(v, list):
+        return list(v)
+    if isinstance(v, tuple):
+        return tuple(_copy_lp(x) for x in v)
+    return v
+
+
 def _solve_standard_lp(M, rhs, obj):
+    """`_solve_standard_lp_uncached`, remembered: the compiler asks the same LP several times."""
+    key = (tuple(map(tuple, M)), tuple(rhs), tuple(obj))
+    hit = _LP_MEMO.get(key)
+    if hit is None:
+        if len(_LP_MEMO) >= 4096:
+            _LP_MEMO.clear()
+        hit = _LP_MEMO[key] = _solve_standard_lp_uncached(M, rhs, obj)
+    return _copy_lp(hit)
+
+
+def _solve_standard_lp_uncached(M, rhs, obj):
     """
     Solve exact rational standard-form LP:
         min  obj^T y
