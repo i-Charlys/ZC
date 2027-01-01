@@ -1022,6 +1022,8 @@ class _C11Codegen:
         # Call-graph & whole-program unboxed-view / pure-leaf analysis
         self._fns_in_parallel: Set[str] = set()
         self._recursive_fns: Set[str] = set()
+        self._reentrant_fns: Set[str] = set()
+        self._in_closure_body = False
         self._first_class_fns: Set[str] = set()
         self._exported_fns: Set[str] = {
             finfo.name for finfo in tc.fns.values() if finfo.extern_abi == "C"
@@ -1139,10 +1141,11 @@ class _C11Codegen:
             and fn_name not in self._fns_in_parallel
             and fn_name not in self._recursive_fns
             and fn_name not in self._first_class_fns
+            and fn_name not in self._reentrant_fns
         )
 
     def _can_use_static_storage(self) -> bool:
-        if self._cur_fn is None:
+        if self._cur_fn is None or self._in_closure_body:
             return False
         if not self._fn_can_use_static_storage(self._cur_fn.name):
             return False
@@ -1337,6 +1340,66 @@ class _C11Codegen:
                     break
                 if cur not in visited:
                     visited.add(cur)
+                    work.extend(call_graph.get(cur, ()))
+
+        # A call through a value (closure, function pointer) can come back into its caller
+        # without a cycle in the call graph. A function that makes one, and that a closure
+        # or a function value can reach, keeps its buffers on the stack.
+        def _calls(node: Any) -> Iterator[CallExpr]:
+            if isinstance(node, (list, tuple)):
+                for item in node:
+                    yield from _calls(item)
+            elif is_dataclass(node) and not isinstance(node, type):
+                if isinstance(node, CallExpr):
+                    yield node
+                for f in fields(node):
+                    if f.name != "span":
+                        yield from _calls(getattr(node, f.name))
+
+        def _closures(node: Any) -> Iterator[ClosureExpr]:
+            if isinstance(node, (list, tuple)):
+                for item in node:
+                    yield from _closures(item)
+            elif is_dataclass(node) and not isinstance(node, type):
+                if isinstance(node, ClosureExpr):
+                    yield node
+                for f in fields(node):
+                    if f.name != "span":
+                        yield from _closures(getattr(node, f.name))
+
+        indirect: Set[str] = set()
+        called_back: Set[str] = set(first_class)
+        for item in self.prog.items:
+            if not isinstance(item, FnDef):
+                continue
+            for call in _calls(item.body):
+                ct = self.tc.call_targets.get(id(call))
+                if ct is not None and (
+                    ct.kind in ("closure", "local", "cfnptr")
+                    or (ct.kind == "extern" and any(isinstance(self.tc.expr_types.get(id(a)), FnTy) for a in call.args))
+                ):
+                    indirect.add(item.name)
+            for clo in _closures(item.body):
+                for call in _calls(clo.body):
+                    ct = self.tc.call_targets.get(id(call))
+                    if ct is not None and ct.kind == "fn":
+                        called_back.add(ct.name)
+        work = list(called_back)
+        while work:
+            for nxt in call_graph.get(work.pop(), ()):
+                if nxt not in called_back:
+                    called_back.add(nxt)
+                    work.append(nxt)
+        for fn_name in called_back:
+            seen: Set[str] = set()
+            work = [fn_name]
+            while work:
+                cur = work.pop()
+                if cur in indirect:
+                    self._reentrant_fns.add(fn_name)
+                    break
+                if cur not in seen:
+                    seen.add(cur)
                     work.extend(call_graph.get(cur, ()))
 
         # Pure leaf / env-free function analysis:
@@ -19056,6 +19119,8 @@ class _C11Codegen:
         )
 
         # Save enclosing state
+        saved_in_closure = self._in_closure_body
+        self._in_closure_body = True
         saved_scopes = self._scopes
         saved_stmts = self._stmts
         saved_indent = self._indent
@@ -19193,6 +19258,7 @@ class _C11Codegen:
         self._loop_frames = saved_loop_frames
         self._block_frames = saved_block_frames
         self._last_line_directive = saved_last_line_dir
+        self._in_closure_body = saved_in_closure
 
         clo_var = self._fresh_tmp("clo")
         self._emit_line(f"{clo_c_ty} {clo_var};")
