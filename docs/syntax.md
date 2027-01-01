@@ -628,6 +628,7 @@ pub phase Physics
 | `zc arxiv file.zc [--json]` | Deterministic zero-float Super-Analysis facts & constrained-grammar schema export |
 | `zc fix file.zc` (`--dry-run`) | Apply verified quick fixes |
 | `zc holes file.zc` / `zc synth file.zc [--apply]` | Inspect and synthesize typed program holes |
+| `zc ask file.zc <fn>` (`--list`, `--answers`, `--save`) | Questions that separate a function from the variants its contracts accept; answers become `test_*` asserts |
 | `zc bridge <input> [--mode ...] [--auto-plan]` | Verified C / Rust / ZC / Java / C# / Go / Python ABI bridge ([bridge.md](bridge.md)) |
 | `zc lift legacy.c -o out.zc --verify` | Deterministic zero-LLM C11-to-ZC lifter |
 | `zc selfhost [verify\|build\|version]` | Experimental Stage-1 native subset compiler ([../compiler_zc/README.md](../compiler_zc/README.md)) |
