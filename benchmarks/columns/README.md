@@ -23,6 +23,8 @@ Row creation is included (about 0.02 s in ZC).
 ZC tests the sums of a table loop once per packet of 4096 rows, then runs the
 packet with no check if no row can overflow. C written that way by hand does as
 well or a little better (0.62 and 0.59): the speed comes from the shape of the
-test, which ZC writes for you. This covers `+=` and `-=` on an `i32` or `i64`
-column by a constant, a value fixed for the loop or another column, in a loop with
-no inner loop and no impure call. Other checked operations keep their per-row test.
+test, which ZC writes for you. This covers `+=` and `-=` on an `i32` column by a
+constant, a value fixed for the loop or another column, in a loop with no inner
+loop and no impure call. Other checked operations keep their per-row test, and so
+do `i64` columns: plain x86-64 compares 64-bit values one at a time, and the first
+pass cost more than it saved (up to twice the time).

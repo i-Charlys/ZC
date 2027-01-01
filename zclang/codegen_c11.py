@@ -23602,6 +23602,9 @@ class _C11Codegen:
 
         An overflow check on each row keeps the C compiler from working on several
         rows at once; the same test made first on the whole packet does not.
+
+        Only `i32`: plain x86-64 has no 64-bit compare on several values, and on
+        an `i64` column the first pass cost more than the checks it removed.
         """
         if not self._columns_one_thread or self._cert_sink is not None or self._emit_gpu:
             return []
@@ -23611,12 +23614,12 @@ class _C11Codegen:
             if term.col not in stores or (stmt.var, term.col) not in self._direct_cols:
                 continue
             ty = columns[term.col].ty
-            if not isinstance(ty, PrimTy) or ty.name not in ("i32", "i64"):
+            if not isinstance(ty, PrimTy) or ty.name != "i32":
                 continue
             if self._is_proved_no_signed_overflow(term.op, term.stmt.target, term.stmt.value, ty):
                 continue
             if term.kind == "lit":
-                top = _INT_TYPE_BOUNDS[ty.name][1]
+                top = _INT_TYPE_BOUNDS["i32"][1]
                 if not -top <= term.operand <= top:
                     continue
             elif term.kind == "col":
@@ -23664,26 +23667,24 @@ class _C11Codegen:
             cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
             return f"zc_tbl_{tm}_load_col_{cid}({self._direct_cols[(stmt.var, col)]}, {at})"
 
-        for term, ty in sums:
-            bits = 32 if ty.name == "i32" else 64
-            c_ty, u_ty = f"int{bits}_t", f"uint{bits}_t"
+        for term, _ty in sums:
             if term.kind == "lit":
                 step = term.operand if term.op == "+" else -term.operand
-                limit = f"INT{bits}_{'MAX' if step >= 0 else 'MIN'}"
+                limit = f"INT32_{'MAX' if step >= 0 else 'MIN'}"
                 cmp_op = ">" if step >= 0 else "<"
                 back = "-" if step >= 0 else "+"
                 self._emit_line(
-                    f"{bad} |= (uint32_t)({load(term.col)} {cmp_op} {limit} {back} INT{bits}_C({abs(step)}));"
+                    f"{bad} |= (uint32_t)({load(term.col)} {cmp_op} {limit} {back} INT32_C({abs(step)}));"
                 )
                 continue
             other = load(term.operand) if term.kind == "col" else self._emit_expr(term.stmt.value)
             a, b, r = (self._fresh_tmp(n) for n in ("a", "b", "r"))
-            self._emit_line(f"{u_ty} {a} = ({u_ty}){load(term.col)};")
-            self._emit_line(f"{u_ty} {b} = ({u_ty})({c_ty}){other};")
-            self._emit_line(f"{u_ty} {r} = {a} {term.op} {b};")
+            self._emit_line(f"uint32_t {a} = (uint32_t){load(term.col)};")
+            self._emit_line(f"uint32_t {b} = (uint32_t)(int32_t){other};")
+            self._emit_line(f"uint32_t {r} = {a} {term.op} {b};")
             # Signed overflow: the sum's sign differs from what the operands allow.
             signs = f"({a} ^ {r}) & ({b} ^ {r})" if term.op == "+" else f"({a} ^ {b}) & ({a} ^ {r})"
-            self._emit_line(f"{bad} |= (uint32_t)(({signs}) >> {bits - 1});")
+            self._emit_line(f"{bad} |= ({signs}) >> 31;")
         self._indent -= 1
         self._emit_line("}")
         self._emit_line(f"if (ZC_RT_LIKELY({bad} == 0u)) {{")

@@ -124,7 +124,8 @@ def test_same_values_and_traps() -> None:
                     bad_text = str(bad_x) if bad_x != low else f"{low + 1} - 1"
                     source = TEMPLATE % {"n": N, "ty": ty, "body": body, "bad_row": bad_row, "bad_x": bad_text}
                     r, c_code = _run(source, tmp, f"{name}_{ty}", "gcc")
-                    assert "zc_over_" in c_code, f"{name} {ty}: no packet test"
+                    # An `i64` column keeps the check on each row, which is faster there.
+                    assert ("zc_over_" in c_code) == (ty == "i32"), f"{name} {ty}: packet test"
                     want = _expected(name, ty, bad_row, bad_x)
                     if want is None:
                         assert r.returncode != 0 and "overflow" in r.stderr, (name, ty, bad_row, r)
