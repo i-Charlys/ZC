@@ -77,12 +77,50 @@ vaut mieux.
   produits était à 58 ms ; elle est vérifiée par blocs de 1024 depuis. Avec
   `+%` et `*%` (sans vérification), ZC fait 21 ms comme C.
 - Le produit de matrices garde des contrôles d'index dans la boucle intérieure
-  (9 ms avec `i *% n +% j`). Pas encore corrigé.
+  (9 ms avec `i *% n +% j`). Corrigé dans la
+  [PR 9](https://github.com/i-Charlys/ZC/pull/9), pas encore dans cette branche :
+  compilé avec elle, le même programme fait 6 ms, comme C.
 - Compiler la version ZC du banc prend 3,0 s, contre 0,4 s en C, 2,9 s en Go et
   6 s en Rust (compilations propres). ZC passe par gcc : il ne peut pas être
   plus rapide que C ici.
 - Exécutable sans symboles : C 27 Ko, ZC 68 Ko (il embarque son tri), Rust
   470 Ko, Go 1,7 Mo. La mémoire est la même dans les quatre.
+
+## D. Boucle de calcul lourde (`m1/`), et la carte graphique
+
+Le banc de la carte graphique : 8 388 608 entiers, 256 tours de calcul chacun.
+`m1/gen.py` écrit les mêmes calculs en C, Rust, Go et ZC, `m1/run.sh` les
+mesure. Sur la VM (x86 AVX-512, 4 cœurs), ms, même empreinte partout :
+
+| | C | Rust | Go | ZC |
+|---|---:|---:|---:|---:|
+| écrit simplement (un élément après l'autre) | 174 | 175 | 497 | 174 |
+| réécrit à la main (128 éléments de front) | 27 | 27 | 142 | 29 |
+
+- La réécriture donne 6 fois, dans les trois langages compilés par vecteurs. Le
+  compilateur Go ne vectorise pas.
+- En ZC, la version réécrite restait sur un élément à la fois. Le compilateur
+  prévient maintenant gcc quand les tours d'une boucle sont indépendants. En C
+  il faut l'écrire à la main (`#pragma GCC ivdep`).
+
+Sur le Mac mini M1 (4 cœurs rapides, 4 lents, 8 fils, médianes de 9, deux
+passes concordantes sauf mention, rustc 1.95.0, gcc 15.2.1, Go 1.27.5), ms :
+
+| | C | Rust | Go | ZC |
+|---|---:|---:|---:|---:|
+| simple, parts égales | 147 | 152 | 564 | 147 |
+| simple, paquets à la demande | 120 | 125 | 492 | 120 |
+| par voies, parts égales | 46 | 57 | 158 | 47 |
+| par voies, paquets à la demande | 27 | 34 à 38 | 130 | 30 |
+
+- ZC est 11 % derrière le C écrit par voies (30 contre 27 ms), et à égalité en
+  code simple. Sur les 4 cœurs rapides seuls : 36,5 contre 34,6.
+- La carte graphique du M1 fait le même calcul en 23,7 ms (ZC, mesure du fil
+  de la carte) : 1,25 fois mieux que ZC par voies, et non 6 fois comme face au
+  code simple en parts égales (149 ms). Du C avec Vulkan écrit à la main ferait
+  au moins aussi bien que ZC sur la carte.
+- Reste à prendre : que le compilateur fasse ce regroupement par voies depuis le
+  code simple (120 ms vers 30). gcc et rustc ne le font pas sur ce programme.
 
 ## Les vues incrémentales de ZC (`zc/views.zc`)
 

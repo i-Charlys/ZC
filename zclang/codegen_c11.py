@@ -6,7 +6,7 @@ import sys
 
 from dataclasses import dataclass, fields, is_dataclass
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
@@ -984,6 +984,9 @@ class _C11Codegen:
         self._dynamic_hoist_depth: int = 0
         self._bounded_counter_steps: Set[int] = set()
         self._fn_borrowed_names: Set[str] = set()
+        # Index arithmetic that a hoisted loop's interval test has shown to fit,
+        # set only while the body guarded by that test is emitted
+        self._irange_safe_ops: Set[int] = set()
         self._guard_state: _GuardState = _GuardState()
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
@@ -10786,8 +10789,13 @@ class _C11Codegen:
         local_bound: Set[str],
         local_lets: Optional[Dict[str, Tuple[Expr, Set[str], Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]], Dict[str, Any]]]] = None,
         _depth: int = 0,
+        covered: Optional[Set[int]] = None,
     ) -> Optional[Tuple[str, Optional[int], Optional[int]]]:
-        """Derive overflow-safe loop-invariant `(irange_c, const_min, const_max)` for `idx_expr`."""
+        """Derive overflow-safe loop-invariant `(irange_c, const_min, const_max)` for `idx_expr`.
+
+        `covered` receives the `+ - *` nodes that `irange_c` recomputes as intervals:
+        an interval operation fails on overflow, so once the test built on
+        `irange_c` passes, none of them can overflow in any iteration."""
         if _depth > 8:
             return None
         cv = self._const_int_expr(idx_expr)
@@ -10805,6 +10813,7 @@ class _C11Codegen:
                     l_bound,
                     l_lets,
                     _depth + 1,
+                    covered,
                 )
             if idx_expr.name in loop_ranges:
                 clo, chi, lo_c, hi_c, l_ty, deps = loop_ranges[idx_expr.name]
@@ -10817,11 +10826,7 @@ class _C11Codegen:
                     return (f"zc_rt_irange_span({lo_lit}, {hi_lit})", clo, cmax)
                 if l_ty == U64_TY:
                     return (f"zc_rt_irange_u64_span((uint64_t)({lo_c}), (uint64_t)({hi_c}))", None, None)
-                return (
-                    f"zc_rt_irange_span((int64_t)({lo_c}), (int64_t)({hi_c}) - 1)",
-                    None,
-                    None,
-                )
+                return (f"zc_rt_irange_half_open((int64_t)({lo_c}), (int64_t)({hi_c}))", None, None)
             # Shadowed local variable (e.g. `let mut j = ...` or `match Some(k)`) must NEVER resolve to outer var
             if idx_expr.name in local_bound:
                 return None
@@ -10844,7 +10849,7 @@ class _C11Codegen:
             if src_ty == U8_TY and self._is_lossless_widening_cast(src_ty, dst_ty):
                 return ("zc_rt_irange_span(INT64_C(0), INT64_C(255))", 0, 255)
             inner = self._analyze_index_bounds(
-                idx_expr.expr, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                idx_expr.expr, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
             )
             if inner is None:
                 return None
@@ -10878,10 +10883,10 @@ class _C11Codegen:
                 return None
             if idx_expr.op in ("+", "-"):
                 bl = self._analyze_index_bounds(
-                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 br = self._analyze_index_bounds(
-                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 if bl is None or br is None:
                     return None
@@ -10903,13 +10908,15 @@ class _C11Codegen:
                 if cmin is not None and cmax is not None:
                     if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                         return None
+                if covered is not None:
+                    covered.add(id(idx_expr))
                 return (c_expr, cmin, cmax)
             if idx_expr.op == "*":
                 rc = self._const_int_expr(idx_expr.right)
                 lc = self._const_int_expr(idx_expr.left)
                 if rc is not None and rc > 0 and self._fits_int_type(rc, I64_TY):
                     sub = self._analyze_index_bounds(
-                        idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                        idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                     )
                     k = rc
                     if sub is None:
@@ -10924,10 +10931,12 @@ class _C11Codegen:
                     if cmin is not None and cmax is not None:
                         if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                             return None
+                    if covered is not None:
+                        covered.add(id(idx_expr))
                     return (f"zc_rt_irange_mul_pos({sub[0]}, INT64_C({k}))", cmin, cmax)
                 if lc is not None and lc > 0 and self._fits_int_type(lc, I64_TY):
                     sub = self._analyze_index_bounds(
-                        idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                        idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                     )
                     k = lc
                     if sub is None:
@@ -10942,15 +10951,17 @@ class _C11Codegen:
                     if cmin is not None and cmax is not None:
                         if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                             return None
+                    if covered is not None:
+                        covered.add(id(idx_expr))
                     return (f"zc_rt_irange_mul_pos({sub[0]}, INT64_C({k}))", cmin, cmax)
                 # General loop-invariant 2D stride multiplication (`r * cols`) for i64
                 if expr_ty != I64_TY:
                     return None
                 bl = self._analyze_index_bounds(
-                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 br = self._analyze_index_bounds(
-                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 if bl is None or br is None:
                     return None
@@ -10961,6 +10972,8 @@ class _C11Codegen:
                     cmin, cmax = min(prods), max(prods)
                     if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                         return None
+                if covered is not None:
+                    covered.add(id(idx_expr))
                 return (f"zc_rt_irange_mul({bl[0]}, {br[0]})", cmin, cmax)
         # Compact unsigned integer expressions (`lut[src[i]]`, `u1..u16` values)
         idx_ty = self.tc.type_of(idx_expr)
@@ -12366,6 +12379,7 @@ class _C11Codegen:
                 needs_runtime_guard = True
 
             unchecked_ids: Set[int] = set()
+            safe_ops: Set[int] = set()
             dyn_bound_checks: List[str] = []  # ZcRtIdxRange expressions
             seen_bounds: Set[str] = set()
             const_min_agg: Optional[int] = None
@@ -12483,7 +12497,10 @@ class _C11Codegen:
                     ):
                         unchecked_ids.add(node_id)
                         continue
-                    b = self._analyze_index_bounds(idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets)
+                    covered: Set[int] = set()
+                    b = self._analyze_index_bounds(
+                        idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets, covered=covered
+                    )
                     if b is None:
                         continue
                     irange_c, cmin, cmax = b
@@ -12513,6 +12530,7 @@ class _C11Codegen:
                     if span_extra > 0:
                         irange_c = f"zc_rt_irange_add({irange_c}, zc_rt_irange_span(INT64_C(0), INT64_C({span_extra})))"
                     unchecked_ids.add(node_id)
+                    safe_ops |= covered
                     if irange_c not in seen_bounds:
                         seen_bounds.add(irange_c)
                         dyn_bound_checks.append(irange_c)
@@ -12543,6 +12561,7 @@ class _C11Codegen:
                     "needs_write": needs_write,
                     "is_call_used": is_call_used,
                     "unchecked_ids": unchecked_ids,
+                    "safe_ops": safe_ops,
                     "dyn_bound_checks": dyn_bound_checks,
                     "all_bounds_exact": all_bounds_exact,
                 }
@@ -12669,6 +12688,9 @@ class _C11Codegen:
                     unchecked_node_ids=sp["unchecked_ids"],
                     is_byte_ptr=False,
                 )
+
+        saved_safe_ops = self._irange_safe_ops
+        tested_safe_ops = saved_safe_ops.union(*(p["safe_ops"] for p in cand_plans))
 
         # Fast path when 100% statically proven (ZERO branching, ZERO else fallback!)
         if not needs_runtime_guard:
@@ -12837,7 +12859,9 @@ class _C11Codegen:
                     is_byte_ptr=plan["is_byte_ptr"],
                 )
             _emit_hoist_soa_ptrs()
+            self._irange_safe_ops = tested_safe_ops
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+            self._irange_safe_ops = saved_safe_ops
             self._hoisted_arrays = saved_hoisted
             self._hoisted_soa_fields = saved_soa_hoisted
             self._indent -= 1
@@ -12878,7 +12902,9 @@ class _C11Codegen:
 
         pre_hoist_gs = self._guard_state.copy()
         self._dynamic_hoist_depth += 1
+        self._irange_safe_ops = tested_safe_ops
         self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+        self._irange_safe_ops = saved_safe_ops
         self._dynamic_hoist_depth -= 1
         self._hoisted_arrays = saved_hoisted
         self._hoisted_soa_fields = saved_soa_hoisted
@@ -13165,6 +13191,8 @@ class _C11Codegen:
                 pf_before, pf_body = self._prefetch_lines(stmt, c_var)
                 for line in pf_before:
                     self._emit_line(line)
+                if self._lanes_are_independent(stmt):
+                    self._emit_line("ZC_IVDEP")
                 self._emit_line(f"for ({init}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
                 for line in pf_body:
@@ -13249,6 +13277,50 @@ class _C11Codegen:
             return [], []
         renderer = Renderer(_c_array, _c_scalar, self._c_val_type, lambda _a, f: _mangle_ident(f), self._fresh_tmp)
         return renderer.render(plan, c_var)
+
+    def _lanes_are_independent(self, stmt: ForStmt) -> bool:
+        """True when iteration `i` only touches element `i` of local arrays and only reads
+        scalars, so no iteration can see another's work. GCC misses this on some loops and
+        then leaves them scalar; `ZC_IVDEP` tells it."""
+
+        def _local_array_elem(e: Expr) -> bool:
+            if not (isinstance(e, IndexExpr) and isinstance(e.target, IdentExpr)):
+                return False
+            if not (isinstance(e.index, IdentExpr) and e.index.name == stmt.var):
+                return False
+            vb = self._lookup_var(e.target.name)
+            # a local array is its own storage: a parameter or a slice could alias another
+            return (
+                vb is not None
+                and isinstance(vb.ty, FixedArrayTy)
+                and not vb.is_fixed_array_ptr
+                and vb.fn_param_idx is None
+            )
+
+        def _pure(e: Expr) -> bool:
+            if isinstance(e, LitExpr):
+                return True
+            if isinstance(e, IdentExpr):
+                return isinstance(self.tc.type_of(e), PrimTy)
+            if isinstance(e, IndexExpr):
+                return _local_array_elem(e)
+            if isinstance(e, UnaryExpr):
+                return e.op in ("-", "+", "~", "!") and _pure(e.operand)
+            if isinstance(e, BinExpr):
+                return _pure(e.left) and _pure(e.right)
+            if isinstance(e, CastExpr):
+                return _pure(e.expr)
+            return False
+
+        body = stmt.body
+        return (
+            body.tail_expr is None
+            and bool(body.stmts)
+            and all(
+                isinstance(s, AssignStmt) and _local_array_elem(s.target) and _pure(s.value)
+                for s in body.stmts
+            )
+        )
 
     def _try_emit_pairwise_i64_reduction(
         self,
@@ -15243,9 +15315,8 @@ class _C11Codegen:
                 lhs,
                 rhs,
                 res_ty,
-                no_ovf_proved=self._is_proved_no_signed_overflow(
-                    expr.op, expr.left, expr.right, res_ty
-                ),
+                no_ovf_proved=id(expr) in self._irange_safe_ops
+                or self._is_proved_no_signed_overflow(expr.op, expr.left, expr.right, res_ty),
             )
 
         if isinstance(expr, CastExpr):
@@ -22901,7 +22972,11 @@ class _C11Codegen:
             self._emit_line(
                 f"{c_ty} {old_tmp} = zc_tbl_{tm}_{raw}get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx);"
             )
-            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({old_tmp} {stmt.op} ({rhs_val}));")
+            # Through the same emitter as any `a op b`, so a column is checked like a local:
+            # signed overflow, `MIN / -1` and division by zero trap.
+            proved = self._is_proved_no_signed_overflow(stmt.op, target, stmt.value, col_ty)
+            expr_c = self._emit_bin_c_expr(stmt.op, old_tmp, rhs_val, col_ty, no_ovf_proved=proved)
+            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({expr_c});")
         seen_by_a_view = self._views_may_read(rty.table_name, rty.state_name, target.field)
         slot_tmp = self._fresh_tmp("slot")
         if seen_by_a_view:
