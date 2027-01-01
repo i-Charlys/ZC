@@ -28,7 +28,7 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 ZC = [sys.executable, str(ROOT / "bin" / "zc")]
 SIZES = (1, 255, 256, 257, 4096, 100003)
-SHARES = (0, 37, 50, 100, "auto")
+SHARES = (0, 37, 50, 100, "both", "auto")
 CAP = 100016
 
 
@@ -148,7 +148,7 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
     # Each share once whole, then the largest sizes again with results coming back in pieces.
     runs = [(share, "0") for share in shares]
     if expect_vulkan and "size100003" in name:
-        runs += [(share, "4096") for share in shares if share == "auto" or share >= 50]
+        runs += [(share, "4096") for share in shares if share in ("both", "auto") or share >= 50]
     for share, chunk in runs:
         # A low floor, so that auto mode sends rows even for these small loops.
         proc = run([vk], ZC_VK_SHARE=str(share), ZC_VK_CHUNK=chunk, ZC_VK_MIN="1024", ZC_VK_TRACE="1")
@@ -161,9 +161,10 @@ def compare(work: pathlib.Path, name: str, source: str, *, expect_vulkan: bool, 
         if proc.stdout != want:
             raise AssertionError(f"{name} share={share}: got {proc.stdout!r}, CPU says {want!r}\n{proc.stderr}")
         used = "vulkan [" in proc.stderr
-        if chunk != "0" and "came back in" not in proc.stderr:
+        # in auto the device may only get its probe, which can be a single piece
+        if chunk != "0" and share != "auto" and "came back in" not in proc.stderr:
             raise AssertionError(f"{name} share={share}: expected pieces\n{proc.stderr}")
-        if expect_vulkan and (share == "auto" or share >= 50) and "size100003" in name and not used:
+        if expect_vulkan and (share in ("both", "auto") or share >= 50) and "size100003" in name and not used:
             raise AssertionError(f"{name} share={share}: Vulkan was not used\n{proc.stderr}")
         if not expect_vulkan and used:
             raise AssertionError(f"{name}: should have stayed on the CPU\n{proc.stderr}")
@@ -252,7 +253,7 @@ def main() -> int:
         rng = random.Random(ns.seed)
         for n in range(ns.random):
             source = program(random_kernel(rng), "u32", "0u32", "n", size=100003)
-            compare(work, f"random{n}_size100003", source, expect_vulkan=True, shares=(0, 50, 100, "auto"))
+            compare(work, f"random{n}_size100003", source, expect_vulkan=True, shares=(0, 50, 100, "both", "auto"))
         print(f"[PASS] {ns.random} random kernels (seed {ns.seed}), 100003 rows each")
 
         # A computation that changes sides between rounds ends on the same bits.
@@ -274,14 +275,17 @@ def main() -> int:
             cpu = run([vk], ZC_VK_SHARE="0")
             for least, chunk in (("65536", "262144"), ("256", "4096")):
                 for _ in range(5):
-                    both = run([vk], ZC_VK_SHARE="auto", ZC_VK_MIN=least, ZC_VK_CHUNK=chunk, ZC_VK_TRACE="1")
+                    both = run([vk], ZC_VK_SHARE="both", ZC_VK_MIN=least, ZC_VK_CHUNK=chunk, ZC_VK_TRACE="1")
                     if cpu.returncode != 0 or both.returncode != 0 or cpu.stdout != both.stdout:
-                        raise AssertionError(f"{name}_big: {cpu.stdout!r} on the CPU, {both.stdout!r} auto\n{both.stderr}")
+                        raise AssertionError(f"{name}_big: {cpu.stdout!r} on the CPU, {both.stdout!r} with both\n{both.stderr}")
                     if "vulkan [" not in both.stderr:
                         raise AssertionError(f"{name}_big: Vulkan was not used\n{both.stderr}")
         moved = run([work / "rounds.vk"], ZC_VK_SHARE="auto", ZC_VK_MIN="256", ZC_VK_TRACE="1")
         if moved.returncode != 0 or moved.stdout != rounds_want:
             raise AssertionError(f"rounds auto: {moved.stdout!r}, expected {rounds_want!r}\n{moved.stderr[-2000:]}")
+        for way in ("auto: probe", "auto: both"):
+            if way not in moved.stderr:
+                raise AssertionError(f"rounds auto: never ran `{way}`\n{moved.stderr[-2000:]}")
         print("[PASS] CPU and Vulkan meeting in the middle give the CPU's bits")
 
         # Signed `+` traps on overflow, which a shader cannot do: CPU only.
