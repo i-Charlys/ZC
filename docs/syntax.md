@@ -615,6 +615,45 @@ pub phase Physics
 
 ---
 
+### A program with no loop: `run_until_idle`
+
+A frame loop or a server loop does not have to be a `while`. Make it a cycle of table states, give each phase one step of it, and hand them to `run_until_idle`:
+
+```zc
+table Frame [cap 1] {
+    state Start { n: u8 }
+    state Drawn { n: u8 }
+    state Quit { n: u8 }
+}
+
+phase Update reads(Frame.Start.n) transitions(Frame: Start -> Drawn, Frame: Start -> Quit) { ... }
+phase Present reads(Frame.Drawn.n) transitions(Frame: Drawn -> Start) {
+    for f in Frame.Drawn {
+        present()                                  // the wall: a C call, I/O or a wait
+        Frame.move_state(f.handle(), Drawn -> Start, f.n)
+    }
+}
+
+fn main() -> i64 {
+    _f := Frame.spawn_Start(0u8)
+    run_until_idle(Update, Present)                // returns once no phase has rows
+    0
+}
+```
+
+- A phase waits for the source state of its **first** transition and runs when that state has rows. Each round runs, in the order written, the phases that have rows.
+- There is no `stop`: move the row to a state no phase waits for.
+- Every cycle of states must cross a **wall**: a phase that reaches the host on every run (a C call other than libm and `mem*`, I/O, a wait), at top level or in a `for` over its own source state. Otherwise `E5405`. The number of turns has no limit; each turn does.
+- What the declarations miss (a called function that moves or spawns rows) is caught at run time: the program traps after more wall-less rounds than the rows of the scheduled tables times their states.
+- A phase gives back its arrays and runs its `defer` each time it returns, so a turn cannot pile up memory. Rows are bounded by each table's capacity. Handles from the host (files, reservations) are not tracked yet.
+- A search that may never finish does a bounded number of steps per turn and stays in its state. Nothing proves it ends, so the phase says so with `#[may_not_end]`, which also lets it come round without a wall.
+- A phase with parameters is written with its arguments, `run_until_idle(Play(&city), Show(&city))`; they are evaluated each time it runs. `Snapshot<T>` names the type of `T.snapshot()`.
+- `run_until_idle` does not sleep: a wall that waits (vsync, a blocking read) is what paces the program.
+
+The rule is Esterel's ban on instantaneous loops and Lustre's "every cycle goes through a delay", applied to table states.
+
+---
+
 ## 12. Toolchain CLI
 
 | Command | Purpose |

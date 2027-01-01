@@ -742,9 +742,17 @@ class ForEachInfo:
 
 @dataclass(frozen=True)
 class RunPhasesInfo:
-    """Resolved `run_phases(P1, P2, ...)` schedule invocation metadata."""
+    """Resolved `run_phases(...)` or `run_until_idle(...)` invocation."""
 
     phase_names: Tuple[str, ...]
+    # One ordinary call per phase, in the order written.
+    calls: Tuple[Any, ...] = ()
+    # `run_until_idle` only: (table, state) each phase waits for, and which ones are walls.
+    until_idle: bool = False
+    waits: Tuple[Tuple[str, str], ...] = ()
+    walls: Tuple[bool, ...] = ()
+    # Wall-less rounds after which the scheduler traps.
+    bound: int = 0
 
 
 @dataclass(frozen=True)
@@ -800,6 +808,8 @@ class TypedProgram:
     phases: Dict[str, PhaseInfo] = field(default_factory=dict)
     for_each_info: Dict[int, ForEachInfo] = field(default_factory=dict)
     run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
+    # One function per phase, see `zclang.phase_cycle`.
+    phase_fns: Tuple[Any, ...] = ()
     table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
 

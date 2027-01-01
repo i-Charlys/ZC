@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
@@ -41,6 +41,7 @@ from zclang.ast import (
     FlagMember,
     FlagsDef,
     FnDef,
+    NamedType,
     ForEachStmt,
     ForStmt,
     HoleExpr,
@@ -105,6 +106,13 @@ from zclang.errors import (
     SourceSpan,
     TextEdit,
     ZcError,
+)
+from zclang.phase_cycle import (
+    PHASE_FN_PREFIX,
+    find_wallless_cycle,
+    is_wall,
+    phase_as_fn,
+    phase_fn_name,
 )
 from zclang.typesys import (
     BOOL_TY,
@@ -1024,6 +1032,8 @@ class TypeChecker:
         self.phases: Dict[str, PhaseInfo] = {}
         self.for_each_info: Dict[int, ForEachInfo] = {}
         self.run_phases_calls: Dict[int, RunPhasesInfo] = {}
+        self.phase_fns: List[FnDef] = []
+        self._until_idle_sites: List[CallExpr] = []
         self.table_apply_calls: Dict[int, TableApplyInfo] = {}
         self.table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = {}
         self.warnings: List[Diagnostic] = []
@@ -1062,6 +1072,19 @@ class TypeChecker:
     def _resolve_te(
         self, texpr: TypeExpr, *, allow_void: bool = False, allow_ref: bool = False
     ) -> Type:
+        if allow_ref and isinstance(texpr, RefType) and isinstance(texpr.elem, NamedType):
+            if texpr.elem.name == "Snapshot" and "Snapshot" not in self.structs:
+                return self._resolve_te(texpr.elem)
+        if (
+            isinstance(texpr, NamedType)
+            and texpr.name == "Snapshot"
+            and texpr.name not in self.structs
+            and len(texpr.type_args) == 1
+            and isinstance(texpr.type_args[0], NamedType)
+            and texpr.type_args[0].name in self.tables
+        ):
+            # `Snapshot<T>`: lets a snapshot be handed to a phase.
+            return TableSnapshotTy(texpr.type_args[0].name)
         return resolve_type_expr(
             texpr,
             self.enums,
@@ -1474,6 +1497,7 @@ class TypeChecker:
                     self.errors.extend(exc.diagnostics)
 
         self.errors.raise_if_errors()
+        self._check_phase_cycles()
 
         # Wall 3B: enforce `#[deterministic]` purity effect guard (`E5301`)
         self._check_deterministic_fns()
@@ -1508,6 +1532,7 @@ class TypeChecker:
             phases=self.phases,
             for_each_info=self.for_each_info,
             run_phases_calls=self.run_phases_calls,
+            phase_fns=tuple(self.phase_fns),
             table_apply_calls=self.table_apply_calls,
             table_move_state_calls=self.table_move_state_calls,
         )
@@ -6992,6 +7017,8 @@ class TypeChecker:
 
             if name == "run_phases":
                 return self._check_run_phases_call(expr)
+            if name == "run_until_idle" and name not in self.fns:
+                return self._check_run_until_idle_call(expr)
 
             if name == "drop":
                 if len(expr.args) != 1:
@@ -10446,7 +10473,7 @@ class TypeChecker:
                     extern = ct.name
                 elif ct is not None and ct.kind == "fn":
                     called = ct.name
-                elif ct is not None and ct.kind == "run_phases":
+                elif ct is not None and ct.kind in ("run_phases", "run_until_idle"):
                     todo.extend((i.body, here, path + ("run_phases",)) for i in self.prog.items if isinstance(i, PhaseDef))
             elif isinstance(node, IdentExpr) and isinstance(self.expr_types.get(id(node)), FnTy):
                 # A function used as a value may be called later: check it as well.
@@ -10985,19 +11012,7 @@ class TypeChecker:
                     message=f"duplicate top-level definition `{item.name}`",
                     span=item.span,
                 )
-            pinfos: List[ParamInfo] = []
-            for p in item.params:
-                pty = self._resolve_te(p.type_expr, allow_void=False, allow_ref=True)
-                pinfos.append(
-                    ParamInfo(
-                        name=p.name,
-                        ty=pty,
-                        mult=mult_from_qual(p.mult),
-                        is_mut=p.is_mut or p.by_ref,
-                        ast_node=p,
-                        by_ref=p.by_ref,
-                    )
-                )
+            pinfos = [self._resolve_param(p, allow_struct_by_ref=True) for p in item.params]
             exp_reads = self._expand_phase_col_refs(item.reads, item.name, "reads")
             exp_writes = self._expand_phase_col_refs(item.writes, item.name, "writes")
             exp_trans: List[Tuple[str, str, str]] = []
@@ -11027,6 +11042,15 @@ class TypeChecker:
                 ast_node=item,
                 is_pub=item.is_pub,
             )
+            fdef = phase_as_fn(item)
+            if fdef.name in self.fns:
+                raise ZcError.single(
+                    code="E2004",
+                    message=f"`{fdef.name}` is reserved for phase `{item.name}`",
+                    span=item.span,
+                )
+            self.fns[fdef.name] = self._resolve_fn_sig(fdef)
+            self.phase_fns.append(fdef)
 
     def _expand_phase_col_refs(
         self, refs: Tuple[ColumnRef, ...], phase_name: str, clause: str
@@ -12016,9 +12040,108 @@ class TypeChecker:
                 )
             self._record_expr(arg, PhaseRefTy(pinfo.name))
             pnames.append(pinfo.name)
-        self.run_phases_calls[id(expr)] = RunPhasesInfo(phase_names=tuple(pnames))
+        self.run_phases_calls[id(expr)] = RunPhasesInfo(
+            phase_names=tuple(pnames), calls=self._phase_calls(expr, pnames)
+        )
         self.call_targets[id(expr)] = CallTargetInfo(kind="run_phases", name="run_phases")
         return self._record_expr(expr, UNIT_TY)
+
+    def _phase_calls(self, site: CallExpr, pnames: Sequence[str]) -> Tuple[CallExpr, ...]:
+        calls: List[CallExpr] = []
+        for arg, pname in zip(site.args, pnames):
+            fn = phase_fn_name(pname)
+            call = CallExpr(callee=IdentExpr(name=fn, span=arg.span), args=(), span=arg.span)
+            self.call_targets[id(call)] = CallTargetInfo(kind="fn", name=fn)
+            self._record_expr(call, UNIT_TY)
+            calls.append(call)
+        return tuple(calls)
+
+    def _check_run_until_idle_call(self, expr: CallExpr) -> Type:
+        def fail(message: str, span: SourceSpan, hint: Optional[str] = None, code: str = "E5404"):
+            raise ZcError.single(code=code, message=message, span=span, hint=hint)
+
+        if self._active_phase is not None:
+            fail("`run_until_idle(...)` cannot be called from a phase", expr.span)
+        if not expr.args:
+            fail("`run_until_idle(...)` requires at least one declared `phase` argument", expr.span)
+        pnames: List[str] = []
+        calls: List[CallExpr] = []
+        for arg in expr.args:
+            # `P` or `P(args)`; the arguments are evaluated each time the phase runs.
+            target = arg.callee if isinstance(arg, CallExpr) else arg
+            name = target.name if isinstance(target, IdentExpr) else ""
+            if name.startswith(PHASE_FN_PREFIX):
+                name = name[len(PHASE_FN_PREFIX):]
+            if name not in self.phases:
+                fail("`run_until_idle(...)` arguments are phases: `P` or `P(args)`", arg.span)
+            pinfo = self.phases[name]
+            if not pinfo.transitions:
+                fail(
+                    f"phase `{name}` waits for nothing, so `run_until_idle` cannot schedule it",
+                    arg.span,
+                    "add `transitions(Table: From -> To)`; the phase runs while `From` has rows",
+                )
+            if name in pnames:
+                fail(f"phase `{name}` is listed twice", arg.span)
+            call = CallExpr(
+                callee=IdentExpr(name=phase_fn_name(name), span=target.span),
+                args=arg.args if isinstance(arg, CallExpr) else (),
+                span=arg.span,
+            )
+            self._synth_expr(call)
+            calls.append(call)
+            pnames.append(name)
+        # Later passes then see ordinary calls, in the order they are written.
+        object.__setattr__(expr, "args", tuple(calls))
+        self.run_phases_calls[id(expr)] = RunPhasesInfo(
+            phase_names=tuple(pnames), calls=tuple(calls), until_idle=True
+        )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="run_until_idle", name="run_until_idle")
+        self._until_idle_sites.append(expr)
+        return self._record_expr(expr, UNIT_TY)
+
+    def _check_phase_cycles(self) -> None:
+        """Every cycle of states must cross a wall (needs all bodies typed first)."""
+        fn_defs = {i.name: i for i in self.prog.items if isinstance(i, FnDef)}
+        for site in self._until_idle_sites:
+            info = self.run_phases_calls[id(site)]
+            waits: List[Tuple[str, str]] = []
+            walls: List[bool] = []
+            wallless = []
+            tables: Set[str] = set()
+            for pname in info.phase_names:
+                pinfo = self.phases[pname]
+                table, src, _dst = pinfo.transitions[0]
+                waits.append((table, src))
+                tables.update(t for t, _s, _d in pinfo.transitions)
+                wall = is_wall(pinfo.ast_node, self.call_targets, fn_defs, _extern_capability) or any(
+                    a.name == "may_not_end" for a in pinfo.ast_node.attrs
+                )
+                walls.append(wall)
+                if not wall:
+                    wallless.append((pname, pinfo.transitions))
+            cycle = find_wallless_cycle(wallless)
+            if cycle is not None:
+                steps = ", ".join(f"{t}: {s} -> {d} (phase `{p}`)" for t, s, d, p in cycle)
+                raise ZcError.single(
+                    code="E5405",
+                    message=f"cycle of states with no wall: {steps}",
+                    span=site.span,
+                    hint=(
+                        "nothing on this cycle reaches the outside on every run, so it can spin forever; "
+                        "show, write, read or wait in one of these phases, compute with a bounded `for`, "
+                        "or write `#[may_not_end]` on a phase whose work may never finish"
+                    ),
+                )
+            # A wall-less drain moves some row one state forward each round, so it
+            # cannot need more rounds than there are rows times states.
+            bound = len(info.phase_names)
+            for t in tables:
+                tinfo = self.tables[t]
+                bound += tinfo.capacity * len(tinfo.states)
+            self.run_phases_calls[id(site)] = replace(
+                info, waits=tuple(waits), walls=tuple(walls), bound=bound
+            )
 
 
 def check_program(

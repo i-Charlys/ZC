@@ -89,6 +89,7 @@ from zclang.storage_coloring import (
     StorageColorReport,
     VarStorageDecision,
 )
+from zclang.phase_cycle import phase_fn_name, with_phase_fns
 from zclang.typesys import (
     BOOL_TY,
     F32_TY,
@@ -725,7 +726,6 @@ class _C11Codegen:
             self._phase_report = analyze_phase_schedules(prog, tc)
         self._zc20_defs: List[str] = []
         self._zc20_phase_defs: List[str] = []
-        self._zc20_phase_protos: List[str] = []
         self._zc20_wave_defs: List[str] = []
         self._zc20_wave_id = 0
         self._zc20_needs_par_preamble = False
@@ -1001,6 +1001,17 @@ class _C11Codegen:
                 _walk_e(fn_name, e.body, True)
             elif isinstance(e, CallExpr):
                 ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                    plan = (
+                        self._phase_report.schedule_by_call.get(id(e))
+                        if self._phase_report is not None and ct.kind == "run_phases"
+                        else None
+                    )
+                    shared = {p for w in plan.waves if w.is_parallel for p in w.phases} if plan else set()
+                    info = self.tc.run_phases_calls[id(e)]
+                    for pname, call in zip(info.phase_names, info.calls):
+                        _walk_e(fn_name, call, in_par or pname in shared)
+                    return
                 if ct is not None and ct.kind == "fn":
                     call_graph[fn_name].add(ct.name)
                     if in_par:
@@ -3477,9 +3488,6 @@ class _C11Codegen:
             lines.append("")
         if self._zc20_defs:
             lines.extend(self._zc20_defs)
-            lines.append("")
-        if self._zc20_phase_protos:
-            lines.extend(self._zc20_phase_protos)
             lines.append("")
         if self._fn_protos:
             lines.extend(self._fn_protos)
@@ -16063,6 +16071,9 @@ class _C11Codegen:
         if ct.kind == "run_phases":
             return self._emit_run_phases_call(expr)
 
+        if ct.kind == "run_until_idle":
+            return self._emit_run_until_idle_call(expr)
+
         if ct.kind == "flags_method":
             assert isinstance(expr.callee, FieldExpr)
             recv = expr.callee.target
@@ -21060,11 +21071,6 @@ class _C11Codegen:
         defs.append("}")
         defs.append("")
 
-        # Emit all `phase` C11 functions
-        for item in self.prog.items:
-            if isinstance(item, PhaseDef) and item.name in self.tc.phases:
-                self._emit_phase_def_c(item)
-
     def _emit_dbsp_view_c(self, vp: Any, defs: List[str]) -> None:
         vm = _mangle_ident(vp.view_name)
         vinfo = vp.info
@@ -21434,52 +21440,6 @@ class _C11Codegen:
             defs.append("}")
             defs.append("")
 
-    def _emit_phase_def_c(self, pdef: PhaseDef) -> None:
-        pm = _mangle_ident(pdef.name)
-        c_fn_name = f"zc_phase_{pm}"
-        self._zc20_phase_protos.append(f"static ZC_MAYBE_UNUSED void {c_fn_name}(void);")
-
-        saved_state = (
-            self._cur_fn, self._cur_ret_type, self._scopes, self._stmts, self._indent,
-            self._cleanup_stack, self._loop_frames, self._block_frames, self._c_names_in_fn,
-            self._hoisted_arrays, self._hoisted_soa_fields, self._loop_var_ranges,
-            self._guard_state, self._mutated_c_names_stack, self._last_line_directive,
-        )
-        self._cur_fn = None
-        self._cur_ret_type = UNIT_TY
-        self._scopes = [{}]
-        self._stmts = []
-        self._indent = 1
-        self._cleanup_stack = [[]]
-        self._loop_frames = []
-        self._block_frames = []
-        self._c_names_in_fn = set()
-        self._hoisted_arrays = {}
-        self._hoisted_soa_fields = {}
-        self._loop_var_ranges = {}
-        self._guard_state = _GuardState()
-        self._mutated_c_names_stack = []
-        self._last_line_directive = None
-
-        for st in pdef.body.stmts:
-            self._emit_stmt(st)
-        if pdef.body.tail_expr is not None:
-            tv = self._emit_expr(pdef.body.tail_expr)
-            if tv != "0u":
-                self._emit_line(f"(void)({tv});")
-        body_code = "\n".join(self._stmts)
-
-        (
-            self._cur_fn, self._cur_ret_type, self._scopes, self._stmts, self._indent,
-            self._cleanup_stack, self._loop_frames, self._block_frames, self._c_names_in_fn,
-            self._hoisted_arrays, self._hoisted_soa_fields, self._loop_var_ranges,
-            self._guard_state, self._mutated_c_names_stack, self._last_line_directive,
-        ) = saved_state
-
-        self._zc20_phase_defs.append(
-            f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n{body_code}\n}}"
-        )
-
     def _may_remove_rows(self, node: object, seen: Set[str]) -> bool:
         """Can running `node` take a row out of a table state? Unknown calls say yes."""
         if isinstance(node, (list, tuple)):
@@ -21488,7 +21448,7 @@ class _C11Codegen:
             return False
         if isinstance(node, CallExpr):
             ct = self.tc.call_targets.get(id(node))
-            if ct is None or ct.kind == "run_phases":
+            if ct is None or ct.kind in ("run_phases", "run_until_idle"):
                 return True
             if ct.kind == "table_method":
                 if ct.name.startswith("delete") or ct.name in ("move_state", "restore", "apply_patch"):
@@ -21522,6 +21482,8 @@ class _C11Codegen:
             rows_tmp = self._fresh_tmp("rows")
             i_tmp = self._fresh_tmp("i")
             self._emit_line(f"ZcRowHandle {rows_tmp}[{tinfo.capacity}u];")
+            # Only silences GCC's maybe-uninitialized: slots below the count are filled.
+            self._emit_line(f"{rows_tmp}[0] = zc_row_handle_null();")
             self._emit_line(
                 f"for (uint32_t {di_tmp} = 0u; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{ "
                 f"{rows_tmp}[{di_tmp}] = zc_table_dense_handle({tbl_tmp}, {sinfo.state_id}u, {di_tmp}); }}"
@@ -21669,11 +21631,18 @@ class _C11Codegen:
             sm_src = _mangle_ident(src_name)
             sm_dst = _mangle_ident(dst_name)
             h_val = self._emit_expr(expr.args[0])
-            extra_vals = [self._emit_expr(a) for a in expr.args[2:]]
             h_tmp = self._fresh_tmp("mh")
             old_di = self._fresh_tmp("odi")
             new_di = self._fresh_tmp("ndi")
             self._emit_line(f"ZcRowHandle {h_tmp} = {h_val};")
+            # Evaluate the new values before the row moves: they may read it.
+            extra_vals: List[str] = []
+            for cname, arg in zip(provided_cols, expr.args[2:]):
+                value = self._emit_expr(arg)
+                v_tmp = self._fresh_tmp("mv")
+                c_ty = self._c_val_type(dst_s.col_map[cname].ty)
+                self._emit_line(f"{c_ty} {v_tmp} = ({c_ty})({value});")
+                extra_vals.append(v_tmp)
             self._emit_line(
                 f"zc_rt_assert(zc_table_is_valid({tbl_tmp}, {h_tmp}) && zc_table_get_state({tbl_tmp}, {h_tmp}) == (int32_t){src_s.state_id}u, \"move_state invalid source state\");"
             )
@@ -21685,9 +21654,8 @@ class _C11Codegen:
             self._emit_line(f"uint32_t {new_di} = zc_table_get_dense_idx({tbl_tmp}, {h_tmp});")
             for cname, aval in zip(provided_cols, extra_vals):
                 cid = self._table_col_ids[(tname, dst_name, cname)]
-                c_ty = self._c_val_type(dst_s.col_map[cname].ty)
                 self._emit_line(
-                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {dst_s.state_id}u, {new_di}, ({c_ty})({aval}));"
+                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {dst_s.state_id}u, {new_di}, {aval});"
                 )
             self._emit_line(f"zc_tbl_{tm}_notify_{sm_dst}({tbl_tmp}, {new_di}, {h_tmp}.slot, 1);")
             return "0u"
@@ -21801,13 +21769,49 @@ class _C11Codegen:
             span=expr.span,
         )
 
+    def _emit_run_until_idle_call(self, expr: CallExpr) -> str:
+        """The only loop of a program written as cycles of states: run, in
+        rounds, every phase whose state has rows, until a round finds none."""
+        info = self.tc.run_phases_calls[id(expr)]
+        ran = self._fresh_tmp("ran")
+        wall = self._fresh_tmp("wall")
+        idle = self._fresh_tmp("wallless")
+        self._emit_line(f"for (uint32_t {idle} = 0u;;) {{")
+        self._indent += 1
+        self._emit_line(f"bool {ran} = false, {wall} = false;")
+        for call, (table, state), is_wall_phase in zip(info.calls, info.waits, info.walls):
+            state_id = self.tc.tables[table].state_map[state].state_id
+            tbl = f"(&zc_tbl_{_mangle_ident(table)})"
+            self._emit_line(f"if (zc_table_state_count({tbl}, {state_id}u) != 0u) {{")
+            self._indent += 1
+            self._emit_line(f"(void)({self._emit_expr(call)});")
+            self._emit_line(f"{ran} = true;")
+            if is_wall_phase:
+                self._emit_line(f"{wall} = true;")
+            self._indent -= 1
+            self._emit_line("}")
+        self._emit_line(f"if (!{ran}) break;")
+        self._emit_line(
+            f"if ({wall}) {idle} = 0u; "
+            f"else if (ZC_RT_UNLIKELY(++{idle} > {info.bound}u)) "
+            f'zc_rt_trap("run_until_idle: states cycle without reaching a wall", {idle}, {info.bound}u);'
+        )
+        self._indent -= 1
+        self._emit_line("}")
+        return "0u"
+
     def _emit_run_phases_call(self, expr: CallExpr) -> str:
         assert self._phase_report is not None
         plan = self._phase_report.schedule_by_call[id(expr)]
+        info = self.tc.run_phases_calls[id(expr)]
+        by_name = dict(zip(info.phase_names, info.calls))
         for w in plan.waves:
-            if len(w.phases) == 1:
-                pm = _mangle_ident(w.phases[0])
-                self._emit_line(f"zc_phase_{pm}();")
+            # A phase that allocates needs `zc_env`, which the workers do not share.
+            if len(w.phases) == 1 or any(
+                phase_fn_name(p) in self._fns_needing_env for p in w.phases
+            ):
+                for pname in w.phases:
+                    self._emit_line(f"(void)({self._emit_expr(by_name[pname])});")
             else:
                 self._zc20_needs_par_preamble = True
                 self._zc20_wave_id += 1
@@ -21815,8 +21819,8 @@ class _C11Codegen:
                 wfn = f"zc_phase_wave_fn_{wid}"
                 cases: List[str] = []
                 for idx_p, pname in enumerate(w.phases):
-                    pm = _mangle_ident(pname)
-                    cases.append(f"        case {idx_p}: zc_phase_{pm}(); break;")
+                    pm = _mangle_ident(phase_fn_name(pname))
+                    cases.append(f"        case {idx_p}: zc_fn_{pm}(); break;")
                 self._zc20_wave_defs.append(
                     f"static ZC_RT_UNUSED void {wfn}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
                     f"    (void)zc_tid; (void)zc_uctx;\n"
@@ -21948,6 +21952,7 @@ def emit_c11(
     ram_budget_rep: Optional[Any] = None,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
+    prog = with_phase_fns(prog, tc)
     return _C11Codegen(
         prog,
         tc,
@@ -21980,6 +21985,8 @@ def emit_c11_header(
     header_guard: str = "ZCLANG_LIB_H",
 ) -> str:
     """Emit standalone ISO C11 public header `.h` for `pub extern \"C\" fn` exports."""
+    prog = with_phase_fns(prog, tc)
+    prog = with_phase_fns(prog, tc)
     return _C11Codegen(prog, tc, qr, sc, aara, lib_mode=True).generate_header(
         header_guard=header_guard
     )

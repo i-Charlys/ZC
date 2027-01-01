@@ -15,9 +15,10 @@ Implements Milestone M3b (`docs/syntax.md`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from fractions import Fraction
 import math
+import re
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
@@ -82,6 +83,7 @@ from zclang.ast import (
 )
 from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
 from zclang.qtt_regions import QttRegionReport
+from zclang.phase_cycle import PHASE_FN_PREFIX, with_phase_fns
 from zclang.typesys import (
     BOOL_TY,
     ZC_IM_CELL_BYTES,
@@ -1580,6 +1582,10 @@ def _compute_call_order(
             return
         if isinstance(expr, CallExpr):
             ct = tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                for call in tc.run_phases_calls[id(expr)].calls:
+                    _scan_expr(cur_fn, call)
+                return
             if ct is not None and ct.kind == "fn" and ct.name in fn_set:
                 adj[cur_fn].add(ct.name)
             elif isinstance(expr.callee, IdentExpr) and expr.callee.name in fn_set:
@@ -6782,6 +6788,14 @@ class _FnBodyWalker:
             return acc.seq(_SymTrace.alloc(alloc_bytes)), False
 
         if isinstance(expr, CallExpr):
+            ct = self.tc.call_targets.get(id(expr))
+            if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                # Each phase is a call that gives its memory back on return, so
+                # repeating them (the scheduler's rounds) adds nothing.
+                trace = _SymTrace.empty()
+                for call in self.tc.run_phases_calls[id(expr)].calls:
+                    trace = trace.seq(self._walk_call(call))
+                return trace, False
             return self._walk_call(expr), False
 
         if isinstance(expr, (BinExpr, IndexExpr)):
@@ -7388,6 +7402,21 @@ def solve_non_monotone_ram_lp(
 # ============================================================================
 
 
+def _name_phases(diag: Diagnostic) -> Diagnostic:
+    """Say "phase `P`", not the name of the function that carries it."""
+
+    def fix(text: str) -> str:
+        return re.sub(
+            rf"(?:function )?`{PHASE_FN_PREFIX}(\w+)`", r"phase `\1`", text
+        )
+
+    return replace(
+        diag,
+        message=fix(diag.message),
+        related=tuple(replace(r, label=fix(r.label)) for r in diag.related),
+    )
+
+
 def verify_aara_bounds(
     prog: Program,
     tc: TypeCheckResult,
@@ -7395,8 +7424,12 @@ def verify_aara_bounds(
     elided_let_ids: Optional[Set[int]] = None,
 ) -> AaraCertificateReport:
     """Pass 4 entrypoint: verify static AARA `{1, n, H, B, C(n,k)}` stack/region bounds."""
+    prog = with_phase_fns(prog, tc)
     verifier = _AaraVerifier(prog, tc, qr, elided_let_ids=elided_let_ids)
-    return verifier.verify_all()
+    try:
+        return verifier.verify_all()
+    except ZcError as exc:
+        raise ZcError([_name_phases(d) for d in exc.diagnostics], exc.exit_code) from None
 
 
 __all__ = [
