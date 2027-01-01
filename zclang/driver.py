@@ -2174,6 +2174,7 @@ def compile_source(
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
+    vulkan: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     _load_compiler_imports()
@@ -2286,6 +2287,7 @@ def compile_source(
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
         ram_budget_rep=ram_budget_rep,
+        vulkan=vulkan,
     )
 
     if print_stats:
@@ -2766,6 +2768,12 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument("--emit-lib", action="store_true", help="Compile in library mode (no main required; emits C-ABI exports + .h header)")
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
     parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
+    parser.add_argument(
+        "--vulkan",
+        dest="vulkan",
+        action="store_true",
+        help="Run `par(gpu)` loops on the CPU and a Vulkan device together",
+    )
     parser.add_argument(
         "--emit-gpu",
         dest="emit_gpu",
@@ -5341,6 +5349,7 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
+                vulkan=ns.vulkan,
                 ram_budget=ns.ram_budget,
             )
         except ZcError as err:
