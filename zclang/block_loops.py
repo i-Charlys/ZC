@@ -4,11 +4,14 @@ A block column knows a window its values lie in. For a few loop bodies that wind
 settles a chunk without its rows:
 
   * `acc += e.x`, `acc -= e.x * e.y`, ...: one overflow test for the chunk, then a
-    loop with no test, the same test `zc_rt_i64_sum_fits` array sums use;
+    loop with no test, the same test `zc_rt_i64_sum_fits` array sums use. The loop
+    reads the block's deltas, so one or two columns of small values stay narrow;
   * `if e.x > k { ... }`: a chunk where no row matches is skipped, whatever the body;
     when the body only accumulates, matching rows are counted or summed without tests;
   * `e.x += k`: a block where every row is touched and nothing can overflow only gets
-    a new base.
+    a new base;
+  * `e.a = e.b + e.c`, `e.x += e.v * dt`, ...: the ranges of the columns read say
+    that no row of the chunk can overflow, and the rows are computed without tests.
 
 A chunk that a shortcut cannot settle runs the loop as written, so it traps on the
 same row. Anything this module does not recognise gets that loop too.
@@ -17,7 +20,7 @@ same row. Anything this module does not recognise gets that loop too.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Container, List, Optional, Set, Tuple
+from typing import Any, Callable, Container, Iterator, List, Optional, Set, Tuple
 
 from zclang.ast import (
     AssignStmt,
@@ -33,6 +36,9 @@ from zclang.ast import (
 )
 from zclang.typesys import I64_TY
 
+_ARITHMETIC = ("+", "-", "*", "+%", "-%", "*%")
+# Beyond this a body is walked row by row: the interval test would cost as much.
+MAX_NODES = 16
 _MIRROR = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
 
 
@@ -54,10 +60,40 @@ class Accumulate:
 
 
 @dataclass(frozen=True)
-class Shift:
+class Node:
+    """The value a column takes: a column, a loop-invariant value, or `left op right`."""
+
+    op: str  # "column" | "value" | "+" | "-" | "*"
+    column: Optional[str] = None
+    expr: Any = None
+    left: Optional["Node"] = None
+    right: Optional["Node"] = None
+    wrap: bool = False
+
+    def columns(self) -> Iterator[str]:
+        if self.column is not None:
+            yield self.column
+        for child in (self.left, self.right):
+            if child is not None:
+                yield from child.columns()
+
+
+@dataclass(frozen=True)
+class Update:
     column: str
-    minus: bool
-    value: Any  # loop-invariant expression
+    value: Node
+
+    def shift(self) -> Optional[Tuple[bool, Any]]:
+        """`(minus, value)` when every row takes the same constant, else None."""
+        v = self.value
+        if v.op not in ("+", "-") or v.left is None or v.right is None:
+            return None
+        own = Node("column", column=self.column)
+        if v.left == own and v.right.op == "value":
+            return v.op == "-", v.right.expr
+        if v.op == "+" and v.right == own and v.left.op == "value":
+            return False, v.left.expr
+        return None
 
 
 @dataclass(frozen=True)
@@ -71,7 +107,17 @@ class Condition:
 class Shortcut:
     condition: Optional[Condition]
     sums: Tuple[Accumulate, ...] = ()
-    shifts: Tuple[Shift, ...] = ()
+    updates: Tuple[Update, ...] = ()  # in the order written
+
+    def shifts(self) -> Tuple[Tuple[str, bool, Any], ...]:
+        """`(column, minus, value)` when the body only shifts distinct columns."""
+        out = []
+        for u in self.updates:
+            shift = u.shift()
+            if shift is None or any(u.column == c for c, _, _ in out):
+                return ()
+            out.append((u.column, *shift))
+        return tuple(out)
 
 
 def shortcut(
@@ -115,43 +161,57 @@ def shortcut(
             return Factor(column=column)
         return Factor(expr=e) if invariant(e) else None
 
+    def node(e: Any, room: List[int]) -> Optional[Node]:
+        room[0] -= 1
+        column = column_of(e)
+        if column is not None:
+            return Node("column", column=column)
+        if invariant(e):
+            return Node("value", expr=e)
+        if not (isinstance(e, BinExpr) and e.op in _ARITHMETIC and type_of(e) == I64_TY and room[0] > 0):
+            return None
+        left, right = node(e.left, room), node(e.right, room)
+        if left is None or right is None:
+            return None
+        return Node(e.op[0], left=left, right=right, wrap=e.op.endswith("%"))
+
     sums: List[Accumulate] = []
-    shifts: List[Shift] = []
+    updates: List[Update] = []
     for st in body:
         if not isinstance(st, AssignStmt):
             break
         column = column_of(st.target)
-        is_acc = (
+        if column is not None:
+            if st.op is not None and st.op not in _ARITHMETIC:
+                break
+            value = node(st.value, [MAX_NODES])
+            if value is None:
+                break
+            if st.op is not None:
+                own = Node("column", column=column)
+                value = Node(st.op[0], left=own, right=value, wrap=st.op.endswith("%"))
+            updates.append(Update(column, value))
+            continue
+        if not (
             isinstance(st.target, IdentExpr)
             and st.target.name != stmt.var
             and is_local(st.target.name)
             and type_of(st.target) == I64_TY
-        )
-        if column is None and not is_acc:
+        ):
             break
         op, value = st.op, st.value
         if op is None:
             if not (isinstance(value, BinExpr) and value.op in ("+", "-", "+%", "-%")):
                 break
-
-            def same(e: Any) -> bool:
-                return column_of(e) == column if column is not None else _is_name(e, st.target.name)
-
             op = value.op
-            if same(value.left):
+            if _is_name(value.left, st.target.name):
                 value = value.right
-            elif op in ("+", "+%") and same(value.right):
+            elif op in ("+", "+%") and _is_name(value.right, st.target.name):
                 value = value.left
             else:
                 break
         if op not in ("+", "-", "+%", "-%"):
             break
-        minus, wrap = op.startswith("-"), op.endswith("%")
-        if column is not None:
-            if not invariant(value) or any(s.column == column for s in shifts):
-                break
-            shifts.append(Shift(column, minus, value))
-            continue
         wrap_mul = False
         parts = [value]
         if isinstance(value, BinExpr) and value.op in ("*", "*%"):
@@ -162,12 +222,12 @@ def shortcut(
             break
         if any(s.acc == st.target.name for s in sums):
             break
-        sums.append(Accumulate(st.target.name, minus, wrap, wrap_mul, tuple(factors)))
+        sums.append(Accumulate(st.target.name, op.startswith("-"), op.endswith("%"), wrap_mul, tuple(factors)))
     else:
-        if sums and not shifts:
+        if sums and not updates:
             return Shortcut(condition, sums=tuple(sums))
-        if shifts and not sums:
-            return Shortcut(condition, shifts=tuple(shifts))
+        if updates and not sums:
+            return Shortcut(condition, updates=tuple(updates))
     # The body does something else: a chunk where nothing matches is still skipped.
     return Shortcut(condition) if condition is not None else None
 
