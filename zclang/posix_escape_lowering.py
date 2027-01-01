@@ -87,9 +87,9 @@ FASTTMP_HEADER = '"zc_posix_fasttmp.h"'
 POSIX_SYSCALL_CATALOG: Dict[str, str] = {
     # ZERO_SYSCALL_PROVED (when local escape / isolation proof succeeds)
     "pipe": "ZERO_SYSCALL_PROVED",
-    "fork": "ZERO_SYSCALL_PROVED",
-    "waitpid": "ZERO_SYSCALL_PROVED",
-    "_exit": "ZERO_SYSCALL_PROVED",
+    "fork": "KERNEL_REQUIRED",
+    "waitpid": "KERNEL_REQUIRED",
+    "_exit": "KERNEL_REQUIRED",
     "socketpair": "ZERO_SYSCALL_PROVED",
     "mmap": "ZERO_SYSCALL_PROVED",
     "munmap": "ZERO_SYSCALL_PROVED",
@@ -3792,8 +3792,11 @@ class PosixAllLoweringResult:
 def lower_posix_all_unit(unit: CLiftUnit) -> PosixAllLoweringResult:
     """Run all 7 conservative POSIX zero-syscall lowering passes and combine telemetry."""
     r_pipes = lower_posix_pipes_unit(unit)
-    r_forks = lower_posix_forks_unit(r_pipes.unit)
-    r_sp = lower_posix_socketpairs_unit(r_forks.unit)
+    # fork() is left to the kernel. Running the child in-process is not what POSIX
+    # says: the pid is made up (1, i.e. init, for a later kill), wait() finds no
+    # child, and a fault in the child kills the parent.
+    r_forks = PosixForkLoweringResult(unit=r_pipes.unit)
+    r_sp = lower_posix_socketpairs_unit(r_pipes.unit)
     r_mmap = lower_posix_anon_mmaps_unit(r_sp.unit)
     r_mutex = lower_posix_local_mutexes_unit(r_mmap.unit)
     r_pid = lower_posix_pid_cache_unit(r_mutex.unit)

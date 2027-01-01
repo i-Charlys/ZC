@@ -423,14 +423,13 @@ int main(void) {
             self.assertEqual(cli_res.returncode, 0, msg=cli_res.stderr)
 
             lowered_text = lowered_c.read_text(encoding="utf-8")
-            self.assertIn('#include "zc_posix_fastfork.h"', lowered_text)
-            self.assertIn("zc_ff_run_isolated", lowered_text)
-            self.assertIn("zc_ff_waitpid", lowered_text)
-            self.assertNotIn("fork()", lowered_text)
+            # A real child is observable (pid, wait, signals): fork stays a fork.
+            self.assertNotIn("zc_ff_run_isolated", lowered_text)
+            self.assertIn("fork()", lowered_text)
 
             stats = json.loads(stats_json.read_text(encoding="utf-8"))
             self.assertTrue(stats["posix_zero_syscall"])
-            self.assertEqual(len(stats["posix_forks"]["lowered"]), 1)
+            self.assertEqual(len(stats["posix_forks"]["lowered"]), 0)
             self.assertEqual(len(stats["posix_forks"]["kept"]), 0)
 
             gcc_flags = ["-std=gnu11", "-O2", "-Wall", "-Wextra", "-Werror", f"-I{CSRC_DIR}"]
@@ -453,7 +452,7 @@ int main(void) {
 
         # Spot-check honest tier classifications
         for sym in (
-            "pipe", "fork", "waitpid", "_exit", "socketpair", "mmap", "munmap",
+            "pipe", "socketpair", "mmap", "munmap",
             "pthread_mutex_init", "pthread_mutex_lock", "pthread_mutex_trylock",
             "pthread_mutex_unlock", "pthread_mutex_destroy",
             "getpid", "getuid", "getgid", "mkstemp", "tmpfile",
