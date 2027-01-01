@@ -1,10 +1,11 @@
-"""Compute a row's work once per distinct *situation* (`--dump-situations`, `--no-situations`).
+"""Compute per distinct *situation* instead of per row (`--dump-situations`, `--no-situations`).
 
 A `for e in Table.State` body is a pure function of the columns it reads when it
 touches nothing but that row, its own locals and constants. Two rows that agree
-bit for bit on those columns then get the same writes, so the compiled loop keeps
-a small cache `columns read -> columns written`. The cache stays valid from one
-call to the next, because nothing outside the key can change the answer.
+bit for bit on those columns then get the same writes. The compiled loop uses
+this twice: it may run over one row per distinct situation and leave the rows
+untouched (`ZcTableLazy` in `csrc/zc_table_state.h`), and when a row is
+expensive it keeps a cache `columns read -> columns written`.
 
 This module only decides *whether* a loop qualifies; `codegen_c11` emits it.
 Anything it does not recognise disqualifies the loop (the loop is then compiled
@@ -13,7 +14,7 @@ exactly as before).
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from zclang.ast import (
@@ -35,6 +36,9 @@ from zclang.ast import (
     IfExpr,
     LetStmt,
     LitExpr,
+    ParForStmt,
+    ParReduceExpr,
+    ParallelExpr,
     ReturnStmt,
     TernaryExpr,
     UnaryExpr,
@@ -42,7 +46,7 @@ from zclang.ast import (
 )
 
 # Estimated work of one row, in simple operations, below which looking the row up
-# would cost about as much as computing it (measured, see tests/test_situations.py).
+# would cost about as much as computing it (measured: break-even near 40).
 MIN_COST = 64
 # Assumed trip count of a loop whose bounds are not literals.
 UNKNOWN_TRIPS = 64
@@ -244,7 +248,7 @@ class Analyzer:
         return cost
 
     def plan(self, stmt: ForEachStmt, is_outer: Callable[[str], bool]) -> Tuple[Optional[SituationPlan], str]:
-        """`(plan, "")` for a loop worth computing per situation, else `(None, reason)`."""
+        """`(plan, "")` for a loop that depends only on its row, else `(None, reason)`."""
         if getattr(stmt, "invariants", ()):
             return None, "it carries loop invariants"
         walker = _Walker(self, stmt.var, is_outer)
@@ -254,13 +258,43 @@ class Analyzer:
             return None, str(why)
         if not walker.writes:
             return None, "it writes no column"
-        if not walker.reads:
-            return None, "it reads no column"
-        if len(walker.writes) > 64:
-            return None, "it writes more than 64 columns"
-        if cost < MIN_COST:
-            return None, f"a row costs about {cost} operations, cheaper to compute than to look up"
         return SituationPlan(tuple(walker.reads), tuple(walker.writes), cost), ""
+
+
+def table_loops_may_run_in_parallel(items: Tuple[Any, ...]) -> bool:
+    """True if a `par` construct can reach a table loop or `run_phases`.
+
+    Leaving rows untouched changes the table as a whole when a loop starts, so
+    two threads must never start table loops at the same time.
+    """
+    fns = {f.name: f for f in items if isinstance(f, FnDef)}
+    todo: List[Any] = []
+    for node in _nodes(items):
+        if isinstance(node, (ParForStmt, ParReduceExpr, ParallelExpr)):
+            todo.append(node)
+    seen: Set[str] = set()
+    while todo:
+        for node in _nodes(todo.pop()):
+            if isinstance(node, ForEachStmt):
+                return True
+            if isinstance(node, IdentExpr):
+                if node.name == "run_phases":
+                    return True
+                if node.name in fns and node.name not in seen:
+                    seen.add(node.name)
+                    todo.append(fns[node.name])
+    return False
+
+
+def _nodes(root: Any) -> Any:
+    stack = [root]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, (tuple, list)):
+            stack.extend(node)
+        elif is_dataclass(node) and not isinstance(node, type):
+            yield node
+            stack.extend(getattr(node, f.name) for f in fields(node))
 
 
 def _scalar_type_expr(te: Any) -> bool:
