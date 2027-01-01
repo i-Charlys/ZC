@@ -15,7 +15,7 @@ Implements Milestone M3b (`docs/syntax.md`):
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from fractions import Fraction
 import math
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple, Union
@@ -4490,13 +4490,14 @@ class _FnBodyWalker:
             self.pos_vars |= (preserved_pos & mut_outer)
             self.nonneg_vars |= ((preserved_pos | preserved_nonneg) & mut_outer)
         if variant is None:
-            # A written `decreases` that the contract verifier proved is a termination
-            # proof. It gives no iteration count, so the body must not grow memory.
+            # A written `decreases` ends the loop: either the contract verifier proved
+            # it, or the generated code checks it every iteration and traps. It gives
+            # no iteration count, so the body must not grow memory.
             if (
                 zero_net_body
                 and stmt.decreases is not None
                 and not self._block_has_rec_call(stmt.body)
-                and self._loop_clauses_proved(stmt)
+                and (not self._runs_on_gpu() or self._loop_clauses_proved(stmt))
             ):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if (
@@ -4543,6 +4544,21 @@ class _FnBodyWalker:
         if not nets:
             nets = [_SymPoly.zero()]
         return t_cond.seq(_SymTrace(_dedup_polys(hwms), _dedup_polys(nets)))
+
+    def _runs_on_gpu(self) -> bool:
+        """Shaders carry no run-time checks, so they still need a proof."""
+        if any(attr.name == "gpu_kernel" for attr in self.fdef.attrs):
+            return True
+        stack: List[Any] = [self.fdef.body]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, ParForStmt) and node.exec_space.startswith("gpu"):
+                return True
+            if isinstance(node, (tuple, list)):
+                stack.extend(node)
+            elif is_dataclass(node):
+                stack.extend(getattr(node, f.name) for f in fields(node))
+        return False
 
     def _loop_clauses_proved(self, stmt: WhileStmt) -> bool:
         """True iff `decreases` and every `invariant` of this loop are statically proved."""
