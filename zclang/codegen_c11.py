@@ -4037,6 +4037,12 @@ class _C11Codegen:
 
     def _emit_c_main(self) -> List[str]:
         main_info = self.tc.fns["main"]
+        if main_info.params:
+            raise ZcError.single(
+                code="E2052",
+                message="`fn main` takes no parameters (use `std/env` for command-line arguments)",
+                span=main_info.ast_node.span,
+            )
         ret_c = self._c_type(main_info.return_type)
 
         max_hwm = 0
