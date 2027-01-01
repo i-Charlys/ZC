@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from zclang import c_lift_layout  # noqa: E402
 from zclang.c_lift import CLiftError, lift_c_unit  # noqa: E402
 from zclang.c_lift_parser import parse_c_source  # noqa: E402
 from zclang.c_lift_zc64 import ZC64Error, translate_unit  # noqa: E402
@@ -517,6 +520,26 @@ class TestNative64Zc(unittest.TestCase):
                                           timeout=60, check=True).stdout)
         self.assertEqual(out[0], out[1])
 
+    @unittest.skipUnless(shutil.which("clang") and os.name == "posix", "needs clang")
+    def test_layout_is_read_from_clang_for_either_cpu(self) -> None:
+        # clang comments its directives, and arm64 spells the widths differently.
+        src = (
+            "struct v { int a; short h; long b; const char *p; void *q; };\n"
+            'static int arr[3]; struct v v = { 7, 2, 0x1122334455667788L, "x#//", &arr[2] };\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            for arch in ("x86_64", "aarch64"):
+                cc = Path(d) / arch
+                cc.write_text(f'#!/bin/sh\nexec clang --target={arch}-linux-gnu "$@"\n')
+                cc.chmod(0o755)
+                with mock.patch.dict(os.environ, CC=str(cc)):
+                    self.assertEqual(c_lift_layout.ask(src, ["sizeof(struct v)"]), [32])
+                    asm = c_lift_layout.compile_data(src, ["v"])
+                obj = c_lift_layout.read_object(asm, "v")
+                self.assertEqual(bytes(obj.data[:16]), bytes.fromhex("07000000020000008877665544332211"))
+                self.assertEqual(obj.addresses[24], ("arr", 8))
+                self.assertEqual(c_lift_layout.string_at(asm, obj.addresses[16][0]), b"x#//")
+
     @unittest.skipUnless(CC, "no C compiler")
     def test_local_arrays_struct_copies_and_members(self) -> None:
         src = ARRAYS_C
@@ -539,11 +562,14 @@ class TestNative64Zc(unittest.TestCase):
         self.assertEqual(out[0], out[1])
 
     def test_global_structs_and_addresses_in_data(self) -> None:
+        source = GLOBALS_C
+        if sys.platform == "darwin":  # an ELF section name means nothing to Mach-O
+            source = source.replace('section(".data.kept"), ', "")
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
-            res = _compile_zc(translate_unit(parse_c_source(GLOBALS_C), source=GLOBALS_C), work)
+            res = _compile_zc(translate_unit(parse_c_source(source), source=source), work)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            (work / "orig.c").write_text(GLOBALS_C, encoding="utf-8")
+            (work / "orig.c").write_text(source, encoding="utf-8")
             (work / "main.c").write_text(GLOBALS_MAIN_C, encoding="utf-8")
             out = []
             for lib in ("orig.c", "m.c"):
