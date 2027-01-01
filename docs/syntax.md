@@ -618,6 +618,8 @@ A `for` over a state may delete or move rows: each row present when the loop sta
 
 A `sum` or `count` view without `group_by` reads its table again at `sync` once more than a small share of its rows have changed, which is then cheaper than one delta per row; the answer is the same. This is off when the table is forked, restored or patched.
 
+A view computes what a loop over the rows would. Its expressions may use the row's columns, constants, operators, `as`, `?:`, struct fields and array elements; sums, minima, maxima and keys are integers. A `join` filters each side on its own (`where a.hp > 0 and b.level > 1`) and counts pairs. Anything else is refused (`E5404`). Writing inside a column (`row.pos.x = v`, `row.path[i] = v`), `.restore(s)` and `.apply_patch(p)` make the next `sync` read the tables again. A patch only applies to the rows it was taken from: restore its base first.
+
 A `min` view without `group_by` is also an index: `for t in NextDue.upto(now) { ... }` visits only the rows whose value is `<= now` (unordered; call `.sync()` first).
 
 ```zc
