@@ -73,6 +73,26 @@ static int check_chunks(ZcCol *c, int seed, int64_t t) {
         if (how == 0) CHECK(count == 0u);
         if (how == 1) CHECK(count == n);
         CHECK(zc_col_sum_chunk(c, first, n) == sum);
+        uint64_t both_bits = 0u;
+        CHECK(zc_col_sum_bits(c, first, n, &both_bits) == sum && both_bits == bits);
+        /* every comparison, with a value taken from the chunk or its window */
+        int64_t k_value = rng() % 4u == 0u ? (rng() % 2u ? INT64_MIN : INT64_MAX) : rng() % 2u ? lo : hi;
+        for (int op = ZC_COL_EQ; op <= ZC_COL_GE; ++op) {
+            ZcColRange r = zc_col_range(op, k_value);
+            uint64_t kept = 0u;
+            for (uint32_t k = 0u; k < n; ++k) {
+                int64_t v = shadow[first + k];
+                bool want = op == ZC_COL_EQ ? v == k_value : op == ZC_COL_NE ? v != k_value
+                          : op == ZC_COL_LT ? v < k_value : op == ZC_COL_LE ? v <= k_value
+                          : op == ZC_COL_GT ? v > k_value : v >= k_value;
+                CHECK(zc_col_in(r, v) == want);
+                kept += want;
+            }
+            CHECK(zc_col_count_range(c, first, n, r) == kept);
+            int verdict = zc_col_match_range(c, first, r);
+            if (verdict == 0) CHECK(kept == 0u);
+            if (verdict == 1) CHECK(kept == n);
+        }
     }
     return 0;
 }
