@@ -17,7 +17,7 @@ Verification Architecture:
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, fields, is_dataclass
+from dataclasses import dataclass, field, fields, is_dataclass, replace
 from fractions import Fraction
 import importlib.util
 from itertools import product
@@ -27,6 +27,10 @@ from typing import Any, Dict, FrozenSet, Iterator, List, Mapping, Optional, Sequ
 
 from zclang.ast import (
     ClosureExpr,
+    ClosureParam,
+    CondInit,
+    Param,
+    ParReduceExpr,
     ArrayLitExpr,
     ArrayRepeatExpr,
     AssignStmt,
@@ -1965,6 +1969,11 @@ class _ContractVerifier:
         self.proved_expr_ids: Set[int] = set()
         self.runtime_expr_ids: Set[int] = set()
         self._loop_exits: List[_LoopExits] = []
+        # Names declared more than once in the current function, whose inner
+        # declaration must not outlive its block (`env` is keyed by name).
+        self._shadowed: Set[str] = set()
+        self._stmt_exprs: List[Expr] = []
+        self._unstable_cache: Dict[str, Set[str]] = {}
         self.certificates: List[Dict[str, Any]] = []
         self.warnings: List[Diagnostic] = []
         self.errors = ErrorCollector(max_errors=50)
@@ -2031,6 +2040,53 @@ class _ContractVerifier:
 
     def _havoc_var_in_state(self, ps: _PathState, var_name: str) -> _PathState:
         return self._havoc_vars(ps, {var_name})
+
+    def _written_names(self, node: Any) -> Set[str]:
+        """Variables `node` may write: assignments and `&` / `&T` call arguments."""
+        out = _assigned_names(node)
+        for child in _walk_nodes(node):
+            if isinstance(child, CallExpr):
+                out |= self._collect_call_mutated_vars(child)
+        return out
+
+    def _rebound_lens(self, node: Any) -> Set[str]:
+        """`x.len` of every slice `x` that `node` may point somewhere else."""
+        names = set(_declared_names(node))
+        for child in _walk_nodes(node):
+            if isinstance(child, AssignStmt) and isinstance(child.target, IdentExpr):
+                names.add(child.target.name)
+            elif isinstance(child, CallExpr):
+                names |= self._collect_call_mutated_vars(child)
+        return {f"{n}.len" for n in names}
+
+    def _deferred_writes(self, node: Any) -> Set[str]:
+        out: Set[str] = set()
+        for child in _walk_nodes(node):
+            if isinstance(child, DeferStmt):
+                out |= self._written_names(child.body)
+        return out
+
+    def _shadows_in(self, node: Any) -> Set[str]:
+        return set(_declared_names(node)) & self._shadowed
+
+    def _before_effects(self, expr: Optional[Expr], ps: _PathState) -> _PathState:
+        """State to read `expr` in: a variable it writes through a call is unknown
+        for the whole expression, whatever the order of evaluation."""
+        muts = self._collect_call_mutated_vars(expr)
+        return self._havoc_vars(ps, muts) if muts else ps
+
+    def _unstable_params(self, callee: FnDef) -> Set[str]:
+        """Names whose value at return may differ from what the caller passed in."""
+        cached = self._unstable_cache.get(callee.name)
+        if cached is None:
+            saved = set(self._fn_addr_taken_vars)
+            params = [p.name for p in callee.params]
+            declared = params + _declared_names(callee.body)
+            cached = self._written_names(callee.body)
+            cached |= {n for n in declared if declared.count(n) > 1}
+            self._fn_addr_taken_vars = saved
+            self._unstable_cache[callee.name] = cached
+        return cached
 
     def _collect_call_mutated_vars(self, expr: Optional[Expr]) -> Set[str]:
         """Collect variables potentially mutated via `&x` / `by_ref` args inside `expr`."""
@@ -2323,6 +2379,9 @@ class _ContractVerifier:
         self._fn_path_truncated = False
         self._fn_var_types = {}
         self._fn_addr_taken_vars = set()
+        declared = [p.name for p in fdef.params] + _declared_names(fdef.body)
+        self._shadowed = {n for n in declared if declared.count(n) > 1}
+        self._stmt_exprs = []
 
         init_env: Dict[str, _Aff] = self._consts_visible_in(fdef)
         base_premises: List[_Ineq] = []
@@ -2407,6 +2466,12 @@ class _ContractVerifier:
             runtime_reason = "return_not_analyzed" if unchecked_return else ""
             violated_cex: Optional[Dict[str, int]] = None
             elina_st: Dict[str, int] = {"components_count": 0, "pruned_constraints": 0}
+            # A parameter redeclared in the body, or written by `defer`, no longer
+            # names here what it names in the signature.
+            stale = _read_names(ens_e) & {p.name for p in fdef.params}
+            if stale & (self._shadows_in(fdef.body) | self._deferred_writes(fdef.body)):
+                any_runtime = True
+                runtime_reason = "parameter_redeclared_or_deferred"
 
             for ret_st, ret_expr in return_pairs:
                 # Bind `result` to the return value expression (handling `if`/`match`/`ternary`/`min`/`max`/`abs`)
@@ -2414,6 +2479,7 @@ class _ContractVerifier:
                 if ret_expr is None:
                     ret_branches.append((ret_st, None))
                 else:
+                    ret_st = self._before_effects(ret_expr, ret_st)
                     self._expand_return_expr(ret_expr, ret_st, ret_branches)
                     if len(ret_branches) > MAX_DNF_BRANCHES:
                         self._fn_path_truncated = True
@@ -2777,7 +2843,11 @@ class _ContractVerifier:
             aa = _linearize_arith(a, caller_env, tc=self.tc, premises=premises)
             sub_env[p.name] = aa if aa is not None else _Aff.var(self._fresh_sym(p.name))
         out: List[_Ineq] = []
+        unstable = self._unstable_params(callee) & {p.name for p in callee.params}
         for ens in callee.ensures:
+            if _read_names(ens) & unstable:
+                # Proved about the callee's final value, not about what was passed.
+                continue
             dnf = _linearize_bool_dnf(ens, sub_env, negated=False, tc=self.tc, premises=premises)
             if dnf is not None and len(dnf) == 1:
                 out.extend(dnf[0])
@@ -2884,9 +2954,29 @@ class _ContractVerifier:
     def _check_expr_calls(self, fdef: FnDef, expr: Optional[Expr], st: _PathState) -> None:
         if expr is None:
             return
+        self._stmt_exprs.append(expr)
+        try:
+            self._check_calls_in(fdef, expr, st)
+        finally:
+            self._stmt_exprs.pop()
+
+    def _written_by_other_calls(self, call: CallExpr) -> Set[str]:
+        """What the other calls of the same expression may write before `call` runs.
+        A call that contains `call` runs after it, so it does not count."""
+        out: Set[str] = set()
+        for top in self._stmt_exprs:
+            for node in _walk_nodes(top):
+                if isinstance(node, CallExpr) and all(n is not call for n in _walk_nodes(node)):
+                    out |= self._collect_call_mutated_vars(node)
+        return out
+
+    def _check_calls_in(self, fdef: FnDef, expr: Expr, st: _PathState) -> None:
         if isinstance(expr, CallExpr):
             for a in expr.args:
                 self._check_expr_calls(fdef, a, st)
+            others = self._written_by_other_calls(expr)
+            if others:
+                st = self._havoc_vars(st, others)
             ct = self.tc.call_targets.get(id(expr))
             if ct is not None and ct.kind == "fn" and ct.name in self.fn_defs:
                 callee = self.fn_defs[ct.name]
@@ -3045,29 +3135,39 @@ class _ContractVerifier:
         for frame in reversed(self._loop_exits):
             if stmt.label is None or frame.label == stmt.label:
                 frame.seen.add(id(stmt))
+                if frame.forget:
+                    states = [self._havoc_vars(ps, frame.forget) for ps in states]
                 (frame.breaks if isinstance(stmt, BreakStmt) else frame.continues).extend(states)
                 return []
         return None
 
     def _forget_hidden_writes(self, stmt: Stmt, states: List[_PathState]) -> List[_PathState]:
-        """Forget variables written where the walk below does not follow the order of
-        execution: `defer`, per-row and parallel loops, blocks used as values, and
-        blocks left early with `=> :label`."""
+        """Forget variables written where the walk does not follow the order of
+        execution (`defer`, per-row and parallel loops, blocks used as values,
+        blocks left early with `=> :label`), inner declarations that shadow an
+        outer name, and the length of any slice that was pointed elsewhere."""
         hidden: Set[str] = set()
         if isinstance(stmt, (ForEachStmt, ParForStmt)):
-            hidden |= _assigned_names(stmt.body)
+            hidden |= self._written_names(stmt.body)
         elif isinstance(stmt, (LetStmt, ReturnStmt)):
-            hidden |= _assigned_names(stmt.init if isinstance(stmt, LetStmt) else stmt.value)
+            hidden |= self._written_names(stmt.init if isinstance(stmt, LetStmt) else stmt.value)
         elif isinstance(stmt, AssignStmt):
-            hidden |= _assigned_names(stmt.value)
+            hidden |= self._written_names(stmt.value)
         elif isinstance(stmt, ExprStmt):
             if any(isinstance(n, DeferStmt) for n in _walk_nodes(stmt.expr)) or any(
                 isinstance(n, BlockYieldStmt) and n.label is not None for n in _walk_nodes(stmt.expr)
             ):
-                hidden |= _assigned_names(stmt.expr)
-        if not hidden:
+                hidden |= self._written_names(stmt.expr)
+        if isinstance(stmt, LetStmt):
+            # `(a, b) := ...` is not followed at all.
+            if not isinstance(stmt.bind, IdentBind):
+                hidden |= set(_declared_names(stmt.bind))
+        elif not isinstance(stmt, AssignStmt):
+            hidden |= self._shadows_in(stmt)
+        lens = self._rebound_lens(stmt)
+        if not hidden and not lens:
             return states
-        return [self._havoc_vars(ps, hidden) for ps in states]
+        return [self._havoc_vars(ps, hidden | (lens & ps.env.keys())) for ps in states]
 
     def _exec_stmt_no_fn(
         self,
@@ -3078,6 +3178,20 @@ class _ContractVerifier:
         jumped = self._take_jump(stmt, states)
         if jumped is not None:
             return jumped
+        if isinstance(stmt, (WhileStmt, ForStmt, DeferStmt)):
+            # Loops inside a value block are not followed here.
+            writes = self._written_names(stmt)
+            lens = self._rebound_lens(stmt)
+            return [self._havoc_vars(ps, writes | (lens & ps.env.keys())) for ps in states]
+        out = self._exec_stmt_no_fn_kind(stmt, states, return_pairs)
+        return self._forget_hidden_writes(stmt, out)
+
+    def _exec_stmt_no_fn_kind(
+        self,
+        stmt: Stmt,
+        states: List[_PathState],
+        return_pairs: List[Tuple[_PathState, Optional[Expr]]],
+    ) -> List[_PathState]:
         if isinstance(stmt, LetStmt) and isinstance(stmt.bind, IdentBind) and stmt.init is not None:
             bty = self.tc.bind_types.get(id(stmt.bind))
             if bty is not None:
@@ -3085,6 +3199,7 @@ class _ContractVerifier:
             call_muts = self._collect_call_mutated_vars(stmt.init)
             nxt: List[_PathState] = []
             for ps in states:
+                ps = self._before_effects(stmt.init, ps)
                 brs = _linearize_arith_branches(stmt.init, ps.env, tc=self.tc, premises=ps.premises)
                 if brs is not None:
                     for g, a in brs:
@@ -3103,6 +3218,7 @@ class _ContractVerifier:
             if isinstance(stmt.target, IdentExpr):
                 nxt = []
                 for ps in states:
+                    ps = self._before_effects(stmt.value, ps)
                     rhs_e: Expr = stmt.value
                     if stmt.op is not None:
                         rhs_e = BinExpr(op=stmt.op, left=stmt.target, right=stmt.value, span=stmt.span)
@@ -3249,6 +3365,7 @@ class _ContractVerifier:
                 if stmt.init is not None:
                     self._check_expr_calls(fdef, stmt.init, ps)
                     call_muts = self._collect_call_mutated_vars(stmt.init)
+                    ps = self._before_effects(stmt.init, ps)
                     if (isinstance(stmt.init, IfExpr) and stmt.init.else_branch is not None) or isinstance(
                         stmt.init, MatchExpr
                     ):
@@ -3326,6 +3443,7 @@ class _ContractVerifier:
             if isinstance(stmt.target, IdentExpr):
                 nxt = []
                 for ps in states:
+                    ps = self._before_effects(stmt.value, ps)
                     rhs_e: Expr = stmt.value
                     if stmt.op is not None:
                         rhs_e = BinExpr(op=stmt.op, left=stmt.target, right=stmt.value, span=stmt.span)
@@ -4000,14 +4118,23 @@ class _ContractVerifier:
         condition ended it, so the paths that left with `break` are added back."""
         mut_vars = (
             _collect_mutated_vars(stmt.body, self.tc)
-            | _assigned_names(stmt.body)
+            | self._written_names(stmt.body)
             | self._collect_call_mutated_vars(stmt.cond)
         )
+        lens = self._rebound_lens(stmt)
+        mut_vars |= {n for n in lens if any(n in ps.env for ps in entry_states)}
+        # Inside the loop a written name is its own symbol, so whatever still
+        # refers to its earlier value (`m := n`, a premise) gets another one.
+        entry_states = [
+            _rename_syms(ps, {v: self._fresh_sym(v) for v in sorted(mut_vars)})
+            for ps in entry_states
+        ]
         if stmt.cond_inits:
             mut_vars |= {ci.name for ci in stmt.cond_inits}
             return self._give_up_on_loop(fdef, stmt, entry_states, mut_vars)
         jumps = _loop_jumps(stmt.body, stmt.label)
-        frame = _LoopExits(stmt.label)
+        forget = self._deferred_writes(stmt.body) | self._shadows_in(stmt.body)
+        frame = _LoopExits(stmt.label, forget=forget)
         self._loop_exits.append(frame)
         try:
             exits = self._verify_while_states(fdef, stmt, entry_states, return_pairs, mut_vars, frame, latch)
@@ -4278,6 +4405,12 @@ class _ContractVerifier:
                 if q_invs:
                     ind_states = [ps.clone_with(add_quad_premises=q_invs) for ps in ind_states]
 
+        # A condition that writes through a call does so after the invariant was
+        # last known to hold.
+        cond_muts = self._collect_call_mutated_vars(stmt.cond)
+        if cond_muts:
+            ind_states = [self._havoc_vars(ps, cond_muts) for ps in ind_states]
+
         # Enter loop body under `invariant ∧ cond`
         guard_states: List[_PathState] = []
         for ps in ind_states:
@@ -4325,6 +4458,22 @@ class _ContractVerifier:
                     tc=self.tc,
                     havoc_syms=gs.havoc_syms,
                 )
+                if st_c == TIER_RUNTIME:
+                    self._record_result(
+                        fn_name=fdef.name,
+                        kind="loop_decreases",
+                        expr_id=id(dec_e),
+                        obligation_text=f"decreases({dec_txt}) >= 0",
+                        span=dec_e.span,
+                        status=TIER_RUNTIME,
+                        certs=[],
+                        cex=None,
+                        cg_cuts=n_cg,
+                        reason=reason,
+                        err_code="E5205",
+                        err_kind="nonlinear_contract_unproved",
+                        err_msg="",
+                    )
                 if st_c == TIER_VIOLATED:
                     self._record_result(
                         fn_name=fdef.name,
@@ -4348,6 +4497,8 @@ class _ContractVerifier:
         for idx_g, gs in enumerate(guard_states):
             pre_aff = pre_dec_vals[idx_g][1] if idx_g < len(pre_dec_vals) else None
             post_list = self._exec_block(fdef, stmt.body, [gs], return_pairs, exec_tail=True)
+            if frame.forget:
+                post_list = [self._havoc_vars(ps, frame.forget) for ps in post_list]
             if frame.continues:
                 # `continue` starts the next iteration too, after the `for` step if any.
                 skipped, frame.continues = frame.continues, []
@@ -4550,12 +4701,17 @@ class _ContractVerifier:
         return_pairs: List[Tuple[_PathState, Optional[Expr]]],
     ) -> List[_PathState]:
         """Desugar `for v in start..end` into equivalent init/step/decreases check."""
-        body_writes = _collect_mutated_vars(stmt.body, self.tc) | _assigned_names(stmt.body)
+        body_writes = _collect_mutated_vars(stmt.body, self.tc) | self._written_names(stmt.body)
         mut_vars = body_writes | {stmt.var}
         if stmt.invariants or stmt.decreases is not None:
             # The range is fixed on entry; the desugaring below would re-read `end`.
             end_reads = {n.name for n in _walk_nodes(stmt.end) if isinstance(n, IdentExpr)}
-            if end_reads & mut_vars or self._collect_call_mutated_vars(stmt.end):
+            if (
+                end_reads & mut_vars
+                or self._collect_call_mutated_vars(stmt.end)
+                or stmt.var in _declared_names(stmt.body)
+                or stmt.var in self._deferred_writes(stmt.body)
+            ):
                 return self._give_up_on_loop(fdef, stmt, entry_states, mut_vars)
         if not stmt.invariants and stmt.decreases is None:
             havoc_states: List[_PathState] = []
@@ -4643,6 +4799,45 @@ def _bound_names(fdef: FnDef) -> Set[str]:
     return names
 
 
+def _declared_names(node: Any) -> List[str]:
+    """Every variable declared under `node`, once per declaration."""
+    out: List[str] = []
+    for child in _walk_nodes(node):
+        if isinstance(child, (IdentBind, VarPat, ClosureParam, Param)):
+            out.append(child.name)
+        elif isinstance(child, (ForStmt, ForEachStmt, ParForStmt, ParReduceExpr)):
+            out.append(child.var)
+        elif isinstance(child, CondInit) and child.kind == "decl":
+            out.append(child.name)
+    return out
+
+
+def _read_names(node: Any) -> Set[str]:
+    return {n.name for n in _walk_nodes(node) if isinstance(n, IdentExpr)}
+
+
+def _rename_poly(poly: Poly, names: Mapping[str, str]) -> Poly:
+    return Poly.from_dict(
+        {tuple((names.get(v, v), k) for v, k in mono): c for mono, c in poly.terms}
+    )
+
+
+def _rename_syms(ps: _PathState, names: Mapping[str, str]) -> _PathState:
+    """`ps` with its symbols renamed. The variable names keying `env` are unchanged."""
+
+    def _co(coeffs: Tuple[Tuple[str, int], ...]) -> Tuple[Tuple[str, int], ...]:
+        return tuple(sorted((names.get(v, v), k) for v, k in coeffs))
+
+    return _PathState(
+        premises=tuple(_Ineq(_co(q.coeffs), q.rhs) for q in ps.premises),
+        env={k: _Aff(_co(a.coeffs), a.const) for k, a in ps.env.items()},
+        fresh_counter=ps.fresh_counter,
+        havoc_syms=frozenset(names.get(v, v) for v in ps.havoc_syms),
+        poly_env={names.get(k, k): _rename_poly(q, names) for k, q in ps.poly_env.items()},
+        quad_premises=tuple(_rename_poly(q, names) for q in ps.quad_premises),
+    )
+
+
 def _assigned_names(node: Any) -> Set[str]:
     """Every variable written by a statement anywhere under `node`."""
     out: Set[str] = set()
@@ -4678,6 +4873,8 @@ def _loop_jumps(body: Block, label: Optional[str]) -> Set[int]:
 @dataclass
 class _LoopExits:
     label: Optional[str]
+    # Written by a `defer` or redeclared in the body: unknown once a path leaves it.
+    forget: Set[str] = field(default_factory=set)
     breaks: List[_PathState] = field(default_factory=list)
     continues: List[_PathState] = field(default_factory=list)
     seen: Set[int] = field(default_factory=set)

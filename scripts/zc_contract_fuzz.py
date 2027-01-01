@@ -63,6 +63,9 @@ class Gen:
             kinds += ["break", "continue", "break"]
         if depth < 2:
             kinds += ["defer"]
+        if depth > 0:
+            # Directly in the enclosing block, which may be a loop body.
+            kinds += ["bare_defer", "shadow"]
         kind = r.choice(kinds)
         if kind == "set":
             return ("set", self.var(), self.const())
@@ -76,6 +79,10 @@ class Gen:
             if len(loops) > 1 and r.random() < 0.4:
                 label = loops[0]
             return (kind, label)
+        if kind == "bare_defer":
+            return ("defer", ("set", self.var(), self.const()))
+        if kind == "shadow":
+            return ("shadow", self.var(), self.const())
         if kind == "defer":
             return ("block", [("defer", ("set", self.var(), self.const()))] + self.stmts(depth + 1, loops, names))
         self.loop_id += 1
@@ -130,7 +137,7 @@ def show_cond(c: tuple) -> str:
 def show(s: tuple, ind: str) -> list[str]:
     inner = ind + "    "
     k = s[0]
-    if k == "let":
+    if k in ("let", "shadow"):
         return [f"{ind}let mut {s[1]}: u32 = {s[2]}"]
     if k == "set":
         return [f"{ind}{s[1]} = {s[2]}"]
@@ -214,15 +221,24 @@ def holds(c: tuple, env: dict) -> bool:
 
 def run_block(stmts: list, env: dict) -> None:
     deferred: list = []
+    outer: dict = {}
     try:
         for s in stmts:
             if s[0] == "defer":
-                deferred.append(s[1])
+                deferred.append((s[1], s[1][1] in outer))
+            elif s[0] == "shadow":
+                outer.setdefault(s[1], env[s[1]])
+                env[s[1]] = s[2]
             else:
                 run(s, env)
     finally:
-        for d in reversed(deferred):
-            run(d, env)
+        # A `defer` writes the variable that was in scope where it was written.
+        for d, on_inner in reversed(deferred):
+            if d[1] in outer and not on_inner:
+                outer[d[1]] = d[2]
+            else:
+                run(d, env)
+        env.update(outer)
 
 
 def run_body(body: list, env: dict, label: str) -> bool:
@@ -271,21 +287,21 @@ def run(s: tuple, env: dict) -> None:
     elif k == "while":
         _, label, iv, n, invs, dec, body = s
         env[iv] = 0
+        before = None
         while True:
             if not all(holds(c, env) for c in invs):
                 raise Violation("invariant")
             if not env[iv] < n:
                 break
-            before = None
             if dec:
-                before = measure(dec, env)
-                if before < 0:
+                # Compared at the start of each iteration: that is what ends a loop.
+                now = measure(dec, env)
+                if now < 0 or (before is not None and not now < before):
                     raise Violation("decreases")
+                before = now
             env[iv] += 1
             if not run_body(body, env, label):
                 break
-            if dec and not measure(dec, env) < before:
-                raise Violation("decreases")
 
 
 def truth(fn: dict, x: int) -> tuple[str, int]:

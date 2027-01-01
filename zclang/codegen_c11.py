@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple, Union
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
@@ -619,6 +619,8 @@ class _ScopeCleanup:
     c_expr: str
     extra: str = ""
     body: Optional[Block] = None
+    # Bindings in scope where a `defer` was written; its body names those.
+    scopes: Optional[List[Dict[str, Any]]] = None
 
 
 @dataclass
@@ -690,6 +692,21 @@ class _C11Codegen:
             set(contract_report.proved_expr_ids) if contract_report is not None else set()
         )
         self._contracts_mode = contracts_mode
+        # A fused group runs its loops as one and would drop their checks.
+        for block_id, groups in list(self._fusion_groups_by_block.items()):
+            kept = {
+                k: g for k, g in groups.items()
+                if not any(
+                    isinstance(lp, ForStmt) and self._loop_checks(lp) != ((), None)
+                    for lp in g.loop_stmts
+                )
+            }
+            if len(kept) != len(groups):
+                # shortcut: one checked loop disables every fusion of the function's
+                # blocks, filter per group once dead-temp ownership is tracked per group
+                self._fusion_groups_by_block = {}
+                self._fusion_elided_let_ids = set()
+                break
         self._trap_assumes = trap_assumes
         self._emit_gpu = emit_gpu
         self._gpu_bundles_sink = gpu_bundles_sink
@@ -2621,6 +2638,18 @@ class _C11Codegen:
     def _emit_line(self, line: str) -> None:
         self._stmts.append(("    " * self._indent) + line)
 
+    def _emit_deferred_body(self, cl: _ScopeCleanup) -> None:
+        """Emit a `defer` body at an exit, with the names it had where it was written:
+        a later declaration of the same name must not capture them."""
+        assert cl.body is not None
+        exit_scopes = self._scopes
+        if cl.scopes is not None:
+            self._scopes = [dict(sc) for sc in cl.scopes]
+        try:
+            self._emit_block_expr(cl.body, expect_unit=True)
+        finally:
+            self._scopes = exit_scopes
+
     def _emit_cleanup_list(
         self,
         cleanups: List[_ScopeCleanup],
@@ -2660,20 +2689,20 @@ class _C11Codegen:
             elif cl.kind == "defer_block" and cl.body is not None:
                 self._emit_line("{")
                 self._indent += 1
-                self._emit_block_expr(cl.body, expect_unit=True)
+                self._emit_deferred_body(cl)
                 self._indent -= 1
                 self._emit_line("}")
             elif cl.kind == "errdefer_block" and cl.body is not None:
                 if is_err:
                     self._emit_line("{")
                     self._indent += 1
-                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._emit_deferred_body(cl)
                     self._indent -= 1
                     self._emit_line("}")
                 elif err_cond is not None:
                     self._emit_line(f"if ({err_cond}) {{")
                     self._indent += 1
-                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._emit_deferred_body(cl)
                     self._indent -= 1
                     self._emit_line("}")
             elif cl.kind == "region":
@@ -4879,9 +4908,11 @@ class _C11Codegen:
 
         # Certified Algebraic Recursion Lifting (Wave 6 Pillar 1 APA):
         # Unipotent O(1), 2-adic & F_p Chebyshev, Standard/Tropical M^n, Carleman, Riccati PGL_2, Rank-1 Monoid
+        has_loop_checks = self._has_loop_checks(fdef.body)
         apa_plan = None
         if (
             memo_info is None
+            and not has_loop_checks
             and not needs_reg
             and not fdef.ensures
             and fdef.name != "main"
@@ -4923,6 +4954,7 @@ class _C11Codegen:
                 and not fdef.ensures
                 and not needs_reg
                 and not requires_in_loop
+                and not has_loop_checks
                 and self._try_emit_monoid_tce_loop(fdef, finfo, param_vbs, tce_ctx)
             ):
                 pass
@@ -6458,6 +6490,7 @@ class _C11Codegen:
                     kind="errdefer_block" if stmt.is_errdefer else "defer_block",
                     c_expr="",
                     body=stmt.body,
+                    scopes=[dict(sc) for sc in self._scopes],
                 )
             )
             return
@@ -9498,8 +9531,21 @@ class _C11Codegen:
                 return all(_is_pure_while_cond(opnd) for opnd in e.operands)
             return False
 
+        invs, dec = self._loop_checks(stmt)
+        dec_state = None
+        if dec is not None:
+            self._emit_line("{")
+            self._indent += 1
+            dec_state = self._declare_decreases(dec)
+
         emitted_native_while = False
-        if not has_inits and opt_unwrap_name is None and _is_pure_while_cond(stmt.cond):
+        if (
+            not has_inits
+            and opt_unwrap_name is None
+            and not invs
+            and dec is None
+            and _is_pure_while_cond(stmt.cond)
+        ):
             pre_len = len(self._stmts)
             c_cond = self._emit_expr(stmt.cond)
             if len(self._stmts) == pre_len:
@@ -9515,6 +9561,9 @@ class _C11Codegen:
             self._indent += 1
             if has_inits:
                 self._push_scope()
+            else:
+                # Before the condition: the invariant also holds when it ends the loop.
+                self._emit_invariant_checks(invs)
             if opt_unwrap_name is not None:
                 ci = stmt.cond_inits[0]
                 opt_ty = self.tc.type_of(ci.init)
@@ -9566,6 +9615,11 @@ class _C11Codegen:
                 # At the start of each iteration body, `stmt.cond` is guaranteed true
                 self._extract_cond_facts(stmt.cond, True, self._guard_state)
 
+        if has_inits:
+            # Names bound by the condition are only in scope from here.
+            self._emit_invariant_checks(invs)
+        if dec is not None and dec_state is not None:
+            self._emit_decreases_check(dec, dec_state)
         self._loop_frames.append(frame)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
@@ -9580,6 +9634,9 @@ class _C11Codegen:
         self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
+        if dec is not None:
+            self._indent -= 1
+            self._emit_line("}")
 
     def _try_emit_stride_fill_while(
         self,
@@ -9829,6 +9886,153 @@ class _C11Codegen:
         self._emit_line("}")
         return True
 
+    def _loop_checks(self, stmt: Union[WhileStmt, ForStmt]) -> Tuple[Tuple[Expr, ...], Optional[Expr]]:
+        """The `invariant` clauses and `decreases` of `stmt` that nothing proved."""
+        if self._contracts_mode == "assume":
+            return ((), None)
+        invs = tuple(e for e in stmt.invariants if id(e) not in self._contract_proved_ids)
+        dec = stmt.decreases
+        if dec is not None and id(dec) in self._contract_proved_ids:
+            dec = None
+        return (invs, dec)
+
+    def _has_loop_checks(self, node: Any) -> bool:
+        if isinstance(node, (tuple, list)):
+            return any(self._has_loop_checks(c) for c in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, (WhileStmt, ForStmt)) and self._loop_checks(node) != ((), None):
+            return True
+        return any(self._has_loop_checks(getattr(node, f.name)) for f in fields(node))
+
+    def _emit_loop_assert(self, cond_c: str, what: str) -> None:
+        fn_name = self._cur_fn.name if self._cur_fn is not None else "?"
+        self._emit_line(f'zc_rt_assert({cond_c}, "loop {what} failed in {fn_name}");')
+
+    def _emit_checks_guarded(self, emit: Callable[[], None]) -> None:
+        if self._contracts_mode == "debug":
+            self._emit_line("#ifndef NDEBUG")
+            emit()
+            self._emit_line("#endif")
+        else:
+            emit()
+
+    def _emit_invariant_checks(self, invs: Tuple[Expr, ...]) -> None:
+        def _emit() -> None:
+            for inv in invs:
+                self._emit_line("{")
+                self._indent += 1
+                self._emit_loop_assert(_strip_outer_parens(self._emit_expr(inv)), "invariant")
+                self._indent -= 1
+                self._emit_line("}")
+
+        if invs:
+            self._emit_checks_guarded(_emit)
+
+    def _declare_decreases(self, dec: Optional[Expr]) -> Optional[Tuple[str, str, str, bool]]:
+        """Variables holding the variant of the previous iteration."""
+        if dec is None:
+            return None
+        ty = self.tc.type_of(dec)
+        if not is_int_type(ty):
+            ty = I64_TY
+        prev, seen = self._fresh_tmp("vprev"), self._fresh_tmp("vseen")
+        c_ty = self._c_val_type(ty)
+        self._emit_line(f"{c_ty} {prev} = 0;")
+        self._emit_line(f"bool {seen} = false;")
+        self._emit_line(f"(void){prev}; (void){seen};")
+        return c_ty, prev, seen, is_unsigned_int_type(ty)
+
+    def _emit_decreases_check(self, dec: Expr, state: Tuple[str, str, str, bool]) -> None:
+        """At the start of an iteration: the variant is not negative and has
+        strictly decreased since the previous one, so the loop ends."""
+        c_ty, prev, seen, unsigned = state
+
+        def _emit() -> None:
+            self._emit_line("{")
+            self._indent += 1
+            cur = self._fresh_tmp("vcur")
+            self._emit_line(f"{c_ty} {cur} = {self._emit_expr(dec)};")
+            if not unsigned:
+                self._emit_loop_assert(f"{cur} >= 0", "decreases")
+            self._emit_loop_assert(f"!{seen} || {cur} < {prev}", "decreases")
+            self._emit_line(f"{prev} = {cur};")
+            self._emit_line(f"{seen} = true;")
+            self._indent -= 1
+            self._emit_line("}")
+
+        self._emit_checks_guarded(_emit)
+
+    def _emit_checked_for_loop(
+        self,
+        stmt: ForStmt,
+        idx_ty: Type,
+        idx_c_ty: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> None:
+        """A `for` loop that owes run-time checks: plain C, no hoisting, no unrolling."""
+        invs, dec = self._loop_checks(stmt)
+        muts, _ = self._collect_mutated_in_block(stmt.body)
+        for nm in muts:
+            vb = self._lookup_var(nm)
+            if vb is not None:
+                self._record_var_mutation(vb.c_name)
+        saved_gs = self._guard_state
+        self._guard_state = saved_gs.copy()
+        self._emit_line("{")
+        self._indent += 1
+        self._push_scope()
+        c_var = self._fresh_c_var(stmt.var)
+        self._bind_var(
+            _VarBinding(zc_name=stmt.var, c_name=c_var, ty=idx_ty, mult=Mult.MANY, storage=None)
+        )
+        dec_state = self._declare_decreases(dec)
+        frame = _LoopFrame(
+            label=stmt.label,
+            cleanup_depth=len(self._cleanup_stack),
+            brk_label=self._fresh_tmp("lbrk"),
+            cont_label=self._fresh_tmp("lcont"),
+        )
+        self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+        if stmt.inclusive:
+            done = self._fresh_tmp("idone")
+            self._emit_line(f"bool {done} = false;")
+            step = f"({c_var} == {end_tmp}) ? (void)({done} = true) : (void)(++{c_var})"
+            self._emit_line(f"for (; !{done}; {step}) {{")
+        else:
+            self._emit_line(f"for (;; ++{c_var}) {{")
+        self._indent += 1
+        self._emit_invariant_checks(invs)
+        cmp_op = "<=" if stmt.inclusive else "<"
+        self._emit_line(f"if (!({c_var} {cmp_op} {end_tmp})) {{ break; }}")
+        if dec is not None and dec_state is not None:
+            self._emit_decreases_check(dec, dec_state)
+        self._loop_frames.append(frame)
+        try:
+            self._emit_block_expr(stmt.body, expect_unit=True)
+        finally:
+            self._loop_frames.pop()
+        if frame.cont_used:
+            self._emit_line(f"{frame.cont_label}: ;")
+        self._indent -= 1
+        self._emit_line("}")
+        if stmt.inclusive and invs and isinstance(idx_ty, PrimTy) and idx_ty.name in _INT_TYPE_BOUNDS:
+            # The invariant also holds after the last step, when that step exists.
+            top = _INT_TYPE_BOUNDS[idx_ty.name][1]
+            self._emit_line(f"if ({done} && (uint64_t){end_tmp} != UINT64_C({top})) {{")
+            self._indent += 1
+            self._emit_line(f"++{c_var};")
+            self._emit_invariant_checks(invs)
+            self._indent -= 1
+            self._emit_line("}")
+        if frame.brk_used:
+            self._emit_line(f"{frame.brk_label}: ;")
+        self._pop_scope(emit_cleanup=True)
+        self._indent -= 1
+        self._emit_line("}")
+        self._guard_state = saved_gs
+
     def _emit_while_stmt(self, stmt: WhileStmt) -> None:
         mut_names, inc_steps = self._collect_mutated_in_block(stmt.body)
         for ci in stmt.cond_inits:
@@ -9913,6 +10117,11 @@ class _C11Codegen:
             loop_entry_gs.refine_bound(cn, 0, 0xFFFFFFFF + 1000000)
         for cn in preserve_inductive_nonneg_c:
             loop_entry_gs.nonneg_invariants.add(cn)
+
+        if self._loop_checks(stmt) != ((), None):
+            # No unroller, no hoisting: one iteration at a time, checked.
+            self._emit_while_body_raw(stmt, loop_entry_gs)
+            return
 
         # Wave 12: General-purpose, strictly fail-closed 4x constant-stride fill unroller
         if self._try_emit_stride_fill_while(stmt, mut_names, loop_entry_gs):
@@ -11721,6 +11930,10 @@ class _C11Codegen:
         end_tmp = self._fresh_tmp("end")
         self._emit_line(f"{idx_c_ty} {start_tmp} = {s_val};")
         self._emit_line(f"{idx_c_ty} {end_tmp} = {e_val};")
+
+        if self._loop_checks(stmt) != ((), None):
+            self._emit_checked_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
+            return
 
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
@@ -19751,8 +19964,12 @@ class _C11Codegen:
         if self._contracts_mode == "assume":
             self._emit_line("/* [ZC CONTRACT ASSUMED] ensures(...) */")
             return
+        param_names = {p.name for p in fdef.params}
+        params = [vb for name, vb in self._scopes[0].items() if name in param_names]
         self._push_scope()
         try:
+            for vb in params:
+                self._bind_var(vb)
             if ret_tmp is not None:
                 self._bind_var(
                     _VarBinding(
