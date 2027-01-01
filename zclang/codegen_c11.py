@@ -22322,9 +22322,11 @@ class _C11Codegen:
                 defs.append("}")
                 if isinstance(cty, FixedArrayTy):
                     # Element access to an array column, without copying the array.
+                    # The caller may write through it: mark first, or a diff misses it.
                     defs.append(
                         f"static inline ZC_MAYBE_UNUSED {c_ty} *zc_tbl_{tm}_ref_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
                     )
+                    defs.append(f"    zc_table_mark_dirty(tbl, st, {cid}u, di);")
                     defs.append(f"    return ({c_ty} *)(void *)(zc_table_col_bytes_ptr(tbl, st, {cid}u) + (size_t)di * sizeof({c_ty}));")
                     defs.append("}")
             defs.append("")
