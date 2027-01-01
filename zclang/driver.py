@@ -1590,6 +1590,8 @@ def build_cc_compile_flags(
     if cc_kind in ("clang", "zig"):
         # One long `a + b + ...` becomes that many parentheses; Clang stops at 256 by default.
         flags.append("-fbracket-depth=8192")
+        # `-march=native` on recent x86 makes Clang warn about its own feature list.
+        flags.extend(["-Wno-unknown-warning-option", "-Wno-invalid-feature-combination"])
     if tiny:
         flags.extend(["-ffunction-sections", "-fdata-sections"])
     if cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0":

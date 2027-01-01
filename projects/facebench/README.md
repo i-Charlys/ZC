@@ -60,26 +60,33 @@ lui dit où le fichier a changé, et la modification ne déplace pas les octets
 il faut construire son arbre (plus de 200 ms) et comparer directement (17 ms)
 vaut mieux.
 
-## C. Calcul et accès dispersés, face à C seul (ms)
+## C. Calcul et accès dispersés, code simple (ms)
 
-`calcul/k.zc` et `calcul/k.c`, mêmes boucles, mêmes réponses, 3 passages.
-`gcc -O3 -march=native -o kc k.c` et `zc k.zc -o kz --march native`.
+Mêmes boucles écrites simplement dans `calcul/k.c`, `k.rs`, `go/k.go` et
+`k.zc`, mêmes réponses, médianes de 5 sur la VM.
 
-| | C | ZC |
-|---|---:|---:|
-| somme de produits d'entiers | 21 | 29 |
-| produit de matrices (flottants) | 6 | 37 |
-| lectures à des places imprévisibles | 48 | 49 |
-| histogramme | 114 | 114 |
-| suite de Syracuse | 214 | 237 |
+| | C gcc | C clang | Rust | Rust avec contrôle | Go | ZC (gcc) | ZC (clang) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| somme de produits d'entiers | 22 | 24 | 26 | 69 | 46 | 31 | 28 |
+| produit de matrices (flottants) | 6 | 10 | 12 | 12 | 38 | 41 | 6 |
+| lectures à des places imprévisibles | 49 | 45 | 49 | 49 | 50 | 51 | 49 |
+| histogramme | 114 | 112 | 114 | 114 | 113 | 114 | 112 |
+| suite de Syracuse | 214 | 130 | 135 | 198 | 228 | 238 | 232 |
 
-- ZC arrête le programme sur un dépassement d'entier, C non. La somme de
-  produits était à 58 ms ; elle est vérifiée par blocs de 1024 depuis. Avec
-  `+%` et `*%` (sans vérification), ZC fait 21 ms comme C.
-- Le produit de matrices garde des contrôles d'index dans la boucle intérieure
-  (9 ms avec `i *% n +% j`). Corrigé dans la
-  [PR 9](https://github.com/i-Charlys/ZC/pull/9), pas encore dans cette branche :
-  compilé avec elle, le même programme fait 6 ms, comme C.
+Options : `gcc` et `clang` `-O3 -march=native`, Rust `opt-level=3
+target-cpu=native codegen-units=1` (avec contrôle : `-C overflow-checks=on`),
+Go `GOAMD64=v3`, ZC `--march native` (`--cc clang` pour la dernière colonne).
+
+- ZC arrête le programme sur un dépassement d'entier. C, Go et Rust en release
+  ne le font pas. À contrôle égal (Rust avec contrôle), ZC est devant sur la
+  somme (28 contre 69) et sur les matrices avec clang, derrière sur Syracuse.
+- La somme de produits était à 58 ms ; elle est vérifiée par blocs de 1024
+  depuis.
+- Syracuse : le contrôle de `3 * x + 1` empêche le calcul sans branchement. En
+  écrivant `3 *% x +% 1`, ZC avec clang fait 128 ms, comme C clang.
+- Le produit de matrices garde des contrôles avec gcc. Corrigé dans la
+  [PR 9](https://github.com/i-Charlys/ZC/pull/9), pas encore dans cette branche
+  (6 ms avec elle). Avec clang, 6 ms dès maintenant.
 - Compiler la version ZC du banc prend 3,0 s, contre 0,4 s en C, 2,9 s en Go et
   6 s en Rust (compilations propres). ZC passe par gcc : il ne peut pas être
   plus rapide que C ici.
