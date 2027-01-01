@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import pathlib
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -35,7 +36,7 @@ fn main() -> i64 {
         exe = pathlib.Path(td) / "io_test"
         src.write_text(code, encoding="utf-8")
         b = subprocess.run(
-            [str(ZC_BIN), str(src), "-o", str(exe)],
+            [sys.executable, str(ZC_BIN), str(src), "-o", str(exe)],
             cwd=str(ROOT),
             capture_output=True,
             text=True,

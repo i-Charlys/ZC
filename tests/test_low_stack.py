@@ -5,6 +5,7 @@ from __future__ import annotations
 import pathlib
 import resource
 import subprocess
+import sys
 import tempfile
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
@@ -26,7 +27,7 @@ def test_examples_run_under_256kib_stack() -> None:
         for ex in examples:
             exe = tdp / ex.stem
             b = subprocess.run(
-                [str(ZC_BIN), str(ex), "-o", str(exe), "--opt", "O2"],
+                [sys.executable, str(ZC_BIN), str(ex), "-o", str(exe), "--opt", "O2"],
                 cwd=str(ROOT),
                 capture_output=True,
                 text=True,
