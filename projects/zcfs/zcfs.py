@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""zcfs RULES.zc STORE MOUNTPOINT: a directory where a file is a ZC rule.
+"""zcfs RULES.zc STORE MOUNTPOINT: a directory where a file is a ZC rule (as root).
 
 MOUNTPOINT/in/NAME is an ordinary file, kept in STORE/in.
 MOUNTPOINT/RULE/NAME is what RULE makes of it, computed when read.
@@ -63,69 +63,73 @@ def find_rules(path: Path):
     return rules
 
 
+def dispatch(rules):
+    """The functions engine.zc calls: rule number to rule. `fingerprint` is the
+    last one, built into the engine."""
+    names = [n for n, _ in rules] + ["fingerprint"]
+    kinds = [k for _, k in rules] + ["PRINT"]
+
+    def chain(kind, body, other):
+        arms = [f"    if i == {i}u64 {{ {body(n)} }}\n" for i, (n, k) in enumerate(rules) if k == kind]
+        return "".join(arms) + f"    {other}\n"
+
+    out = [f"fn rule_count() -> u64 {{ {len(names)}u64 }}\n"]
+    out.append("fn rule_kind(i: u64) -> u32 {\n"
+               + "".join(f"    if i == {i}u64 => return KIND_{k}\n" for i, k in enumerate(kinds))
+               + "    0u32\n}\n")
+    out.append("fn rule_name(i: u64, out: u8[]) -> u64 {\n"
+               + "".join(f'    if i == {i}u64 {{\n        s := "{n}"\n        for k in 0u64..u64(s.len) '
+                         f"{{ out[k] = s[k] }}\n        return u64(s.len)\n    }}\n" for i, n in enumerate(names))
+               + "    0u64\n}\n")
+    out.append("fn rule_filter(i: u64, line: const u8[]) -> bool {\n"
+               + chain("FILTER", lambda n: f"return {n}(line)", "assert(len(line) < 0, \"no such filter\")\n    false")
+               + "}\n")
+    out.append("fn rule_map(i: u64, input: const u8[], out: u8[]) -> i64 {\n"
+               + chain("MAP", lambda n: f"return {n}(input, out)", "assert(len(input) + len(out) < 0, \"no such map\")\n    0")
+               + "}\n")
+    out.append("fn rule_byte(i: u64, buf: u8[]) {\n"
+               + chain("BYTE", lambda n: f"for k in 0u64..u64(buf.len) {{ buf[k] = {n}(buf[k]) }}\n        return",
+                       "assert(len(buf) < 0, \"no such byte rule\")")
+               + "}\n")
+    # shortcut: a key is cut at the room given (4 KiB); no rule here makes longer ones.
+    out.append("fn rule_key(i: u64, line: const u8[], out: u8[]) -> u64 {\n"
+               + chain("COUNT", lambda n: f"key := {n}(line)\n        n := min(u64(key.len), u64(out.len))\n"
+                       "        for k in 0u64..n { out[k] = key[k] }\n        return n",
+                       "assert(len(line) + len(out) < 0, \"no such count\")\n    0u64")
+               + "}\n")
+    return "\n".join(out)
+
+
 def build(rules_zc: Path, build_dir: Path):
-    """Compile the rules to a library with one C entry point per rule."""
+    """One program: the engine, the rules and the dispatch between them."""
     rules = find_rules(rules_zc)
+    if len(rules) > 8:
+        sys.exit("zcfs: at most 8 rules")
     build_dir.mkdir(parents=True, exist_ok=True)
-    c_file = build_dir / "rules.c"
+    (build_dir / "rules.zc").write_text(rules_zc.read_text())
+    main_zc = build_dir / "main.zc"
+    main_zc.write_text('import "rules.zc"\n' + (HERE / "engine.zc").read_text() + "\n" + dispatch(rules))
+    daemon = build_dir / "zcfsd"
     subprocess.run(
-        [str(ROOT / "bin" / "zc"), str(rules_zc), "--emit-lib", "--emit-c", str(c_file)],
+        [str(ROOT / "bin" / "zc"), str(main_zc), "-o", str(daemon), "--opt", "O3", "--march", "native"],
         check=True,
         stdout=subprocess.DEVNULL,
     )
-    code = c_file.read_text()
-    glue = ['\n#include "zcfs_rule.h"\n']
-    for name, kind in rules:
-        proto = re.search(r"static inline (\w+) zc_fn_%s\(([^)]*)\);" % name, code)
-        if not proto:
-            sys.exit(f"zcfs: cannot find `{name}` in the compiled rules")
-        types = [p.strip().split()[0] for p in proto.group(2).split(",")]
-        arg = f"({types[0]}){{ .data = in, .len = (uint32_t)n }}"
-        if kind == "BYTE":
-            body = f"(void)cap; for (int64_t i = 0; i < n; i++) out[i] = zc_fn_{name}(in[i]); return n;"
-        elif kind == "FILTER":
-            body = f"(void)out; (void)cap; return zc_fn_{name}({arg}) ? 1 : 0;"
-        elif kind == "COUNT":
-            body = (f"{proto.group(1)} key = zc_fn_{name}({arg}); (void)cap;\n"
-                    "    if (key.len) *(const uint8_t **)out = key.data;\n"
-                    "    return (int64_t)key.len;")
-        else:
-            body = f"return zc_fn_{name}({arg}, ({types[1]}){{ .data = out, .len = (uint32_t)cap }});"
-        glue.append(f"static int64_t zcfs_{name}(const uint8_t *in, int64_t n, uint8_t *out, int64_t cap) {{\n"
-                    f"    {body}\n}}\n")
-    glue.append("const ZcfsRule zcfs_rules[] = {\n")
-    glue += [f'    {{"{name}", ZCFS_{kind}, zcfs_{name}}},\n' for name, kind in rules]
-    glue.append("    {0, 0, 0},\n};\n")
-    c_file.write_text(code + "".join(glue))
-    library = build_dir / "rules.so"
-    subprocess.run(
-        ["cc", "-O3", "-march=native", "-fPIC", "-shared", "-w", "-I", str(HERE),
-         "-I", str(ROOT / "csrc"), "-o", str(library), str(c_file)],
-        check=True,
-    )
-    daemon = build_dir / "zcfsd"
-    flags = subprocess.run(["pkg-config", "--cflags", "--libs", "fuse3"],
-                           check=True, capture_output=True, text=True).stdout.split()
-    subprocess.run(
-        ["cc", "-O3", "-march=native", "-Wall", "-Wextra", "-Wno-format-truncation", "-o", str(daemon), str(HERE / "zcfs.c"),
-         *flags, "-lcrypto", "-ldl", "-pthread"],
-        check=True,
-    )
-    return daemon, library
+    return daemon
 
 
 def main(argv):
     if len(argv) != 4:
         sys.exit(__doc__)
     rules_zc, store, mountpoint = (Path(a).resolve() for a in argv[1:])
-    daemon, library = build(rules_zc, store / "build")
-    # The rules, the compiler and its flags are all in the library: its hash
+    daemon = build(rules_zc, store / "build")
+    # The rules, the compiler and its flags are all in the program: its hash
     # names the cache, so a changed rule never answers with an old result.
-    identity = hashlib.sha256(library.read_bytes()).hexdigest()[:32]
-    for d in (store / "in", store / "cache" / identity):
+    identity = hashlib.sha256(daemon.read_bytes()).hexdigest()[:32]
+    for d in (store / "in", store / "cache" / identity, mountpoint):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(store / "cache", 0o700)
-    os.execv(daemon, [str(daemon), str(library), str(store), identity, str(mountpoint)])
+    os.execv(daemon, [str(daemon), str(store), identity, str(mountpoint), os.environ.get("ZCFS_CACHE_MB", "4096")])
 
 
 if __name__ == "__main__":

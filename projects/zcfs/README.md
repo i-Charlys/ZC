@@ -1,7 +1,7 @@
 # zcfs: a file is a rule over another file
 
 ```bash
-sudo apt install libfuse3-dev fuse3 libssl-dev
+sudo apt install fuse3 libssl-dev      # as root: the daemon mounts by itself
 mkdir -p /tmp/mnt
 projects/zcfs/zcfs.py projects/zcfs/rules.zc /tmp/store /tmp/mnt &
 cp access.log /tmp/mnt/in/
@@ -17,28 +17,33 @@ An input is cut into blocks of whole lines at places chosen by the content. Each
 answer is kept under the block's SHA-256 and the hash of the compiled rules, so
 a changed input redoes only the changed blocks and a changed rule redoes all.
 
+The daemon is ZC too (`engine.zc`): it speaks the FUSE kernel protocol on
+`/dev/fuse`, and `zcfs.py` builds it with the rules into one program, so there is
+no callback and no C file of its own. It calls Linux and OpenSSL's SHA-256. All
+its state lives in one reserved range of virtual memory (`std/span`) cut into
+fixed regions: nothing is allocated, moved or rehashed.
+
 ## Measured
 
 1 GiB log, 14 M lines, cloud VM with 4 cores, everything already in the page
-cache, `./bench.sh /tmp/zcfs-bench`. zcfs computes with 4 threads; awk, grep and
-tr use one, so the first read is not a comparison of equals.
+cache, `./bench.sh /tmp/zcfs-bench`. zcfs computes with up to 4 processes; awk,
+grep and tr use one, so the first read is not a comparison of equals.
 
 | | tool writes a file | zcfs |
 | :-- | --: | --: |
-| copying the input in | 687 ms | 2673 ms |
-| errors (filter), first read | 1849 ms | 125 ms |
-| errors, after 20 bytes changed | 1872 ms | 136 ms |
-| count by status, first read | 2397 ms | 80 ms |
-| count by status, after 20 bytes changed | 2380 ms | 17 ms |
-| fingerprint of the file after the change (`sha256sum`) | 700 ms | 3 ms |
-| capitals (a byte rule), one page never read | 1266 ms | 3 ms |
-| capitals, the whole of it | 1266 ms | 594 ms |
-| reading again an unchanged result | 2 to 114 ms | 2 to 321 ms |
-| reading the input itself (FUSE alone) | 110 ms | 596 ms |
+| copying the input in | 237 ms | 2582 ms |
+| errors (filter), first read | 1859 ms | 95 ms |
+| errors, after 20 bytes changed | 1856 ms | 91 ms |
+| count by status, first read | 2370 ms | 80 ms |
+| count by status, after 20 bytes changed | 2396 ms | 26 ms |
+| fingerprint of the file after the change (`sha256sum`) | 695 ms | 3 ms |
+| capitals (a byte rule), one page never read | 818 ms | 3 ms |
+| capitals, the whole of it | 818 ms | 520 ms |
+| reading again an unchanged result | 2 to 116 ms | 2 to 115 ms |
+| reading the input itself (FUSE alone) | 109 ms | 510 ms |
 
 The work does not vanish: it is done while the file is written, which is why the
-copy takes 2 s longer and the first read is short. The reads after a change are
-timed once the daemon has done the write's work. The cache held 178 MB.
+copy takes about 2 s longer and the first read is short. The cache held 179 MB.
 
 Three things make limits of the first version useful:
 
@@ -47,12 +52,13 @@ Three things make limits of the first version useful:
 - **Byte rules** (`fn(u8) -> u8`) keep the size, so nothing is computed until a
   page is asked for, and nothing is stored.
 - **Answers during the write.** Every 8 MiB appended, and at close, the rules
-  whose answers stay under a quarter of their input run on what arrived.
+  whose answers stay under a quarter of their input run on what arrived, in a
+  process of their own while the writing goes on.
 
 ## Fingerprint
 
 `fingerprint/NAME` is a number made from the blocks' numbers without reading
-them (`zcfs_print.h`): the same bytes give the same number however they were cut.
+them (`print_of` in `engine.zc`): the same bytes give the same number however they were cut.
 Its secret stays in the store, so two stores give different numbers. It tells
 contents apart by accident, not against someone who has seen fingerprints; the
 cache is named by SHA-256, not by it.
@@ -65,9 +71,13 @@ cache is named by SHA-256, not by it.
 - Write through `in/`. A change made straight in `store/in` is noticed by the
   file's size and dates, which is not a proof.
 - A rule that traps (overflow, index out of range) ends the mount.
-- One request at a time. Linux only.
+- One request at a time. Linux only. Mounting needs root (the daemon calls
+  `mount` itself, without the `fusermount3` helper).
+- 8 rules, 256 file names, about 2 GiB a file; a line over 32 MiB is cut.
+- The block hashes are made on one thread: ZC refuses C calls in `par for`.
 - Only the user who mounted it can reach the files; the cache is `0700`.
-- `ZCFS_CACHE_MB` bounds the cache (default 4096); the oldest answers go first.
+- `ZCFS_CACHE_MB` bounds the cache (default 4096); what goes first is not chosen
+  by age.
 
 `./check.py` mounts it, changes a log 120 times in every way (overwrite, insert,
 delete, append, truncate, rename, behind its back) and compares every view, byte

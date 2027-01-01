@@ -217,6 +217,13 @@ bool zc_span_push(void *h, const uint8_t *data, uint64_t n) {
     return true;
 }
 
+bool zc_span_widen(void *h, uint64_t n) {
+    ZcSpan *s = h;
+    if (!s || s->rule || n < s->len || n > s->room) return false;
+    s->len = n; /* never written past len, so the pages are still zero */
+    return true;
+}
+
 void zc_span_close(void *h) {
     ZcSpan *s = h;
     if (!s || !s->view) return;

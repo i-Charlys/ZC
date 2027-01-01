@@ -7311,6 +7311,23 @@ class TypeChecker:
             if name == "raw_slice" and name not in self.fns:
                 return self._synth_raw_slice(expr)
 
+            if name == "raw_cstr" and name not in self.fns:
+                if self._raw_depth <= 0 or len(expr.args) != 1:
+                    raise ZcError.single(
+                        code="E2008",
+                        message="`raw_cstr(ptr)` takes one `*u8` to NUL-terminated bytes, inside `raw { ... }`",
+                        span=expr.span,
+                    )
+                pty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if not isinstance(pty, PtrTy) or pty.elem != U8_TY:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`raw_cstr` requires a `*u8`, found `{pty.pretty()}`",
+                        span=expr.args[0].span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="raw_cstr")
+                return self._record_expr(expr, PrimTy("cstr"))
+
             if name == "span_computed" and name not in self.fns:
                 return self._synth_span_computed(expr)
 

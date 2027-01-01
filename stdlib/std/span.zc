@@ -21,6 +21,7 @@ extern "C" {
     fn zc_span_data(s: Span) -> *u8
     fn zc_span_ready(s: Span)
     fn zc_span_push(s: Span, data: const *u8, n: u64) -> bool
+    fn zc_span_widen(s: Span, n: u64) -> bool
     fn zc_span_close(s: Span)
 }
 
@@ -55,6 +56,12 @@ pub fn span_len(s: Span) -> u64 {
 // Append at the end; false when the room is used up (or the list is computed).
 pub fn span_push(s: Span, data: const u8[]) -> bool {
     zc_span_push(s, as_ptr(data), len(data) as u64)
+}
+
+// Make the list `n` bytes long, the new ones zero: a sparse table that costs only the
+// pages touched. False when the room is too small.
+pub fn span_widen(s: Span, n: u64) -> bool {
+    zc_span_widen(s, n)
 }
 
 // Everything in the list now. Writing to a computed list is a crash.

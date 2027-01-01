@@ -17169,6 +17169,9 @@ class _C11Codegen:
             self._emit_line(f"{self._c_type(ty)} {out} = {{ {data}, .len = (uint32_t){n_tmp} }};")
             return out
 
+        if bname == "raw_cstr":
+            return f"((const char *)({self._emit_expr(expr.args[0])}))"
+
         if bname == "span_computed":
             return self._emit_span_computed(expr)
 

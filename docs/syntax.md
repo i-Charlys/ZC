@@ -406,6 +406,10 @@ fn peek(p: const *u8) -> u8 {
 
 ---
 
+Inside `raw { ... }`, `raw_slice(ptr, len)` makes a slice over memory the program vouches for (a `*T` gives `T[]`, a `const *T` gives `const T[]`), and `raw_cstr(ptr)` reads a `*u8` to NUL-terminated bytes as a `cstr`.
+
+`std/span` (Linux) holds lists on reserved virtual memory: `span_new(room)`, `span_file(path, extra)`, and `span_computed(len, rule, src)`, where a named `#[caps()] fn rule(out: u8[], at: u64, src: const u8[])` fills a block the first time it is read. Appending never moves a list.
+
 ### 7.1 `assert` & Seeded Tests
 
 ```zc
