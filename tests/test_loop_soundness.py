@@ -331,11 +331,17 @@ int32_t fetch(uint64_t);
 int main(void) { return fetch(100000000u) != 0; }
 """
 
+# A value the verifier cannot know, from C. A libc function would not do: MinGW
+# headers declare theirs `dllimport`, which the emitted prototype then contradicts.
+OPAQUE_C = """#include <stdint.h>
+int32_t opaque(int32_t v) { return v; }
+"""
+
 # `pick` can return 9. Its invariant is not proved, so with `--contracts=debug` and
 # `NDEBUG` nothing checks it, and the bounds check that relies on it must stay.
 DEBUG_RELEASE = """\
 extern "C" {
-    fn toupper(v: i32) -> i32
+    fn opaque(v: i32) -> i32
 }
 
 fn pick() -> i32
@@ -344,7 +350,7 @@ fn pick() -> i32
     j: i32 := 0
     i := 0
     while i < 1 invariant(0 <= j and j < 8) {
-        j = toupper(9)
+        j = opaque(9)
         i += 1
     }
     j
@@ -414,7 +420,8 @@ def exported_precondition(d: Path) -> subprocess.CompletedProcess[str]:
 
 def debug_release(d: Path) -> subprocess.CompletedProcess[str]:
     (d / "d.zc").write_text(DEBUG_RELEASE, encoding="utf-8")
-    cc = zc(str(d / "d.zc"), "--contracts", "debug", "--cflag=-DNDEBUG", "-o", str(d / f"d{EXE}"))
+    (d / "o.c").write_text(OPAQUE_C, encoding="utf-8")
+    cc = zc(str(d / "d.zc"), str(d / "o.c"), "--contracts", "debug", "--cflag=-DNDEBUG", "-o", str(d / f"d{EXE}"))
     assert cc.returncode == 0, cc.stderr
     return run(d / f"d{EXE}")
 
