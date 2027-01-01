@@ -1,0 +1,59 @@
+// The same parent as posix_threads.c on one thread: what a thread was waiting
+// for is the state of a row, and the process has a single blocking call.
+cimport "posix_kids.h"
+
+table Waiters [cap 16] {
+    state Reading { id: i64, fd: i64 }
+    state Reaping { id: i64, fd: i64 }
+    state Pausing { id: i64, due: i64 }
+    state Done { id: i64 }
+}
+
+incremental view NextDue := from Waiters.Pausing min(due)
+
+fn main() -> i32 {
+    for i in 0..8 {
+        id := i64(i)
+        _ := Waiters.spawn_Reading(id, zw_spawn(id))
+    }
+    for _ in 0..1000 {
+        if Waiters.Done.count() == 8 { stop }
+
+        // 1. What is everybody waiting for?
+        zw_clear()
+        for r in Waiters.Reading { zw_watch(r.fd) }
+        for r in Waiters.Reaping { zw_watch(r.fd) }
+        timeout: i64 := -1
+        if Waiters.Pausing.count() > 0 {
+            NextDue.sync()
+            timeout = max(NextDue.min() - zw_now(), 0)
+        }
+
+        // 2. The only place the process sleeps.
+        zw_block(timeout)
+
+        // 3. Rows whose data arrived move on.
+        now := zw_now()
+        for p in Waiters.Pausing {
+            if p.due <= now {
+                zw_done_event(p.id)
+                Waiters.move_state(p.handle(), Pausing -> Done)
+            }
+        }
+        for r in Waiters.Reaping {
+            if zw_ready(r.fd) != 0 {
+                zw_wait_event(r.id)
+                zw_close(r.fd)
+                Waiters.move_state(r.handle(), Reaping -> Pausing, now + 10)
+            }
+        }
+        for r in Waiters.Reading {
+            if zw_ready(r.fd) != 0 {
+                zw_read_event(r.id, r.fd)
+                r.fd = zw_pidfd(r.id)
+                Waiters.move_state(r.handle(), Reading -> Reaping)
+            }
+        }
+    }
+    0
+}

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import math
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from difflib import get_close_matches
 from pathlib import Path
 from typing import Any, Dict, FrozenSet, List, Optional, Sequence, Set, Tuple, Union
@@ -41,6 +41,7 @@ from zclang.ast import (
     FlagMember,
     FlagsDef,
     FnDef,
+    NamedType,
     ForEachStmt,
     ForStmt,
     HoleExpr,
@@ -105,6 +106,13 @@ from zclang.errors import (
     SourceSpan,
     TextEdit,
     ZcError,
+)
+from zclang.phase_cycle import (
+    PHASE_FN_PREFIX,
+    find_wallless_cycle,
+    is_wall,
+    phase_as_fn,
+    phase_fn_name,
 )
 from zclang.typesys import (
     BOOL_TY,
@@ -301,6 +309,12 @@ _SIMD_PURE_BUILTINS: Dict[str, Tuple[Tuple[Type, ...], Type]] = {
     "u8x32_shr4": ((U8X32_TY,), U8X32_TY),
     "u8x32_tbl": ((U8X16_TY, U8X32_TY), U8X32_TY),
     "u8x32_tbl32": ((U8X32_TY, U8X32_TY), U8X32_TY),
+    "u8x32_eq": ((U8X32_TY, U8X32_TY), U8X32_TY),
+    "u8x32_movemask": ((U8X32_TY,), U32_TY),
+    "u8x16_eq": ((U8X16_TY, U8X16_TY), U8X16_TY),
+    "u8x16_movemask": ((U8X16_TY,), U32_TY),
+    "u64_trailing_zeros": ((U64_TY,), U32_TY),
+    "u64_mul_hi": ((U64_TY, U64_TY), U64_TY),
     "f32x8_splat": ((F32_TY,), F32X8_TY),
     "f32x8_add": ((F32X8_TY, F32X8_TY), F32X8_TY),
     "f32x8_sub": ((F32X8_TY, F32X8_TY), F32X8_TY),
@@ -415,6 +429,9 @@ _WIRE_WRITE_BUILTINS: Dict[str, Type] = {
     "write_i64_be": I64_TY,
 }
 
+# What `run_until_idle` calls for each `#[task]` (written by `zclang.tasks`).
+_TASK_PARTS = ("__step", "__due", "__rearm", "__watch")
+
 _RESERVED_BUILTIN_NAMES = frozenset(
     {
         "Some",
@@ -447,6 +464,7 @@ _RESERVED_BUILTIN_NAMES = frozenset(
         "raw_read",
         "raw_write",
         "ptr_add",
+        "raw_slice",
         "sizeof",
         "magic_div_u32_buf",
         "magic_mod_u32_buf",
@@ -475,6 +493,7 @@ _EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
     ("zc_std_umem_", "net"),
     ("zc_std_af_xdp_", "net"),
     ("zc_std_time_", "time"),
+    ("zc_task_", "time"),  # the wait point of `#[task]` (csrc/zc_task.h)
     ("zc_std_now_", "time"),
     ("zc_std_env_", "env"),
     ("zc_std_cpu_", "env"),
@@ -1026,6 +1045,8 @@ class TypeChecker:
         self.phases: Dict[str, PhaseInfo] = {}
         self.for_each_info: Dict[int, ForEachInfo] = {}
         self.run_phases_calls: Dict[int, RunPhasesInfo] = {}
+        self.phase_fns: List[FnDef] = []
+        self._until_idle_sites: List[CallExpr] = []
         self.table_apply_calls: Dict[int, TableApplyInfo] = {}
         self.table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = {}
         self.warnings: List[Diagnostic] = []
@@ -1046,6 +1067,8 @@ class TypeChecker:
         self._active_for_bounds: List[Tuple[str, Expr, Expr, bool]] = []
         self._in_extern_arg: bool = False
         self._loop_labels: List[Optional[str]] = []
+        # Written bounds of the `par for` being checked, for narrowing casts of its index
+        self._par_range: Optional[Tuple[int, int]] = None
         self._block_frames: List[_BlockYieldFrame] = []
         self._raw_depth: int = 0
         self._strict_pub_modules: Set[str] = set()
@@ -1068,6 +1091,19 @@ class TypeChecker:
     def _resolve_te(
         self, texpr: TypeExpr, *, allow_void: bool = False, allow_ref: bool = False
     ) -> Type:
+        if allow_ref and isinstance(texpr, RefType) and isinstance(texpr.elem, NamedType):
+            if texpr.elem.name == "Snapshot" and "Snapshot" not in self.structs:
+                return self._resolve_te(texpr.elem)
+        if (
+            isinstance(texpr, NamedType)
+            and texpr.name == "Snapshot"
+            and texpr.name not in self.structs
+            and len(texpr.type_args) == 1
+            and isinstance(texpr.type_args[0], NamedType)
+            and texpr.type_args[0].name in self.tables
+        ):
+            # `Snapshot<T>`: lets a snapshot be handed to a phase.
+            return TableSnapshotTy(texpr.type_args[0].name)
         return resolve_type_expr(
             texpr,
             self.enums,
@@ -1481,6 +1517,7 @@ class TypeChecker:
 
         self._check_phase_callee_effects()
         self.errors.raise_if_errors()
+        self._check_phase_cycles()
 
         # Wall 3B: enforce `#[deterministic]` purity effect guard (`E5301`)
         self._check_deterministic_fns()
@@ -1515,6 +1552,7 @@ class TypeChecker:
             phases=self.phases,
             for_each_info=self.for_each_info,
             run_phases_calls=self.run_phases_calls,
+            phase_fns=tuple(self.phase_fns),
             table_apply_calls=self.table_apply_calls,
             table_move_state_calls=self.table_move_state_calls,
             phase_used_reads=self._phase_used_reads,
@@ -3126,6 +3164,96 @@ class TypeChecker:
         return self._record_expr(block, res_ty)
 
     def _check_stmt(self, stmt: Stmt) -> None:
+        """Check one statement, then drop the row-write guards it made stale."""
+        loop = isinstance(stmt, (WhileStmt, ForStmt, ForEachStmt, ParForStmt))
+        if loop:
+            # A later pass sees what an earlier one wrote.
+            self._kill_row_guards(stmt)
+        self._check_stmt_kind(stmt)
+        if not loop:
+            self._kill_row_guards(stmt)
+
+    def _kill_row_guards(self, node: object) -> None:
+        """Forget `if` guards over values that `node` may write.
+
+        A guard proves a table invariant at a write only while the locals and
+        row fields it read still hold what it tested.
+        """
+        if all(g is None for g in self._row_field_guards):
+            return
+        names: Set[str] = set()
+        cols: Set[str] = set()
+        self._collect_writes(node, names, cols, set())
+        if not names and not cols:
+            return
+        for i, guard in enumerate(self._row_field_guards):
+            if guard is not None:
+                self._row_field_guards[i] = self._still_true(guard, names, cols)
+
+    def _still_true(self, guard: Expr, names: Set[str], cols: Set[str]) -> Optional[Expr]:
+        """The conjuncts of `guard` that no write touched, or None."""
+        if isinstance(guard, BinExpr) and guard.op in ("&&", "and"):
+            left = self._still_true(guard.left, names, cols)
+            right = self._still_true(guard.right, names, cols)
+            if left is None or right is None:
+                return left if right is None else right
+            return BinExpr(op=guard.op, left=left, right=right, span=guard.span)
+        return None if self._reads_any(guard, names, cols) else guard
+
+    def _collect_writes(self, node: object, names: Set[str], cols: Set[str], seen: Set[str]) -> None:
+        """Names and row fields `node` may write; `*` in `cols` means any field."""
+        if isinstance(node, (list, tuple)):
+            for child in node:
+                self._collect_writes(child, names, cols, seen)
+            return
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return
+        if isinstance(node, AssignStmt):
+            target: Expr = node.target
+            by_field = False
+            while isinstance(target, (FieldExpr, IndexExpr)):
+                if isinstance(target, FieldExpr):
+                    cols.add(target.field)
+                    by_field = True
+                target = target.target
+            # `row.hp = ...` changes `hp`, not what `row.k` reads.
+            if isinstance(target, IdentExpr) and not by_field:
+                names.add(target.name)
+        elif isinstance(node, CallExpr):
+            callee = node.callee
+            for arg in node.args:
+                if isinstance(arg, UnaryExpr) and arg.op == "&" and isinstance(arg.operand, IdentExpr):
+                    names.add(arg.operand.name)
+            if isinstance(callee, FieldExpr):
+                if callee.field in ("delete", "move_state", "restore", "apply_patch"):
+                    cols.add("*")
+            elif isinstance(callee, IdentExpr):
+                info = self.fns.get(callee.name)
+                if info is not None:
+                    for arg, param in zip(node.args, info.params):
+                        if param.by_ref and isinstance(arg, IdentExpr):
+                            names.add(arg.name)
+                    if callee.name not in seen:
+                        seen.add(callee.name)
+                        self._collect_writes(info.ast_node.body, set(), cols, seen)
+                elif self._lookup(callee.name) is not None:
+                    cols.add("*")  # a closure or function pointer
+        for f in fields(node):
+            if f.name != "span":
+                self._collect_writes(getattr(node, f.name), names, cols, seen)
+
+    def _reads_any(self, node: object, names: Set[str], cols: Set[str]) -> bool:
+        if isinstance(node, (list, tuple)):
+            return any(self._reads_any(child, names, cols) for child in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, IdentExpr):
+            return node.name in names
+        if isinstance(node, FieldExpr) and (node.field in cols or "*" in cols):
+            return True
+        return any(self._reads_any(getattr(node, f.name), names, cols) for f in fields(node) if f.name != "span")
+
+    def _check_stmt_kind(self, stmt: Stmt) -> None:
         if isinstance(stmt, LetStmt):
             ann_ty: Optional[Type] = None
             if stmt.type_expr is not None:
@@ -4346,6 +4474,49 @@ class TypeChecker:
         )
         return self._record_expr(expr, expected)
 
+    def _check_raw_slice(self, expr: CallExpr, expected: Type) -> Type:
+        """`raw_slice(p, n)`: a `T[]` view of `n` elements at `p`, inside `raw { ... }`.
+
+        The caller vouches that the memory holds `n` aligned `T` for as long as the slice lives.
+        """
+        if self._raw_depth <= 0:
+            raise ZcError.single(
+                code="E2008",
+                message="`raw_slice(...)` is only allowed inside a `raw { ... }` block",
+                span=expr.span,
+                hint="wrap `raw_slice(...)` in `raw { ... }`",
+            )
+        if not isinstance(expected, SliceTy):
+            self._raise_type_mismatch(expected, SliceTy(U8_TY, is_mut=False), expr.span)
+        if len(expr.args) != 2:
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` expects 2 arguments (ptr, len), found {len(expr.args)}",
+                span=expr.span,
+            )
+        pty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+        if not isinstance(pty, PtrTy) or pty.elem not in (U8_TY, expected.elem):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` requires `*u8` or `*{expected.elem.pretty()}`, found `{pty.pretty()}`",
+                span=expr.args[0].span,
+            )
+        if pty.is_const and expected.is_mut:
+            raise ZcError.single(
+                code="E2001",
+                message="a read-only pointer only gives a `const` slice",
+                span=expr.args[0].span,
+            )
+        nty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[1]))
+        if not is_int_type(nty):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` length must be integer, found `{nty.pretty()}`",
+                span=expr.args[1].span,
+            )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="raw_slice")
+        return self._record_expr(expr, expected)
+
     def _check_expr(self, expr: Expr, expected: Type) -> Type:
         if is_error_type(expected):
             if isinstance(expr, HoleExpr):
@@ -4742,6 +4913,9 @@ class TypeChecker:
                         kind="result_err", name="Err", enum_name="Result", tag=1
                     )
                 return self._record_expr(expr, expected)
+
+            if isinstance(expr.callee, IdentExpr) and expr.callee.name == "raw_slice" and self._lookup("raw_slice") is None:
+                return self._check_raw_slice(expr, expected)
 
             if isinstance(expr.callee, IdentExpr) and expr.callee.name == "select" and self._lookup("select") is None:
                 if len(expr.args) != 3:
@@ -7003,6 +7177,8 @@ class TypeChecker:
                 return self._check_run_phases_call(
                     expr, timed="_at" in name, budgeted=name.endswith("_within")
                 )
+            if name == "run_until_idle" and name not in self.fns:
+                return self._check_run_until_idle_call(expr)
 
             if name == "drop":
                 if len(expr.args) != 1:
@@ -7318,6 +7494,29 @@ class TypeChecker:
                     )
                 self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="abs")
                 return self._record_expr(expr, rty)
+
+            if name == "raw_slice" and name not in self.fns:
+                return self._synth_raw_slice(expr)
+
+            if name == "raw_cstr" and name not in self.fns:
+                if self._raw_depth <= 0 or len(expr.args) != 1:
+                    raise ZcError.single(
+                        code="E2008",
+                        message="`raw_cstr(ptr)` takes one `*u8` to NUL-terminated bytes, inside `raw { ... }`",
+                        span=expr.span,
+                    )
+                pty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+                if not isinstance(pty, PtrTy) or pty.elem != U8_TY:
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`raw_cstr` requires a `*u8`, found `{pty.pretty()}`",
+                        span=expr.args[0].span,
+                    )
+                self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="raw_cstr")
+                return self._record_expr(expr, PrimTy("cstr"))
+
+            if name == "span_computed" and name not in self.fns:
+                return self._synth_span_computed(expr)
 
             if name in ("raw_read", "raw_write", "ptr_add"):
                 if self._raw_depth <= 0:
@@ -7733,6 +7932,14 @@ class TypeChecker:
                                 out.add(b.var_id)
                 for a in n.args:
                     _walk(a)
+            elif isinstance(n, (list, tuple)):
+                for child in n:
+                    _walk(child)
+            elif is_dataclass(n) and not isinstance(n, SourceSpan):
+                # Every other node (table loops among them) can hold a write.
+                for f in fields(n):
+                    if f.name != "span":
+                        _walk(getattr(n, f.name))
 
         _walk(node)
         return out
@@ -8867,7 +9074,9 @@ class TypeChecker:
         if isinstance(expr, CastExpr):
             ty = self.expr_types.get(id(expr))
             if ty is not None and is_int_type(ty):
-                return self._extract_par_affine(expr.expr, loop_var, local_affine)
+                inner = self._extract_par_affine(expr.expr, loop_var, local_affine)
+                if inner is not None and self._par_cast_keeps_apart(expr, inner):
+                    return inner
             return None
         if isinstance(expr, BinExpr):
             la = self._extract_par_affine(expr.left, loop_var, local_affine)
@@ -8876,20 +9085,57 @@ class TypeChecker:
                 return None
             a1, b1 = la
             a2, b2 = ra
+            res: Optional[Tuple[int, int]] = None
             if expr.op in ("+", "+%"):
-                return (a1 + a2, b1 + b2)
-            if expr.op in ("-", "-%"):
-                return (a1 - a2, b1 - b2)
-            if expr.op in ("*", "*%"):
+                res = (a1 + a2, b1 + b2)
+            elif expr.op in ("-", "-%"):
+                res = (a1 - a2, b1 - b2)
+            elif expr.op in ("*", "*%"):
                 if a1 == 0:
-                    return (b1 * a2, b1 * b2)
-                if a2 == 0:
-                    return (a1 * b2, b1 * b2)
-                return None
-            if expr.op == "<<" and a2 == 0 and 0 <= b2 <= 62:
+                    res = (b1 * a2, b1 * b2)
+                elif a2 == 0:
+                    res = (a1 * b2, b1 * b2)
+            elif expr.op == "<<" and a2 == 0 and 0 <= b2 <= 62:
                 scale = 1 << b2
-                return (a1 * scale, b1 * scale)
+                res = (a1 * scale, b1 * scale)
+            if res is not None and self._par_wraps_together(expr, res[0]):
+                return None
+            return res
         return None
+
+    def _par_wraps_together(self, expr: BinExpr, a: int) -> bool:
+        """True if wrapping may send two iterations to one index. An even stride
+        `a` repeats every `2 ** (width - twos)` turns; an odd one never does."""
+        if a == 0 or a % 2:
+            return False
+        ty = self.expr_types.get(id(expr))
+        info = parse_int_prim_name(getattr(ty, "name", ""))
+        if info is None or (info[0] and not expr.op.endswith("%") and expr.op != "<<"):
+            return False  # signed arithmetic traps instead of wrapping
+        period_bits = info[1] - ((a & -a).bit_length() - 1)
+        if self._par_range is None:
+            return period_bits < 48  # more turns than a program can run
+        lo, hi = self._par_range
+        return period_bits < 0 or hi - lo > (1 << period_bits)
+
+    def _par_cast_keeps_apart(self, cast: CastExpr, inner: Optional[Tuple[int, int]]) -> bool:
+        """True if the cast cannot send two iterations to one index: it does not
+        narrow, or every value of `inner` over a written range fits the target."""
+        src = self.expr_types.get(id(cast.expr))
+        dst = self.expr_types.get(id(cast))
+        si = parse_int_prim_name(getattr(src, "name", ""))
+        di = parse_int_prim_name(getattr(dst, "name", ""))
+        if si is None or di is None:
+            return src == dst
+        if di[1] >= si[1]:
+            return True
+        if inner is None or self._par_range is None:
+            return False
+        a, b = inner
+        lo, hi = self._par_range
+        ends = (a * lo + b, a * max(hi - 1, lo) + b)
+        low, high = (-(1 << (di[1] - 1)), (1 << (di[1] - 1)) - 1) if di[0] else (0, (1 << di[1]) - 1)
+        return low <= min(ends) and max(ends) <= high
 
     @staticmethod
     def _lvalue_root_and_first_index(expr: Expr) -> Tuple[Optional[str], Optional[IndexExpr]]:
@@ -9034,7 +9280,7 @@ class TypeChecker:
                 return e
             if isinstance(e, CastExpr):
                 ty = self.expr_types.get(id(e))
-                if ty is None or is_int_type(ty):
+                if ty is None or (is_int_type(ty) and self._par_cast_keeps_apart(e, None)):
                     return _expand(e.expr, depth + 1)
             if isinstance(e, IdentExpr) and e.name in local_exprs and local_exprs[e.name] is not None:
                 return _expand(local_exprs[e.name], depth + 1)  # type: ignore[arg-type]
@@ -9180,12 +9426,16 @@ class TypeChecker:
                 ra = self._extract_par_affine(tr, loop_var, local_affine)
                 if la is not None and la[0] != 0 and la[1] == 0:
                     s_sym = _is_invariant_sym(tr)
+                    if isinstance(s_sym, int) and self._par_wraps_together(t, la[0] * s_sym):
+                        return None
                     if s_sym is not None and (not isinstance(s_sym, int) or s_sym > 0):
                         if mul_stride is None:
                             mul_stride = (s_sym, sgn * la[0])
                             matched_mul = True
                 elif ra is not None and ra[0] != 0 and ra[1] == 0:
                     s_sym = _is_invariant_sym(tl)
+                    if isinstance(s_sym, int) and self._par_wraps_together(t, ra[0] * s_sym):
+                        return None
                     if s_sym is not None and (not isinstance(s_sym, int) or s_sym > 0):
                         if mul_stride is None:
                             mul_stride = (s_sym, sgn * ra[0])
@@ -9225,7 +9475,19 @@ class TypeChecker:
                         if all_inv:
                             return ("bilinear", "|".join(sorted(other_syms)), stride_sym, scale_i)
 
-        return None
+        # `a * i + b + h - k`, where `h` and `k` hold one value for the whole loop
+        a = b = 0
+        syms: List[Tuple[int, str]] = []
+        for sgn, t in terms:
+            part = self._extract_par_affine(t, loop_var, local_affine)
+            if part is not None:
+                a, b = a + sgn * part[0], b + sgn * part[1]
+                continue
+            inv = _is_invariant_sym(t)
+            if not isinstance(inv, str):
+                return None
+            syms.append((sgn, inv))
+        return ("offset", a, b, tuple(sorted(syms))) if syms else None
 
     def _verify_par_body_accesses(
         self,
@@ -9588,6 +9850,21 @@ class TypeChecker:
 
             if isinstance(st, ReturnStmt) and st.value is not None:
                 _walk_expr(st.value, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                return
+
+            # A deferred or ghost block writes like any other; a table scan binds its variable.
+            if isinstance(st, (DeferStmt, GhostStmt)):
+                _walk_block(st.body, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                return
+
+            if isinstance(st, ForEachStmt):
+                _walk_expr(st.iterable, local_names, local_affine, local_exprs, local_for_bounds, local_guard_bounds)
+                el = set(local_names) | {st.var}
+                ea = dict(local_affine)
+                ea[st.var] = None
+                ee = dict(local_exprs)
+                ee[st.var] = None
+                _walk_block(st.body, el, ea, ee, local_for_bounds, local_guard_bounds)
 
         def _walk_expr(
             e: Expr,
@@ -9829,7 +10106,7 @@ class TypeChecker:
                         kind="farkas_disjoint_write",
                         facts={"array": arr_name, "loop_var": loop_var, "access": kind_s},
                     )
-                if desc[0] == "affine" and is_write and desc[1] == 0:
+                if desc[0] in ("affine", "offset") and is_write and desc[1] == 0:
                     raise ZcError.single(
                         code="E5101",
                         message=(
@@ -9859,7 +10136,10 @@ class TypeChecker:
                     if o_idx == w_idx:
                         continue  # Injective in loop_var by construction
                     assert o_desc is not None
-                    if w_desc[0] == "affine" and o_desc[0] == "affine":
+                    # Two indices with the same invariant offset differ as their affine parts do
+                    w_off = w_desc[3] if w_desc[0] == "offset" else ()
+                    o_off = o_desc[3] if o_desc[0] == "offset" else ()
+                    if w_desc[0] in ("affine", "offset") and o_desc[0] in ("affine", "offset") and w_off == o_off:
                         a1, b1 = w_desc[1], w_desc[2]
                         a2, b2 = o_desc[1], o_desc[2]
                         if a1 == a2 and b1 == b2:
@@ -9867,13 +10147,14 @@ class TypeChecker:
                         witness = self._find_diophantine_witness(a1, b1, a2, b2)
                         if witness is not None:
                             i_w, i_o, idx_val = witness
+                            shift = "".join(f" {'+' if g > 0 else '-'} {n}" for g, n in w_off)
                             other_act = "writes" if o_is_write else "reads"
                             raise ZcError.single(
                                 code="E5101",
                                 message=(
                                     f"Farkas loop-carried dependency on `{arr_name}`: "
-                                    f"iteration {loop_var}={i_w} writes `{arr_name}[{idx_val}]` while "
-                                    f"iteration {loop_var}={i_o} {other_act} `{arr_name}[{idx_val}]`"
+                                    f"iteration {loop_var}={i_w} writes `{arr_name}[{idx_val}{shift}]` while "
+                                    f"iteration {loop_var}={i_o} {other_act} `{arr_name}[{idx_val}{shift}]`"
                                 ),
                                 span=w_sp,
                                 hint="use disjoint affine index sets or sequential `for` for loop-carried recurrences",
@@ -10315,6 +10596,63 @@ class TypeChecker:
             reduce_ty=reduce_ty,
         )
 
+    def _synth_raw_slice(self, expr: CallExpr) -> Type:
+        """`raw_slice(ptr, len)`: the slice over memory the program vouches for, in `raw {}` only."""
+        if self._raw_depth <= 0:
+            raise ZcError.single(
+                code="E2008",
+                message="`raw_slice(...)` is only allowed inside a `raw { ... }` block",
+                span=expr.span,
+                hint="wrap `raw_slice(...)` in `raw { ... }`",
+            )
+        if len(expr.args) != 2:
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` expects 2 arguments (ptr, len), found {len(expr.args)}",
+                span=expr.span,
+            )
+        pty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[0]))
+        if not isinstance(pty, PtrTy) or is_unit_or_void(pty.elem):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` requires a typed raw pointer `*T` (`T != void`), found `{pty.pretty()}`",
+                span=expr.args[0].span,
+            )
+        nty = self._with_extern_arg(False, lambda: self._synth_expr(expr.args[1]))
+        if not is_int_type(nty):
+            raise ZcError.single(
+                code="E2001",
+                message=f"`raw_slice` length must be integer, found `{nty.pretty()}`",
+                span=expr.args[1].span,
+            )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="raw_slice")
+        return self._record_expr(expr, SliceTy(pty.elem, is_mut=not pty.is_const))
+
+    def _synth_span_computed(self, expr: CallExpr) -> Type:
+        """`span_computed(len, rule, src)` from std/span: `rule` fills a block when first read."""
+        rule = expr.args[1] if len(expr.args) == 3 else None
+        info = self.fns.get(rule.name) if isinstance(rule, IdentExpr) else None
+        want = (SliceTy(PrimTy("u8"), is_mut=True), PrimTy("u64"), SliceTy(PrimTy("u8"), is_mut=False))
+        if (
+            info is None
+            or tuple(p.ty for p in info.params) != want
+            or not is_unit_or_void(info.return_type)
+            or not any(a.name == "caps" and not a.args for a in info.ast_node.attrs)
+        ):
+            raise ZcError.single(
+                code="E2001",
+                message="`span_computed(len, rule, src)` needs a named `#[caps()] fn rule(out: u8[], at: u64, src: const u8[])`",
+                span=expr.span,
+            )
+        if "zc_span_data" not in self.extern_fns:
+            raise ZcError.single(code="E2001", message='`span_computed` needs `import "std/span"`', span=expr.span)
+        self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], PrimTy("u64")))
+        # Typed like any function value, so the capability walk follows into the rule.
+        self._with_extern_arg(False, lambda: self._synth_expr(rule))
+        self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], want[2]))
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="span_computed")
+        return self._record_expr(expr, OpaqueTy("Span"))
+
     def _check_deterministic_fns(self) -> None:
         """Enforce `#[caps(...)]` (`E5302`) and `#[deterministic]` (`E5301`) across all callees.
 
@@ -10338,6 +10676,17 @@ class TypeChecker:
                             kind="unknown_capability",
                             facts={"fn": item.name, "attribute": attr.name},
                         )
+                if attr.name == "sandbox" and not (
+                    item.name == "main" and any(a.name == "caps" for a in item.attrs)
+                ):
+                    self.errors.error(
+                        code="E5302",
+                        message=f"`#[sandbox]` goes on `main`, next to `#[caps(...)]`, not on `{item.name}`",
+                        span=attr.span,
+                        hint="`#[caps(...)]` on `main` says what the kernel must allow",
+                        kind="capability_not_declared",
+                        facts={"fn": item.name},
+                    )
                 if attr.name == "deterministic":
                     self._check_fn_caps(item, frozenset({"stdout"}), deterministic=True)
                 elif attr.name == "caps":
@@ -10457,8 +10806,8 @@ class TypeChecker:
                     extern = ct.name
                 elif ct is not None and ct.kind == "fn":
                     called = ct.name
-                elif ct is not None and ct.kind == "run_phases":
-                    if self.run_phases_calls[id(node)].budgeted and "time" not in allowed:
+                elif ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                    if ct.kind == "run_phases" and self.run_phases_calls[id(node)].budgeted and "time" not in allowed:
                         report(here, "`run_phases_within` reads the clock", "time", "run_phases_within", path)
                     todo.extend((i.body, here, path + ("run_phases",)) for i in self.prog.items if isinstance(i, PhaseDef))
             elif isinstance(node, IdentExpr) and isinstance(self.expr_types.get(id(node)), FnTy):
@@ -10516,6 +10865,7 @@ class TypeChecker:
         outer_names = self._current_outer_var_names()
         outer_types = self._current_outer_var_types()
         start_c = self._eval_guard_const_int(stmt.start)
+        end_c = self._eval_guard_const_int(stmt.end)
         start_nonneg = (
             (isinstance(idx_ty, PrimTy) and idx_ty.name.startswith("u"))
             or (start_c is not None and start_c >= 0)
@@ -10535,6 +10885,7 @@ class TypeChecker:
         finally:
             self._pop_scope()
             self._loop_labels = saved_labels
+        self._par_range = None if start_c is None or end_c is None else (start_c, end_c)
         self._verify_par_body_accesses(
             stmt.body,
             loop_var=stmt.var,
@@ -10544,6 +10895,7 @@ class TypeChecker:
             start_nonneg=start_nonneg,
             is_gpu=stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"),
         )
+        self._par_range = None
         if stmt.exec_space in ("gpu", "gpu_idx", "gpus", "all"):
             self._check_gpu_admissibility(
                 stmt,
@@ -10998,19 +11350,7 @@ class TypeChecker:
                     message=f"duplicate top-level definition `{item.name}`",
                     span=item.span,
                 )
-            pinfos: List[ParamInfo] = []
-            for p in item.params:
-                pty = self._resolve_te(p.type_expr, allow_void=False, allow_ref=True)
-                pinfos.append(
-                    ParamInfo(
-                        name=p.name,
-                        ty=pty,
-                        mult=mult_from_qual(p.mult),
-                        is_mut=p.is_mut or p.by_ref,
-                        ast_node=p,
-                        by_ref=p.by_ref,
-                    )
-                )
+            pinfos = [self._resolve_param(p, allow_struct_by_ref=True) for p in item.params]
             exp_reads = self._expand_phase_col_refs(item.reads, item.name, "reads")
             exp_writes = self._expand_phase_col_refs(item.writes, item.name, "writes")
             exp_trans: List[Tuple[str, str, str]] = []
@@ -11055,6 +11395,15 @@ class TypeChecker:
                 ast_node=item,
                 is_pub=item.is_pub,
             )
+            fdef = phase_as_fn(item)
+            if fdef.name in self.fns:
+                raise ZcError.single(
+                    code="E2004",
+                    message=f"`{fdef.name}` is reserved for phase `{item.name}`",
+                    span=item.span,
+                )
+            self.fns[fdef.name] = self._resolve_fn_sig(fdef)
+            self.phase_fns.append(fdef)
 
     def _expand_phase_col_refs(
         self, refs: Tuple[ColumnRef, ...], phase_name: str, clause: str
@@ -11274,6 +11623,13 @@ class TypeChecker:
                         written.add(table)
                     if kind == "t":
                         structural.add(table)
+                    # The table behind a `#[task]` is the compiler's: nobody can name its
+                    # columns. It stays in `structural` and `written`, which keeps two
+                    # spawning phases off separate cores.
+                    if table.endswith("__tasks") and table.removesuffix("__tasks") + _TASK_PARTS[0] in self.fns:
+                        structural.add(table)
+                        continue
+                    if kind == "t":
                         if (table, state, col) not in trans:
                             self.errors.error(
                                 code="E5404",
@@ -11453,7 +11809,7 @@ class TypeChecker:
         if not sinfo.invariants:
             return
         from zclang.contract_verifier import (
-            TIER_VIOLATED,
+            TIER_PROVED,
             _Aff,
             _Ineq,
             _linearize_arith,
@@ -11529,6 +11885,8 @@ class TypeChecker:
                     premises.extend(dnf[0])
             # Active branch guards on `e.col` (e.g. `if e.hp > 10 { e.hp = e.hp - 10 }`)
             for g_expr in self._row_field_guards:
+                if g_expr is None:
+                    continue
                 rew_g = _rewrite_row_fields(g_expr, row_var_name, old_sym_map)
                 g_env = dict(local_env)
                 for onm in old_sym_map.values():
@@ -11584,7 +11942,8 @@ class TypeChecker:
                 kind="table_invariant",
                 obligation_text=inv_txt,
             )
-            if status == TIER_VIOLATED:
+            # Nothing checks a table write at run time, so unproved is refused.
+            if status != TIER_PROVED:
                 clean_cex: Dict[str, int] = {}
                 if cex:
                     for k, v in cex.items():
@@ -11599,7 +11958,8 @@ class TypeChecker:
                 qual_st = f"{tinfo.name}.{sinfo.name}" if tinfo.is_partitioned else tinfo.name
                 self.errors.error(
                     code="E5403",
-                    message=f"table state invariant `{inv_txt}` on `{qual_st}` violated{cex_str}",
+                    message=f"table state invariant `{inv_txt}` on `{qual_st}` violated{cex_str}"
+                    + ("" if cex else " (cannot be proved at this write)"),
                     span=span,
                     hint="supply a value satisfying the invariant, guard with `if`, or transition via `move_state`",
                     kind="table_invariant_violated",
@@ -11687,7 +12047,27 @@ class TypeChecker:
                 message=f"duplicate nested loop label `{stmt.label}`",
                 span=stmt.span,
             )
-        iter_ty = self._synth_expr(stmt.iterable)
+        upto_view: Optional[str] = None
+        it = stmt.iterable
+        if isinstance(it, CallExpr) and isinstance(it.callee, FieldExpr) and it.callee.field == "upto":
+            recv = self._synth_expr(it.callee.target)
+            if is_error_type(recv):
+                return
+            if isinstance(recv, ViewRefTy):
+                upto_view = recv.view_name
+        if upto_view is not None:
+            vinfo = self.incremental_views[upto_view]
+            if vinfo.agg_op != "min" or vinfo.ast_node.group_by_expr is not None or len(it.args) != 1:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`{upto_view}.upto(limit)` needs a `min` view without `group_by`, and one limit",
+                    span=it.span,
+                    hint=f"declare it as `incremental view {upto_view} := from Table.State min(column)`",
+                )
+            self._check_expr(it.args[0], I64_TY)
+            iter_ty: Type = TableRefTy(vinfo.source_table, vinfo.source_state)
+        else:
+            iter_ty = self._synth_expr(stmt.iterable)
         if is_error_type(iter_ty):
             return
         if not isinstance(iter_ty, TableRefTy):
@@ -11710,10 +12090,14 @@ class TypeChecker:
             table_name=tinfo.name,
             state_name=st_name,
             is_instance=iter_ty.is_instance,
+            upto_view=upto_view,
         )
         self._push_scope()
         before_assigned = set(self._assigned)
         before_guards = self._branch_guards.copy()
+        mut_vids = self._collect_mutated_var_ids(stmt.body)
+        for vid in mut_vids:
+            self._branch_guards.invalidate_var(vid)
         self._bind(
             stmt.var,
             RowViewTy(tinfo.name, st_name, is_instance=iter_ty.is_instance),
@@ -11732,6 +12116,8 @@ class TypeChecker:
             self._cf_diverged = False
             self._cf_escaped_targets = set()
             self._branch_guards = before_guards
+            for vid in mut_vids:
+                self._branch_guards.invalidate_var(vid)
             self._loop_labels.pop()
             self._pop_scope()
 
@@ -11812,6 +12198,17 @@ class TypeChecker:
                 enum_name=tinfo.name,
             )
             return self._record_expr(expr, I64_TY)
+
+        # Written only by the `#[task]` lowering: the number the kernel is given for a
+        # waiting row, and the way back from that number to the row.
+        if m in ("zc_key", "zc_wake") and expr.span.file.startswith("<task"):
+            if m == "zc_key":
+                self._check_expr(expr.args[0], RowHandleTy(tinfo.name))
+            else:
+                for arg in expr.args:
+                    self._check_expr(arg, I64_TY)
+            self.call_targets[id(expr)] = CallTargetInfo(kind="table_method", name=m, enum_name=tinfo.name)
+            return self._record_expr(expr, I64_TY if m == "zc_key" else UNIT_TY)
 
         # 3. `get` / `get_<State>`
         get_state: Optional[str] = None
@@ -12221,9 +12618,131 @@ class TypeChecker:
                 )
             self._record_expr(arg, PhaseRefTy(pinfo.name))
             pnames.append(pinfo.name)
-        self.run_phases_calls[id(expr)] = RunPhasesInfo(phase_names=tuple(pnames), timed=timed, budgeted=budgeted)
+        self.run_phases_calls[id(expr)] = RunPhasesInfo(
+            phase_names=tuple(pnames), timed=timed, budgeted=budgeted,
+            calls=self._phase_calls(expr.args[len(expr.args) - len(pnames):], pnames),
+        )
         self.call_targets[id(expr)] = CallTargetInfo(kind="run_phases", name="run_phases")
         return self._record_expr(expr, UNIT_TY)
+
+    def _phase_calls(self, args: Sequence[Expr], pnames: Sequence[str]) -> Tuple[CallExpr, ...]:
+        calls: List[CallExpr] = []
+        for arg, pname in zip(args, pnames):
+            fn = phase_fn_name(pname)
+            call = CallExpr(callee=IdentExpr(name=fn, span=arg.span), args=(), span=arg.span)
+            self.call_targets[id(call)] = CallTargetInfo(kind="fn", name=fn)
+            self._record_expr(call, UNIT_TY)
+            calls.append(call)
+        return tuple(calls)
+
+    def _check_run_until_idle_call(self, expr: CallExpr) -> Type:
+        def fail(message: str, span: SourceSpan, hint: Optional[str] = None, code: str = "E5404"):
+            raise ZcError.single(code=code, message=message, span=span, hint=hint)
+
+        if self._active_phase is not None:
+            fail("`run_until_idle(...)` cannot be called from a phase", expr.span)
+        if not expr.args:
+            fail("`run_until_idle(...)` requires at least one declared `phase` argument", expr.span)
+        pnames: List[str] = []
+        calls: List[CallExpr] = []
+        tasks: List[Tuple[CallExpr, ...]] = []
+        task_names: List[str] = []
+        for arg in expr.args:
+            # `P` or `P(args)`, the arguments evaluated each time the phase runs;
+            # or the name of a `#[task]`, whose rows are woken here.
+            target = arg.callee if isinstance(arg, CallExpr) else arg
+            name = target.name if isinstance(target, IdentExpr) else ""
+            if isinstance(arg, CallExpr) and name.endswith(_TASK_PARTS[1:]):
+                continue  # checked before: the calls a task was turned into
+            if isinstance(arg, CallExpr) and name.endswith(_TASK_PARTS[0]):
+                name = name[: -len(_TASK_PARTS[0])]
+                arg = target = IdentExpr(name=name, span=arg.span)
+            if name.startswith(PHASE_FN_PREFIX):
+                name = name[len(PHASE_FN_PREFIX):]
+            if isinstance(arg, IdentExpr) and name not in self.phases and name + _TASK_PARTS[0] in self.fns:
+                if name in task_names:
+                    fail(f"task `{name}` is listed twice", arg.span)
+                parts = []
+                for suffix in _TASK_PARTS:
+                    part = CallExpr(callee=IdentExpr(name=name + suffix, span=arg.span), args=(), span=arg.span)
+                    self._synth_expr(part)
+                    parts.append(part)
+                tasks.append(tuple(parts))
+                task_names.append(name)
+                continue
+            if name not in self.phases:
+                fail("`run_until_idle(...)` arguments are phases (`P` or `P(args)`) or `#[task]` names", arg.span)
+            pinfo = self.phases[name]
+            if not pinfo.transitions:
+                fail(
+                    f"phase `{name}` waits for nothing, so `run_until_idle` cannot schedule it",
+                    arg.span,
+                    "add `transitions(Table: From -> To)`; the phase runs while `From` has rows",
+                )
+            if name in pnames:
+                fail(f"phase `{name}` is listed twice", arg.span)
+            if pinfo.every > 1:
+                fail(f"phase `{name}` runs every {pinfo.every}: `run_until_idle` has no instant to count", arg.span)
+            call = CallExpr(
+                callee=IdentExpr(name=phase_fn_name(name), span=target.span),
+                args=arg.args if isinstance(arg, CallExpr) else (),
+                span=arg.span,
+            )
+            self._synth_expr(call)
+            calls.append(call)
+            pnames.append(name)
+        # Later passes then see ordinary calls.
+        every = (*calls, *(part for parts in tasks for part in parts))
+        object.__setattr__(expr, "args", every)
+        self.run_phases_calls[id(expr)] = RunPhasesInfo(
+            phase_names=tuple(pnames), calls=every, until_idle=True, tasks=tuple(tasks)
+        )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="run_until_idle", name="run_until_idle")
+        self._until_idle_sites.append(expr)
+        return self._record_expr(expr, UNIT_TY)
+
+    def _check_phase_cycles(self) -> None:
+        """Every cycle of states must cross a wall (needs all bodies typed first)."""
+        fn_defs = {i.name: i for i in self.prog.items if isinstance(i, FnDef)}
+        for site in self._until_idle_sites:
+            info = self.run_phases_calls[id(site)]
+            waits: List[Tuple[str, str]] = []
+            walls: List[bool] = []
+            wallless = []
+            tables: Set[str] = set()
+            for pname in info.phase_names:
+                pinfo = self.phases[pname]
+                table, src, _dst = pinfo.transitions[0]
+                waits.append((table, src))
+                tables.update(t for t, _s, _d in pinfo.transitions)
+                wall = is_wall(pinfo.ast_node, self.call_targets, fn_defs, _extern_capability) or any(
+                    a.name == "may_not_end" for a in pinfo.ast_node.attrs
+                )
+                walls.append(wall)
+                if not wall:
+                    wallless.append((pname, pinfo.transitions))
+            cycle = find_wallless_cycle(wallless)
+            if cycle is not None:
+                steps = ", ".join(f"{t}: {s} -> {d} (phase `{p}`)" for t, s, d, p in cycle)
+                raise ZcError.single(
+                    code="E5405",
+                    message=f"cycle of states with no wall: {steps}",
+                    span=site.span,
+                    hint=(
+                        "nothing on this cycle reaches the outside on every run, so it can spin forever; "
+                        "show, write, read or wait in one of these phases, compute with a bounded `for`, "
+                        "or write `#[may_not_end]` on a phase whose work may never finish"
+                    ),
+                )
+            # A wall-less drain moves some row one state forward each round, so it
+            # cannot need more rounds than there are rows times states.
+            bound = len(info.phase_names)
+            for t in tables:
+                tinfo = self.tables[t]
+                bound += tinfo.capacity * len(tinfo.states)
+            self.run_phases_calls[id(site)] = replace(
+                info, waits=tuple(waits), walls=tuple(walls), bound=bound
+            )
 
 
 def check_program(

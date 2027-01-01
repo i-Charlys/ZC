@@ -883,6 +883,67 @@ fn main() -> i32 {{
     print("[PASS] test_loops_that_remove_rows_and_phase_caps")
 
 
+def test_min_view_upto_visits_only_due_rows() -> None:
+    src = """
+table T [cap 512] {
+    state Sleep { id: i64, due: i64, hits: i64 }
+    state Done { id: i64 }
+}
+
+incremental view Next := from T.Sleep min(due)
+
+fn main() -> i64 {
+    for i in 0..500 {
+        _ := T.spawn_Sleep(i64(i), i64(i) * 37 % 500, 0)
+    }
+    limit: i64 := 0
+    woken: i64 := 0
+    for _ in 0..30 {
+        Next.sync()
+        want: i64 := 0
+        for r in T.Sleep {
+            if r.due <= limit { want += 1 }
+        }
+        got: i64 := 0
+        for t in Next.upto(limit) {
+            assert(t.due <= limit)
+            got += 1
+            // `hits` is not read by the view; `due` is, and must stay indexed.
+            t.hits += 1
+            if t.hits < 2 {
+                t.due += 100
+            } else {
+                T.move_state(t.handle(), Sleep -> Done)
+            }
+        }
+        assert(got == want)
+        woken += got
+        limit += 25
+    }
+    assert(woken == 1000)
+    assert(T.Done.count() == 500)
+    return 0
+}
+"""
+    _compile_and_run_both(src, "min_view_upto")
+
+    bad = """
+table T [cap 8] { state S { due: i64 } }
+incremental view Last := from T.S max(due)
+fn main() -> i32 {
+    for t in Last.upto(3) { t.due += 1 }
+    0
+}
+"""
+    try:
+        compile_source(bad, filename="upto_max.zc", check_only=True)
+    except ZcError as exc:
+        assert any(d.code == "E2001" for d in exc.diagnostics), str(exc)
+    else:
+        raise AssertionError("upto on a max view was accepted")
+    print("[PASS] test_min_view_upto_visits_only_due_rows")
+
+
 def test_cli_dumps_and_explain_codes() -> None:
     src = """
 table Units [cap 64] {
@@ -979,6 +1040,7 @@ def main() -> int:
     test_phase_footprints_and_parallel_wave_dag()
     test_first_class_time_snapshot_diff_patch_restore_fork()
     test_loops_that_remove_rows_and_phase_caps()
+    test_min_view_upto_visits_only_due_rows()
     test_cli_dumps_and_explain_codes()
     print("\nALL ZC 2.0 RELATIONAL / DBSP / PHASES / TIME E2E TESTS PASSED!")
     return 0

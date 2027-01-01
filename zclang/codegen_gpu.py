@@ -62,6 +62,8 @@ from zclang.errors import SourceSpan
 # ---------------------------------------------------------------------------
 
 GPU_DIALECTS: Tuple[str, ...] = ("opencl", "msl", "wgsl")
+GPU_EXTRA_DIALECTS: Tuple[str, ...] = ("spirv",)
+GPU_SUPPORTED_DIALECTS: Tuple[str, ...] = GPU_DIALECTS + GPU_EXTRA_DIALECTS
 GPU_REDUCE_BLOCK_SIZE: int = 256
 GPU_SRAM_BANKS: int = 32
 
@@ -165,6 +167,11 @@ class GpuKernelBundle:
     halo: int = 0
     params: Tuple[GpuParam, ...] = ()
     warnings: Tuple[str, ...] = ()
+    spirv_binary: Optional[bytes] = None
+    spirv_bindings: Tuple[Any, ...] = ()
+    spirv_push_constants: Tuple[Any, ...] = ()
+    spirv_push_constant_bytes: int = 0
+    spirv_sha256: Optional[str] = None
 
 
 # ---------------------------------------------------------------------------
@@ -281,10 +288,10 @@ def _normalize_target_langs(target_langs: Union[str, Iterable[str]]) -> Tuple[st
         return GPU_DIALECTS
     dedup: List[str] = []
     for lang in langs:
-        if lang not in GPU_DIALECTS:
+        if lang not in GPU_SUPPORTED_DIALECTS:
             raise GpuCodegenError(
                 "E5106",
-                f"unsupported GPU target dialect {lang!r}; expected one of {GPU_DIALECTS}",
+                f"unsupported GPU target dialect {lang!r}; expected one of {GPU_SUPPORTED_DIALECTS}",
             )
         if lang not in dedup:
             dedup.append(lang)
@@ -1434,10 +1441,15 @@ def emit_gpu_kernels(
 
     sources: Dict[str, str] = {}
     warnings: List[str] = []
+    spirv_binary: Optional[bytes] = None
+    spirv_bindings: Tuple[Any, ...] = ()
+    spirv_push_constants: Tuple[Any, ...] = ()
+    spirv_push_constant_bytes: int = 0
+    spirv_sha256: Optional[str] = None
 
     for lang in langs:
         # Check f64 admissibility per dialect (never silently truncate!)
-        if uses_f64 and lang in ("wgsl", "msl"):
+        if uses_f64 and lang in ("wgsl", "msl", "spirv"):
             if strict_f64:
                 raise GpuCodegenError(
                     "E5106",
@@ -1448,6 +1460,34 @@ def emit_gpu_kernels(
             warnings.append(
                 f"omitted {lang!r} dialect for kernel {kernel_name!r}: native `f64` unsupported"
             )
+            continue
+
+        if lang == "spirv":
+            if is_reduce:
+                raise GpuCodegenError(
+                    "E5106",
+                    "SPIR-V 1.3 backend currently supports ParForStmt compute kernels only",
+                    stmt_or_expr.span,
+                )
+            from zclang.codegen_spirv import SpirvCodegenError, emit_spirv_par_for
+            assert isinstance(stmt_or_expr, ParForStmt)
+            spv_wg = resolved_wg if resolved_wg in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024) else 64
+            try:
+                spv_mod = emit_spirv_par_for(
+                    stmt_or_expr,
+                    kernel_name=kernel_name,
+                    params=final_params,
+                    local_size_x=spv_wg,
+                    type_map=type_map,
+                )
+            except SpirvCodegenError as serr:
+                raise GpuCodegenError(serr.code, serr.message, serr.span)
+            sources["spirv"] = spv_mod.disassembly
+            spirv_binary = spv_mod.binary
+            spirv_bindings = spv_mod.bindings
+            spirv_push_constants = spv_mod.push_constants
+            spirv_push_constant_bytes = spv_mod.push_constant_bytes
+            spirv_sha256 = spv_mod.sha256
             continue
 
         # Check on-chip SRAM tile budget (`sram_tile_fits`)
@@ -1559,6 +1599,11 @@ def emit_gpu_kernels(
         halo=resolved_halo,
         params=final_params,
         warnings=tuple(warnings),
+        spirv_binary=spirv_binary,
+        spirv_bindings=spirv_bindings,
+        spirv_push_constants=spirv_push_constants,
+        spirv_push_constant_bytes=spirv_push_constant_bytes,
+        spirv_sha256=spirv_sha256,
     )
 
 
@@ -1594,11 +1639,25 @@ def emit_c11_embedded_kernels(
             escaped = _c11_escape_line(raw_line)
             suffix = ";" if idx_l + 1 == len(src_lines) else ""
             out.append(f'    "{escaped}\\n"{suffix}')
+    if bundle.spirv_binary is not None:
+        raw_b = bundle.spirv_binary
+        word_count = len(raw_b) // 4
+        out.append(f"static const unsigned int {prefix}_spirv_words[{word_count}] = {{")
+        for i in range(0, len(raw_b), 16):
+            chunk = raw_b[i : i + 16]
+            words = [
+                int.from_bytes(chunk[j : j + 4], "little")
+                for j in range(0, len(chunk), 4)
+            ]
+            out.append("    " + ", ".join(f"0x{w:08x}u" for w in words) + ",")
+        out.append("};")
     return "\n".join(out) + "\n"
 
 
 __all__ = [
     "GPU_DIALECTS",
+    "GPU_EXTRA_DIALECTS",
+    "GPU_SUPPORTED_DIALECTS",
     "GPU_REDUCE_BLOCK_SIZE",
     "GPU_SRAM_BANKS",
     "GPU_SRAM_BUDGET_BYTES",
