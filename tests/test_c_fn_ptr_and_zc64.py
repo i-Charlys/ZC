@@ -947,6 +947,44 @@ int main(void)
 }
 """
 
+COMPOUND_C = r"""
+struct inner { int x; int y; };
+struct box { int kind; struct inner in; unsigned long count; const char *name; union { int as_int; unsigned int as_uint; }; };
+struct pair { int a; int b; };
+static int next(int *n) { return ++*n; }
+void reset(struct box *b, int k) { *b = (struct box){ .kind = k, .in.y = k + 1, .count = 3, .name = "box", .as_uint = 7u }; }
+void braces(struct box *b) { struct box t = { 1, { 2 }, 0 }; *b = (struct box){ .in = { .x = t.in.x, .y = t.kind }, .kind = t.count }; }
+void swap(struct pair *p) { *p = (struct pair){ .a = p->b, .b = p->a }; }
+struct pair make(int a) { return (struct pair){ a, a * a }; }
+int pick(int a) { int n = 0; struct pair p = a ? (struct pair){ .a = next(&n) } : (struct pair){ .b = next(&n) + 5 }; return 100 * p.a + 10 * p.b + n; }
+void zero(struct box *b) { *b = (struct box){ 0 }; b->in = (struct inner){ }; }
+"""
+
+COMPOUND_MAIN_C = r"""
+#include <stdio.h>
+struct inner { int x; int y; };
+struct box { int kind; struct inner in; unsigned long count; const char *name; union { int as_int; unsigned int as_uint; }; };
+struct pair { int a; int b; };
+void reset(struct box *, int), braces(struct box *), swap(struct pair *), zero(struct box *);
+struct pair make(int);
+int pick(int);
+static void show(const struct box *b)
+{
+	printf("%d %d %d %lu %s %d\n", b->kind, b->in.x, b->in.y, b->count, b->name ? b->name : "-", b->as_int);
+}
+int main(void)
+{
+	struct box b = { 9, { 9, 9 }, 9, "x", { 9 } };
+	struct pair p = { 3, 4 };
+	reset(&b, 5); show(&b);
+	braces(&b); show(&b);
+	zero(&b); show(&b);
+	swap(&p);
+	printf("%d %d %d %d %d %d\n", p.a, p.b, make(6).a, make(6).b, pick(1), pick(0));
+	return 0;
+}
+"""
+
 ASSIGN_VALUE_C = r"""
 char *copy(char *d, const char *s) { while ((*d++ = *s++) != 0) ; return --d; }
 int fill(int *a, int n) { int i = 0, sum = 0; while (i < n) sum += (a[i++] = 3); return 100 * sum + i; }
@@ -1472,6 +1510,13 @@ class TestNative64Zc(unittest.TestCase):
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_condition_runs_its_side_effect_once(self) -> None:
         self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_struct_compound_literals(self) -> None:
+        self._same_output(COMPOUND_C, COMPOUND_C, COMPOUND_MAIN_C)
+        refused = "struct s { union { int a; float f; }; int c; }; void f(struct s *p, int v) { *p = (struct s){ v, 2 }; }"
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(refused), source=refused)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_value_of_an_assignment_moves_its_pointer_once(self) -> None:

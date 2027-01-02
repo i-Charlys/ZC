@@ -18,7 +18,7 @@ files="bcd bitrev ctype hexdump math/gcd math/lcm math/int_sqrt math/int_pow
 math/int_log math/div64 math/reciprocal_div memweight siphash xxhash crc32
 crypto/sha256 crypto/chacha base64 bitmap bsearch sort list_sort llist plist
 rbtree timerqueue random32 errseq win_minmax cmdline argv_split memcat_p
-lz4/lz4_decompress"
+lz4/lz4_decompress string"
 
 mkdir -p "$dir"
 cp "$here/zcdiff.c" "$here/erase_augmented.c" "$dir"
@@ -31,12 +31,19 @@ for f in $files; do
 	nm -g --defined-only "$linux/lib/$f.o" |
 		awk '$2 ~ /^[TDBRWV]$/ && $3 !~ /^__(ksymtab|kstrtab|crc_|export|pfx_|cfi_)/ {
 			print "#define " $3 " zcorig_" $3 }' > "$dir/rename_$name.h"
+	# An `#undef` in the file (memcmp in string.c) would drop the new name.
+	awk 'NR == FNR { renamed[$2] = 1; next }
+		{ print } /^#undef / && renamed[$2] { print "#define " $2 " zcorig_" $2 }' \
+		"$dir/rename_$name.h" "$linux/lib/$f.c.orig" > "$dir/body_$name.h"
 	{
 		echo "#include \"rename_$name.h\""
-		echo "#include \"../$f.c.orig\""
+		echo "#include \"body_$name.h\""
 	} > "$dir/orig_$name.c"
 	objs="$objs orig_$name.o"
 	echo "CFLAGS_orig_$name.o := -I\$(srctree)/$(dirname "lib/$f") -I\$(objtree)/lib" >> "$dir/Makefile"
 done
+# As lib/Makefile builds string.o; and GCC must call what is tested, not its builtins.
+echo "CFLAGS_orig_string.o += -ffreestanding -fno-stack-protector" >> "$dir/Makefile"
+echo "CFLAGS_zcdiff.o := -fno-builtin" >> "$dir/Makefile"
 echo "obj-y += $objs" >> "$dir/Makefile"
 echo 'obj-y += zcdiff/' >> "$linux/lib/Makefile"

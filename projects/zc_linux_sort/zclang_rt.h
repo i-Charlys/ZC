@@ -9,6 +9,10 @@
 void *memcpy(void *, const void *, unsigned long);
 void *memmove(void *, const void *, unsigned long);
 void *memset(void *, int, unsigned long);
+/* A raw load or store is a copy of a few bytes. lib/string.o is built with
+ * -ffreestanding, where only the builtin by name stays a plain instruction:
+ * a call there is slow, and too early at boot for the kernel to survive it. */
+#define memcpy(d, s, n) __builtin_memcpy(d, s, n)
 
 /* ZC has one 64-bit integer. The C functions it declares by itself spell
  * theirs "long" (size_t), which is the same ABI but not the same C type. */

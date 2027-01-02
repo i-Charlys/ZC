@@ -10,11 +10,15 @@ make -C /path/to/linux bzImage
 
 # userspace comparison with the original: same cmp/swap calls, same bytes
 projects/zc_linux_sort/test/run.sh /path/to/linux/lib/sort.c.orig
+
+# in-kernel comparison with the originals on random inputs (CONFIG_KUNIT=y),
+# for the 34 files difftest.sh lists, once they are translated and built
+projects/zc_linux_sort/difftest/difftest.sh /path/to/linux && make -C /path/to/linux bzImage
 ```
 
 Limits:
 
-- A body that follows pointers, calls outside the file or uses asm is a `raw` block, with no ZC safety guarantee. Bodies that only compute are checked: 20 of the 84 functions in the converted files. There a division by zero or an over-wide shift traps.
-- The translator (`zclang/c_lift_zc64.py`) fails on what it does not handle. On a 6.14 tinyconfig it converts 27 of 132 `lib/` files (9 of them define no function in that configuration); the kernel built with all 27 boots, unpacks a gzip initramfs and runs its `init`, and its sort, list_sort, CRC, `int_pow`, `int_sqrt`, `siphash`, `div64`, bitops, rhashtable and hexdump tests pass.
+- A body that follows pointers, calls outside the file or uses asm is a `raw` block, with no ZC safety guarantee. Bodies that only compute are checked. There a division by zero or an over-wide shift traps.
+- The translator (`zclang/c_lift_zc64.py`) fails on what it does not handle. On the 6.14 configuration used here it converts 78 of 132 `lib/` files; the kernel built with all 78 boots, unpacks its initramfs in each of the seven compression formats and gives the same KUnit and boot-test results as the original. A file that boots is not yet a file that is right: the `zcdiff` suite covers 34 of them, and the others have only the boot and the kernel's own tests.
 - Loops are written as `for` up to `u64` max with `stop`, so their loop bound proves nothing.
 - `test/stub/linux/sort.h` is copied from Linux (GPL-2.0).
