@@ -23,7 +23,7 @@ from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_layout import DataObject, LayoutError, ask as ask_layout, compile_data, read_object, string_at
 from zclang.c_lift_ast import (
     CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
-    CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
+    CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CGoto, CIdent, CIf, CIndex,
     CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
     CSizeof, CStmtExpr, CStrLit, CSwitch, CTernary, CType,
     CUnaryOp, CVarDecl, CWhile,
@@ -284,6 +284,11 @@ def _without_last_break(stmts):
     return stmts
 
 
+def _nested_or_apart(a, b) -> bool:
+    (s1, e1), (s2, e2) = sorted((a[:2], b[:2]))
+    return s1 == s2 or e1 <= s2 or e2 <= e1
+
+
 def _arms(st: CSwitch) -> List[Tuple[list, bool, tuple, bool]]:
     """`(case values, is default, statements, runs into the next arm)` for each arm."""
     arms, values, default = [], [], False
@@ -314,6 +319,8 @@ def _surely_returns(st) -> bool:
     C also gets there by an endless loop, a `switch` or a call that never comes
     back. ZC does not know about those and wants a value after them.
     """
+    if isinstance(st, CLabel):
+        return st.stmt is not None and _surely_returns(st.stmt)
     if isinstance(st, CReturn):
         return True
     if isinstance(st, CBlock):
@@ -391,8 +398,11 @@ class _Fn:
         self.out: List[str] = []
         self.depth = 0
         self.calls_pointer = False
-        # What `break` leaves, innermost last: `["loop", label used]` or `["switch", label]`.
+        # The loops standing for C loops, `switch`es and `goto`s, innermost last:
+        # `["loop", label once needed]`, `["switch", label]`, `["goto", label, C label, word]`.
         self.exits: List[list] = []
+        self.targets = {n.label for n in _walk(fn.body) if isinstance(n, CGoto)}
+        self.retries = False  # a backward `goto` left a loop ZC cannot see through
 
     def emit(self, line: str) -> None:
         self.out.append("    " * self.depth + line)
@@ -1120,8 +1130,7 @@ class _Fn:
     def block(self, st: CStmt) -> None:
         self.depth += 1
         outer = dict(self.scope)
-        for sub in st.stmts if isinstance(st, CBlock) else (st,):
-            self.stmt(sub)
+        self.sequence(st.stmts if isinstance(st, CBlock) else (st,))
         self.scope = outer
         self.depth -= 1
 
@@ -1390,25 +1399,120 @@ class _Fn:
 
     def leave(self, st: CStmt) -> str:
         """ZC for a C `break` or `continue` where it stands."""
-        if isinstance(st, CBreak):
-            kind, label = self.exits[-1]
-            return f"stop {label}" if kind == "switch" else "stop"
-        inside_switch = False
+        word, targets = ("stop", ("loop", "switch")) if isinstance(st, CBreak) else ("next", ("loop",))
+        wrapped = False  # by a loop that stands for something else in C
         for exit_ in reversed(self.exits):
-            if exit_[0] == "loop":
-                if not inside_switch:
-                    return "next"
+            if exit_[0] in targets:
+                if exit_[0] == "switch":
+                    return f"{word} {exit_[1]}"
+                if not wrapped:
+                    return word
                 exit_[1] = exit_[1] or self.tr.fresh("_loop")
-                return f"next {exit_[1]}"
-            inside_switch = True
-        raise ZC64Error(f"`continue` outside a loop in `{self.fn.name}`")
+                return f"{word} {exit_[1]}"
+            wrapped = True
+        raise ZC64Error(f"`{'break' if word == 'stop' else 'continue'}` outside a loop in `{self.fn.name}`")
+
+    def jump(self, name: str) -> str:
+        """ZC for `goto name`: it leaves, or restarts, the loop wrapped around that part."""
+        for exit_ in reversed(self.exits):
+            if exit_[0] == "goto" and exit_[2] == name:
+                return f"{exit_[3]} {exit_[1]}"
+        raise ZC64Error(f"`goto {name}` in `{self.fn.name}` jumps into or across a block: not supported")
+
+    def sequence(self, stmts) -> None:
+        """A list of statements, with its labels turned into loops.
+
+        A forward `goto L` leaves a loop that holds everything before `L`; a
+        backward one restarts a loop that begins at `L`.
+        """
+        items, labels = [], {}
+        for st in stmts:
+            names = []
+            while isinstance(st, CLabel):
+                names.append(st.name)
+                st = st.stmt
+            for name in names:
+                if name in self.targets:
+                    labels[name] = len(items)
+            # `int a, b;` arrives as a block, but declares in this one.
+            if isinstance(st, CBlock) and st.stmts and all(isinstance(x, CVarDecl) for x in st.stmts):
+                items.extend(st.stmts)
+            else:
+                items.append(st if st is not None else CEmptyStmt())
+        if not labels:
+            for st in items:
+                self.stmt(st)
+            return
+        jumps = [{n.label for n in _walk(st) if isinstance(n, CGoto)} for st in items]
+        spans = []  # (first item, end, C label, how `goto` gets there)
+        for name, at in labels.items():
+            if any(name in found for found in jumps[:at]):
+                spans.append((0, at, name, "stop"))
+            back = [i for i in range(at, len(items)) if name in jumps[i]]
+            if back:
+                spans.append((at, back[-1] + 1, name, "next"))
+        if not all(_nested_or_apart(a, b) for a in spans for b in spans):
+            raise ZC64Error(f"crossing `goto`s in `{self.fn.name}` are not supported")
+
+        # A C declaration reaches to the end of its block, past the loops' ends.
+        late = {}
+        for i, st in enumerate(items):
+            if not isinstance(st, CVarDecl):
+                continue
+            ends = [end for first, end, _, _ in spans if first <= i < end]
+            if not ends or not any(
+                isinstance(n, CIdent) and n.name == st.name for x in items[min(ends):] for n in _walk(x)
+            ):
+                continue
+            if any(isinstance(n, CIdent) and n.name == st.name for x in items[:i] for n in _walk(x)):
+                raise ZC64Error(f"`{st.name}` means two things around a label in `{self.fn.name}`")
+            if st.init is not None and (st.type.array_dims or st.type.kind == "struct" and not st.type.ptr_depth
+                                        or isinstance(st.init, CInitList)):
+                raise ZC64Error(f"initialised aggregate `{st.name}` before a label in `{self.fn.name}` is not supported yet")
+            self.declare(replace(st, init=None))
+            late[i] = CEmptyStmt() if st.init is None else CExprStmt(
+                expr=CAssign(op="=", target=CIdent(name=st.name), value=st.init))
+        for i, st in late.items():
+            items[i] = st
+
+        def run(first: int, end: int, inner: list) -> None:
+            at = first
+            while at < end:
+                here = [x for x in inner if x[0] == at]
+                if not here:
+                    self.stmt(items[at])
+                    at += 1
+                    continue
+                span = max(here, key=lambda x: x[1])
+                _, stop_at, name, word = span
+                label = self.tr.fresh(f"_{name}")
+                self.emit(f"{label}: for _ in {'0..1' if word == 'stop' else FOREVER} {{")
+                self.depth += 1
+                self.exits.append(["goto", label, name, word])
+                run(at, stop_at, [x for x in inner if x is not span and x[1] <= stop_at])
+                if word == "next":
+                    self.retries = self.retries or stop_at == len(items)
+                    if not isinstance(items[stop_at - 1], (CGoto, CReturn)):
+                        self.emit("stop")
+                self.exits.pop()
+                self.depth -= 1
+                self.emit("}")
+                at = stop_at
+
+        run(0, len(items), spans)
 
     def stmt(self, st: CStmt) -> None:
         if isinstance(st, CEmptyStmt):
             return
         if isinstance(st, CBlock):
-            for sub in st.stmts:
-                self.stmt(sub)
+            self.sequence(st.stmts)
+        elif isinstance(st, CLabel):
+            if st.name in self.targets:
+                raise ZC64Error(f"`goto` into a statement in `{self.fn.name}` is not supported")
+            if st.stmt is not None:
+                self.stmt(st.stmt)
+        elif isinstance(st, CGoto):
+            self.emit(self.jump(st.label))
         elif isinstance(st, CVarDecl):
             self.declare(st)
         elif isinstance(st, CExprStmt):
@@ -1577,7 +1681,7 @@ class _Fn:
             self.emit(line)
         self.depth -= 1
         self.block(fn.body)
-        if ret and not _surely_returns(fn.body):
+        if ret and (self.retries or not _surely_returns(fn.body)):
             # ZC wants a value here. C never reaches it, or nothing reads it.
             self.depth += 1
             self.emit(f"return {self.cast('0', INT, self.ret, 0)}")
