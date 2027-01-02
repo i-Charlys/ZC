@@ -31,7 +31,7 @@
  *   ZC_VK_DEVICE=N      physical device number (default: best non-CPU, else first)
  *   ZC_VK_THREADS=N     CPU threads for the rows and the copies (default: all cores)
  *   ZC_VK_TEAM=new|kept CPU threads started at each loop, or kept from one to the
- *                       next (default: each loop times both and keeps the faster)
+ *                       next (default: each loop times both and goes by the faster)
  *   ZC_VK_BUDGET=turns  longest single send, in inner-loop turns (default 2^28):
  *                       longer work is cut so that the driver does not reset
  *   ZC_VK_CHUNK=rows    results come back in pieces of about this many rows while
@@ -54,6 +54,9 @@
 
 #if !defined(_WIN32)
 #include <unistd.h>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#endif
 #endif
 
 #define ZC_VK_MAX_ARGS 16
@@ -156,12 +159,16 @@ static struct {
 #endif
 
 /* Rows on threads kept from call to call, or on new ones? Which is faster
- * depends on the machine (new: 11% faster on an i7-12700K; kept: 6% faster on
- * an Apple M1), so each loop times both on its whole runs and keeps the faster. */
+ * depends on the machine (new won by 11% on an i7-12700K, kept by 6% on an
+ * Apple M1), and one run says little: so each loop goes by the median of the
+ * last runs of each, and keeps trying the other one now and then. */
+#define ZC_VK_TEAM_RUNS 5u
 typedef struct {
-    int64_t rows;     /* the size timed: the largest seen */
-    uint32_t turns;   /* runs of that size timed */
-    uint64_t best[2]; /* shortest of each, ns: [0] new threads, [1] kept ones */
+    int64_t rows;      /* the size timed: the largest seen */
+    uint32_t turns;    /* runs of that size */
+    uint32_t kept;     /* the kind in use: 0 new threads, 1 kept ones */
+    uint32_t count[2]; /* runs timed of each */
+    uint64_t ns[2][ZC_VK_TEAM_RUNS];
 } ZcVkTeamPick;
 
 /* One shader. The compiler emits one static instance per loop. */
@@ -210,6 +217,18 @@ static inline uint32_t zc_vk_threads(void) {
     if (e != NULL) {
         n = strtol(e, NULL, 10);
     } else {
+        /* Only the CPUs this process may run on (taskset, cpuset), where Linux says. */
+#if defined(__linux__) && defined(SYS_sched_getaffinity) && (defined(_DEFAULT_SOURCE) || defined(_GNU_SOURCE))
+        unsigned long mask[4096 / (8 * sizeof(unsigned long))];
+        const long bytes = syscall(SYS_sched_getaffinity, 0, sizeof(mask), mask);
+        long usable = 0;
+        for (long i = 0; i < bytes / (long)sizeof(unsigned long); ++i) {
+            usable += __builtin_popcountl(mask[i]);
+        }
+        if (usable > 0) {
+            return usable > (long)ZC_PAR_MAX_THREADS ? ZC_PAR_MAX_THREADS : (uint32_t)usable;
+        }
+#endif
 #ifdef _SC_NPROCESSORS_ONLN
         n = sysconf(_SC_NPROCESSORS_ONLN);
 #else
@@ -435,8 +454,8 @@ static inline void zc_vk_team_kept(ZcVkRows *rows, uint32_t n) {
 }
 
 /* Which threads the next run of `n` rows takes: 1 the kept ones. Each is tried
- * three times, in the order that cancels a steady drift, then the faster stays
- * until the trial is redone, 256 runs later. `*timed` asks for the time. */
+ * three times first, in the order that cancels a steady drift; then every eighth
+ * run goes to the one not in use. `*timed` asks for the time. */
 static inline int zc_vk_pick_team(ZcVkTeamPick *p, int64_t n, int *timed) {
     static const uint8_t order[6] = {0, 1, 1, 0, 0, 1};
     const char *e = getenv("ZC_VK_TEAM");
@@ -447,21 +466,47 @@ static inline int zc_vk_pick_team(ZcVkTeamPick *p, int64_t n, int *timed) {
     if (p == NULL) {
         return 0;
     }
-    if (n > p->rows || p->turns >= 256u) {
+    if (n > p->rows) {
+        memset(p, 0, sizeof(*p));
         p->rows = n;
-        p->turns = 0;
-        p->best[0] = p->best[1] = 0;
     }
-    const int kept = p->best[1] != 0u && p->best[1] < p->best[0] - p->best[0] / 64u;
     if (n != p->rows) {
-        return kept;
+        return (int)p->kept;
     }
-    if (p->turns < 6u) {
-        *timed = 1;
-        return order[p->turns++];
+    *timed = 1;
+    const uint32_t turn = p->turns++;
+    if (turn < 6u) {
+        return order[turn];
     }
-    ++p->turns;
-    return kept;
+    return turn % 8u == 7u ? !p->kept : (int)p->kept;
+}
+
+static inline uint64_t zc_vk_median(const uint64_t *ns, uint32_t count) {
+    uint64_t sorted[ZC_VK_TEAM_RUNS];
+    const uint32_t n = count < ZC_VK_TEAM_RUNS ? count : ZC_VK_TEAM_RUNS;
+    for (uint32_t i = 0; i < n; ++i) {
+        uint32_t j = i;
+        for (; j > 0u && sorted[j - 1u] > ns[i]; --j) {
+            sorted[j] = sorted[j - 1u];
+        }
+        sorted[j] = ns[i];
+    }
+    return sorted[(n - 1u) / 2u];
+}
+
+static inline void zc_vk_team_timed(ZcVkTeamPick *p, int kept, uint64_t ns) {
+    p->ns[kept][p->count[kept]++ % ZC_VK_TEAM_RUNS] = ns;
+    if (p->count[0] >= 3u && p->count[1] >= 3u) {
+        const uint64_t used = zc_vk_median(p->ns[p->kept], p->count[p->kept]);
+        const uint64_t other = zc_vk_median(p->ns[!p->kept], p->count[!p->kept]);
+        if (other < used - used / 64u) {
+            p->kept = !p->kept;
+        }
+    }
+    if (zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: cpu threads %s: %llu us, %s in use\n", kept ? "kept" : "new",
+                (unsigned long long)(ns / 1000u), p->kept ? "kept" : "new");
+    }
 }
 #endif
 
@@ -483,10 +528,7 @@ static inline void zc_vk_cpu_run(int64_t lo, int64_t hi, ZcParRangeFn fn, void *
             zc_vk_team(&rows, nthreads, NULL, NULL);
         }
         if (timed) {
-            const uint64_t ns = zc_vk_now() - from + 1u;
-            if (pick->best[kept] == 0u || ns < pick->best[kept]) {
-                pick->best[kept] = ns;
-            }
+            zc_vk_team_timed(pick, kept, zc_vk_now() - from);
         }
         return;
     }
