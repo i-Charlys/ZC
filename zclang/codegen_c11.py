@@ -13136,20 +13136,22 @@ class _C11Codegen:
                     continue
                 if self._soa_struct_of(vb.ty) is not None:
                     continue
-                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
                 outer = self._hoisted_arrays.get(arr_name)
-                if outer is not None and outer.var_c_name != vb.c_name:
+                if outer is not None and outer.var_c_name == vb.c_name:
+                    # Hoisted by an outer loop: keep its pointer, and test here the range of
+                    # the accesses that loop left checked.
+                    acc_list = [a for a in acc_list if a[0] not in outer.unchecked_node_ids]
+                    if not acc_list:
+                        continue
+                else:
                     outer = None
-                # A pointer an outer loop holds may still have indexes that only
-                # this loop can bound; a second one is safe when neither writes.
-                if outer is not None and (needs_write or outer.is_writable):
-                    continue
                 if isinstance(vb.ty, VarArrayTy):
                     sc_cls = vb.storage.storage_class if vb.storage else StorageClass.LIFO
                     if has_pack_reloc_risk and (vb.is_any_array or sc_cls == StorageClass.PACKED_COMPACT):
                         continue
+                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
                 is_call_used = arr_name in call_used
-                candidates.append((arr_name, vb, needs_write, is_call_used, acc_list))
+                candidates.append((arr_name, vb, needs_write, is_call_used, acc_list, outer))
 
         # Wave 2 (#22): Generalized `soa struct` independent field-pointer hoisting
         soa_plans: List[Dict[str, Any]] = []
@@ -13245,7 +13247,7 @@ class _C11Codegen:
         cand_plans: List[Dict[str, Any]] = []
         needs_runtime_guard = False
 
-        for arr_name, vb, needs_write, is_call_used, acc_list in candidates:
+        for arr_name, vb, needs_write, is_call_used, acc_list, outer in candidates:
             is_fixed = isinstance(vb.ty, FixedArrayTy)
             elem_ty = vb.ty.elem
             elem_c = self._c_val_type(elem_ty)
@@ -13264,6 +13266,8 @@ class _C11Codegen:
                 and (self._cur_fn.name, vb.fn_param_idx) in self._guaranteed_typed_slice_params
             )
             needs_align_guard = is_dual_slice and not slice_param_guaranteed_typed
+            if outer is not None:
+                is_byte_ptr, is_dual_slice, needs_align_guard = outer.is_byte_ptr, False, False
             if needs_align_guard:
                 needs_runtime_guard = True
 
@@ -13431,16 +13435,15 @@ class _C11Codegen:
                     f"zc_rt_irange_span(INT64_C({const_min_agg}), INT64_C({const_max_agg}))"
                 )
 
-            if not is_fixed and vb.unboxed_view_mode is None and not isinstance(vb.ty, SliceTy):
+            if outer is not None:
+                if not unchecked_ids:
+                    continue  # nothing more is known here
+                unchecked_ids |= outer.unchecked_node_ids
+            elif not is_fixed and vb.unboxed_view_mode is None and not isinstance(vb.ty, SliceTy):
                 needs_runtime_guard = True
             if dyn_bound_checks:
                 needs_runtime_guard = True
 
-            outer = self._hoisted_arrays.get(arr_name)
-            if outer is not None and outer.var_c_name == vb.c_name:
-                if not dyn_bound_checks and unchecked_ids <= outer.unchecked_node_ids:
-                    continue  # nothing this loop can add
-                unchecked_ids |= outer.unchecked_node_ids
             cand_plans.append(
                 {
                     "arr_name": arr_name,
@@ -13458,6 +13461,7 @@ class _C11Codegen:
                     "safe_ops": safe_ops,
                     "dyn_bound_checks": dyn_bound_checks,
                     "all_bounds_exact": all_bounds_exact,
+                    "outer": outer,
                 }
             )
 
@@ -13510,6 +13514,8 @@ class _C11Codegen:
                 if i == j:
                     continue
                 pj = cand_plans[j]
+                if pi["outer"] is not None or pj["outer"] is not None:
+                    continue
                 if not pi["allow_restrict"] and not pj["allow_restrict"]:
                     continue
                 if _vbs_statically_disjoint(pi["vb"], pj["vb"]):
@@ -13593,6 +13599,11 @@ class _C11Codegen:
             saved_hoisted = dict(self._hoisted_arrays)
             saved_soa_hoisted = dict(self._hoisted_soa_fields)
             for plan in cand_plans:
+                if plan["outer"] is not None:
+                    self._hoisted_arrays[plan["arr_name"]] = dc_replace(
+                        plan["outer"], unchecked_node_ids=plan["unchecked_ids"]
+                    )
+                    continue
                 vb = plan["vb"]
                 elem_c = plan["elem_c"]
                 restr = "ZC_RESTRICT " if plan["allow_restrict"] else ""
@@ -13662,7 +13673,10 @@ class _C11Codegen:
 
         for plan in cand_plans:
             vb = plan["vb"]
-            if plan["is_fixed"]:
+            if plan["outer"] is not None:
+                plan["raw_ptr_c"] = plan["outer"].ptr_c
+                plan["len_c"] = plan["outer"].len_c
+            elif plan["is_fixed"]:
                 plan["raw_ptr_c"] = vb.c_name if vb.is_fixed_array_ptr else f"{vb.c_name}.data"
                 plan["len_c"] = f"{plan['fixed_n']}u"
             elif vb.unboxed_view_mode is not None or isinstance(vb.ty, SliceTy):
@@ -13727,6 +13741,11 @@ class _C11Codegen:
             saved_hoisted = dict(self._hoisted_arrays)
             saved_soa_hoisted = dict(self._hoisted_soa_fields)
             for plan in cand_plans:
+                if plan["outer"] is not None:
+                    self._hoisted_arrays[plan["arr_name"]] = dc_replace(
+                        plan["outer"], unchecked_node_ids=plan["unchecked_ids"]
+                    )
+                    continue
                 elem_c = plan["elem_c"]
                 fh_f = self._get_fn_hoisted_slice(plan["vb"].c_name) if plan["is_dual_slice"] else None
                 if fh_f is not None and not plan["is_byte_ptr"]:
@@ -13767,6 +13786,11 @@ class _C11Codegen:
         saved_hoisted = dict(self._hoisted_arrays)
         saved_soa_hoisted = dict(self._hoisted_soa_fields)
         for plan in cand_plans:
+            if plan["outer"] is not None:
+                self._hoisted_arrays[plan["arr_name"]] = dc_replace(
+                    plan["outer"], unchecked_node_ids=plan["unchecked_ids"]
+                )
+                continue
             elem_c = plan["elem_c"]
             fh_f2 = self._get_fn_hoisted_slice(plan["vb"].c_name) if plan["is_dual_slice"] else None
             if fh_f2 is not None and not plan["is_byte_ptr"]:
@@ -13810,6 +13834,8 @@ class _C11Codegen:
         # remain 100% sound without `restrict`, avoiding bloated OOB-check fallback code!
         fallback_hoisted = dict(saved_hoisted)
         for plan in cand_plans:
+            if plan["outer"] is not None:
+                continue
             if plan["is_fixed"] and not plan["dyn_bound_checks"] and plan["unchecked_ids"]:
                 fallback_hoisted[plan["arr_name"]] = _HoistedArrayInfo(
                     zc_name=plan["arr_name"],
