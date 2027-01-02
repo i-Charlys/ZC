@@ -27,6 +27,7 @@
 #include "zc_boot_arena.h"
 #include "zc_vmem.h"
 #include "zc_col.h"
+#include "zc_ordered.h"
 #include "zc_nvme_ring.h"
 #include "zc_dma_uma.h"
 #ifndef ZC_SHIM_HAVE_URING_HEADER
@@ -190,6 +191,30 @@ uint64_t zc_std_col_count_gt(void *h, int64_t t);
 int32_t zc_std_col_add_all(void *h, int64_t d);
 uint64_t zc_std_col_bytes(void *h);
 void zc_std_col_close(void *h);
+void *zc_std_ordset_open(uint64_t max_keys, int32_t *out_err);
+bool zc_std_ordset_is_valid(void *h);
+int32_t zc_std_ordset_insert(void *h, int64_t key);
+int32_t zc_std_ordset_remove(void *h, int64_t key);
+bool zc_std_ordset_contains(void *h, int64_t key);
+uint64_t zc_std_ordset_len(void *h);
+int64_t zc_std_ordset_ceil(void *h, int64_t key, int32_t *out_err);
+int64_t zc_std_ordset_floor(void *h, int64_t key, int32_t *out_err);
+uint64_t zc_std_ordset_range(void *h, int64_t lo, int64_t hi, int64_t *out, int64_t room);
+uint64_t zc_std_ordset_bytes(void *h);
+void zc_std_ordset_close(void *h);
+void *zc_std_ordmap_open(uint64_t max_keys, int32_t *out_err);
+bool zc_std_ordmap_is_valid(void *h);
+int32_t zc_std_ordmap_insert(void *h, int64_t key, int64_t value);
+int32_t zc_std_ordmap_remove(void *h, int64_t key);
+int32_t zc_std_ordmap_add(void *h, int64_t key, int64_t delta, int64_t *out_sum);
+int64_t zc_std_ordmap_get(void *h, int64_t key, int32_t *out_err);
+uint64_t zc_std_ordmap_len(void *h);
+int64_t zc_std_ordmap_ceil(void *h, int64_t key, int32_t *out_err);
+int64_t zc_std_ordmap_floor(void *h, int64_t key, int32_t *out_err);
+uint64_t zc_std_ordmap_range(void *h, int64_t lo, int64_t hi, int64_t *keys, int64_t *values,
+                             int64_t room);
+uint64_t zc_std_ordmap_bytes(void *h);
+void zc_std_ordmap_close(void *h);
 void *zc_std_nvme_open_ring(uint32_t qd, uint32_t slot_bytes, int32_t *out_err);
 bool zc_std_nvme_is_valid(void *h);
 bool zc_std_nvme_is_native_uring(void *h);
@@ -2636,6 +2661,269 @@ void zc_std_col_close(void *h) {
     zc_spinlock_unlock(&g_zc_col_lock);
     zc_col_close(&tmp);
 }
+
+/* =========================================================================
+ * std/ordered.zc — ordered set and map of i64 keys (zc_ordered.h)
+ * ========================================================================= */
+
+#ifndef ZC_STD_MAX_ORD_SLOTS
+#define ZC_STD_MAX_ORD_SLOTS 64u
+#endif
+
+typedef struct {
+    uint8_t         in_use;
+    zc_slot_state_t state;
+    ZcOrd           tree;
+} ZcStdOrdSlot;
+
+static ZcStdOrdSlot g_zc_ord_pool[ZC_STD_MAX_ORD_SLOTS];
+static zc_spinlock_t g_zc_ord_lock = ZC_SPINLOCK_INIT;
+
+/* The slot of `handle` if it is a live tree with `cap` keys a leaf, held. */
+static ZcStdOrdSlot *zc_ord_lock_slot(const void *handle, uint32_t cap) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_ord_pool, sizeof(g_zc_ord_pool[0]), ZC_STD_MAX_ORD_SLOTS);
+    if (idx < 0 || !zc_slot_state_lock_excl(&g_zc_ord_pool[(unsigned)idx].state)) {
+        return NULL;
+    }
+    ZcStdOrdSlot *s = &g_zc_ord_pool[(unsigned)idx];
+    if (s->tree.cap != cap) {
+        zc_slot_state_unlock_excl(&s->state);
+        return NULL;
+    }
+    return s;
+}
+
+static void *zc_std_ord_open(uint64_t max_keys, bool with_values, int32_t *out_err) {
+    ZcOrd tmp;
+    int rc = zc_ord_open(&tmp, max_keys, with_values);
+    void *handle = NULL;
+    if (rc == ZC_ORD_OK) {
+        zc_spinlock_lock(&g_zc_ord_lock);
+        for (unsigned i = 0u; i < ZC_STD_MAX_ORD_SLOTS; ++i) {
+            if (!g_zc_ord_pool[i].in_use) {
+                g_zc_ord_pool[i].in_use = 1u;
+                g_zc_ord_pool[i].tree = tmp;
+                zc_slot_state_init(&g_zc_ord_pool[i].state, ZC_SLOT_READY_BIT);
+                handle = &g_zc_ord_pool[i];
+                break;
+            }
+        }
+        zc_spinlock_unlock(&g_zc_ord_lock);
+        if (handle == NULL) {
+            zc_ord_close(&tmp);
+            rc = -24; /* -EMFILE */
+        }
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return handle;
+}
+
+static bool zc_std_ord_is_valid(const void *h, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return false;
+    }
+    zc_slot_state_unlock_excl(&s->state);
+    return true;
+}
+
+static uint64_t zc_std_ord_len(const void *h, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = s->tree.len;
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+static uint64_t zc_std_ord_bytes(const void *h, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = zc_ord_bytes(&s->tree);
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+static void zc_std_ord_close(const void *h, uint32_t cap) {
+    ZcOrd tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    zc_spinlock_lock(&g_zc_ord_lock);
+    int idx = zc_shim_ptr_to_slot_idx(h, g_zc_ord_pool, sizeof(g_zc_ord_pool[0]), ZC_STD_MAX_ORD_SLOTS);
+    if (idx >= 0 && g_zc_ord_pool[(unsigned)idx].in_use &&
+        g_zc_ord_pool[(unsigned)idx].tree.cap == cap) {
+        ZcStdOrdSlot *slot = &g_zc_ord_pool[(unsigned)idx];
+        zc_slot_state_close_drain(&slot->state);
+        tmp = slot->tree;
+        memset(&slot->tree, 0, sizeof(slot->tree));
+        slot->in_use = 0u;
+    }
+    zc_spinlock_unlock(&g_zc_ord_lock);
+    zc_ord_close(&tmp);
+}
+
+ZC_ORD_INLINE int32_t zc_std_ord_insert(void *h, int64_t key, int64_t value, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return -9; /* -EBADF */
+    }
+    int rc = zc_ord_insert_cap(&s->tree, key, value, cap);
+    zc_slot_state_unlock_excl(&s->state);
+    return rc;
+}
+
+ZC_ORD_INLINE int32_t zc_std_ord_remove(void *h, int64_t key, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return -9;
+    }
+    int rc = zc_ord_remove_cap(&s->tree, key, cap);
+    zc_slot_state_unlock_excl(&s->state);
+    return rc;
+}
+
+/* The key at or above `key`, or at or below it with `down`. */
+ZC_ORD_INLINE int64_t zc_std_ord_near(void *h, int64_t key, bool down, uint32_t cap,
+                                      int32_t *out_err) {
+    int64_t found = 0;
+    int rc = -9;
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s != NULL) {
+        uint32_t leaf = 0u, pos = 0u;
+        bool got = down ? zc_ord_floor_cap(&s->tree, key, cap, &leaf, &pos)
+                        : zc_ord_ceil_cap(&s->tree, key, cap, &leaf, &pos);
+        rc = got ? ZC_ORD_OK : ZC_ORD_ENOENT;
+        if (got) {
+            found = zc_ord_keys(&s->tree, leaf)[pos];
+        }
+        zc_slot_state_unlock_excl(&s->state);
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return found;
+}
+
+ZC_ORD_INLINE uint64_t zc_std_ord_range(void *h, int64_t lo, int64_t hi, int64_t *keys,
+                                        int64_t *values, int64_t room, uint32_t cap) {
+    if (keys == NULL || room <= 0) {
+        return 0u;
+    }
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = zc_ord_range_cap(&s->tree, lo, hi, cap, keys, values, (uint64_t)room);
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+void *zc_std_ordset_open(uint64_t max_keys, int32_t *out_err) {
+    return zc_std_ord_open(max_keys, false, out_err);
+}
+bool zc_std_ordset_is_valid(void *h) { return zc_std_ord_is_valid(h, ZC_ORD_SET_CAP); }
+int32_t zc_std_ordset_insert(void *h, int64_t key) {
+    return zc_std_ord_insert(h, key, 0, ZC_ORD_SET_CAP);
+}
+int32_t zc_std_ordset_remove(void *h, int64_t key) {
+    return zc_std_ord_remove(h, key, ZC_ORD_SET_CAP);
+}
+bool zc_std_ordset_contains(void *h, int64_t key) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, ZC_ORD_SET_CAP);
+    if (s == NULL) {
+        return false;
+    }
+    uint32_t leaf, pos;
+    bool found = zc_ord_find(&s->tree, key, ZC_ORD_SET_CAP, &leaf, &pos);
+    zc_slot_state_unlock_excl(&s->state);
+    return found;
+}
+uint64_t zc_std_ordset_len(void *h) { return zc_std_ord_len(h, ZC_ORD_SET_CAP); }
+int64_t zc_std_ordset_ceil(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, false, ZC_ORD_SET_CAP, out_err);
+}
+int64_t zc_std_ordset_floor(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, true, ZC_ORD_SET_CAP, out_err);
+}
+uint64_t zc_std_ordset_range(void *h, int64_t lo, int64_t hi, int64_t *out, int64_t room) {
+    return zc_std_ord_range(h, lo, hi, out, NULL, room, ZC_ORD_SET_CAP);
+}
+uint64_t zc_std_ordset_bytes(void *h) { return zc_std_ord_bytes(h, ZC_ORD_SET_CAP); }
+void zc_std_ordset_close(void *h) { zc_std_ord_close(h, ZC_ORD_SET_CAP); }
+
+void *zc_std_ordmap_open(uint64_t max_keys, int32_t *out_err) {
+    return zc_std_ord_open(max_keys, true, out_err);
+}
+bool zc_std_ordmap_is_valid(void *h) { return zc_std_ord_is_valid(h, ZC_ORD_MAP_CAP); }
+int32_t zc_std_ordmap_insert(void *h, int64_t key, int64_t value) {
+    return zc_std_ord_insert(h, key, value, ZC_ORD_MAP_CAP);
+}
+int32_t zc_std_ordmap_remove(void *h, int64_t key) {
+    return zc_std_ord_remove(h, key, ZC_ORD_MAP_CAP);
+}
+/* One search when the key is there. `*out_sum` is the new value. */
+int32_t zc_std_ordmap_add(void *h, int64_t key, int64_t delta, int64_t *out_sum) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, ZC_ORD_MAP_CAP);
+    if (s == NULL) {
+        return -9;
+    }
+    uint32_t leaf, pos;
+    int rc = ZC_ORD_OK;
+    int64_t sum = delta;
+    if (zc_ord_find(&s->tree, key, ZC_ORD_MAP_CAP, &leaf, &pos)) {
+        int64_t *value = &zc_ord_vals(&s->tree, leaf)[pos];
+        if ((delta > 0 && *value > INT64_MAX - delta) ||
+            (delta < 0 && *value < INT64_MIN - delta)) {
+            rc = -75; /* -EOVERFLOW */
+        } else {
+            *value += delta;
+            sum = *value;
+        }
+    } else {
+        int added = zc_ord_insert_cap(&s->tree, key, delta, ZC_ORD_MAP_CAP);
+        rc = added < 0 ? added : ZC_ORD_OK;
+    }
+    zc_slot_state_unlock_excl(&s->state);
+    if (rc == ZC_ORD_OK && out_sum != NULL) {
+        *out_sum = sum;
+    }
+    return rc;
+}
+int64_t zc_std_ordmap_get(void *h, int64_t key, int32_t *out_err) {
+    int64_t value = 0;
+    int rc = -9;
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, ZC_ORD_MAP_CAP);
+    if (s != NULL) {
+        uint32_t leaf, pos;
+        bool found = zc_ord_find(&s->tree, key, ZC_ORD_MAP_CAP, &leaf, &pos);
+        rc = found ? ZC_ORD_OK : ZC_ORD_ENOENT;
+        if (found) {
+            value = zc_ord_vals(&s->tree, leaf)[pos];
+        }
+        zc_slot_state_unlock_excl(&s->state);
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return value;
+}
+uint64_t zc_std_ordmap_len(void *h) { return zc_std_ord_len(h, ZC_ORD_MAP_CAP); }
+int64_t zc_std_ordmap_ceil(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, false, ZC_ORD_MAP_CAP, out_err);
+}
+int64_t zc_std_ordmap_floor(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, true, ZC_ORD_MAP_CAP, out_err);
+}
+uint64_t zc_std_ordmap_range(void *h, int64_t lo, int64_t hi, int64_t *keys, int64_t *values,
+                             int64_t room) {
+    return zc_std_ord_range(h, lo, hi, keys, values, room, ZC_ORD_MAP_CAP);
+}
+uint64_t zc_std_ordmap_bytes(void *h) { return zc_std_ord_bytes(h, ZC_ORD_MAP_CAP); }
+void zc_std_ordmap_close(void *h) { zc_std_ord_close(h, ZC_ORD_MAP_CAP); }
 
 /* =========================================================================
  * std/vmem.zc — MMU 64-bit Virtual-Reservation Memory & Pointerless Pools
