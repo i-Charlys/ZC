@@ -52,7 +52,8 @@ struct Sim {
     uint64_t ramp_left;
     uint64_t last_ps;    /* when the device last finished */
     uint64_t job_ps; /* what each send costs the device before its first row */
-    /* until it has run cold_for_ps in all, a run takes cold_percent of its time */
+    /* a run takes cold_percent of its time, less as the device works, down to 100
+     * once it has run cold_for_ps without resting 20 ms */
     uint64_t cold_percent, cold_for_ps, ran_ps;
     /* after 20 ms idle, this many runs each take wake_ps more to finish */
     uint64_t wake_ps;
@@ -143,10 +144,16 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
         run = run * 14u / 10u;
     }
     run += s->job_ps;
-    if (s->cold_percent != 0u && s->ran_ps < s->cold_for_ps) {
-        run = run * s->cold_percent / 100u;
+    if (s->cold_percent != 0u) {
+        if (s->now_ps > s->rest_from_ps + UINT64_C(20000000000)) {
+            s->ran_ps = 0u;
+        }
+        if (s->ran_ps < s->cold_for_ps) {
+            run = run * (s->cold_percent - (s->cold_percent - 100u) * (s->ran_ps / 1000000u) / (s->cold_for_ps / 1000000u)) /
+                  100u;
+        }
+        s->ran_ps += run;
     }
-    s->ran_ps += run;
     if (s->wake_ps != 0u) {
         if (s->now_ps > s->rest_from_ps + UINT64_C(20000000000)) {
             s->wake_left = s->wake_runs;
@@ -829,32 +836,38 @@ int main(void) {
         free(r.sim);
     }
 
-    /* That card left at a low clock, as in two launches of five: 2.4 times as
-     * slow (11.6 ms for 4.8) until it has run 200 ms. Timed alone it then loses
-     * to the CPU; its share beside the CPU still gains, and warms it. */
+    /* That card slow to raise its clock, as in the launches that ended without
+     * it: 4 to 8 times as slow cold, back to full speed only with work. Its time
+     * alone is a raced one, near twice the CPU's whatever it would take, so a
+     * share of both worked out from it would leave the card the longer side. */
     {
-        Scenario sc = {"i7 card at a low clock", 1, {16384}, {342000}, {291000}, {0}, {0}, 100000000};
-        uint64_t cpu = model_ps(&sc, 0, 0u);
-        Run r;
-        run_init(&r, &sc);
-        r.split.budget_permille = 0u;
-        r.split.heavy = true;
-        r.sim->wake_ps = UINT64_C(8000000000);
-        r.sim->wake_runs = 1u;
-        r.sim->cold_percent = 240u;
-        r.sim->cold_for_ps = UINT64_C(200000000000);
-        uint64_t sum = 0u, at[3] = {0u, 0u, 0u};
-        for (int t = 0; t < 1000; ++t) {
-            sum += run_wave(&r);
-            at[0] = t == 44 ? sum : at[0];
-            at[1] = t == 199 ? sum : at[1];
-            at[2] = t == 999 ? sum : at[2];
+        static const uint64_t COLD[5][2] = {{400, 20}, {400, 200}, {600, 200}, {800, 200}, {400, 666}};
+        for (size_t i = 0u; i < 5u; ++i) {
+            Scenario sc = {"", 1, {16384}, {342000}, {291000}, {0}, {0}, 100000000};
+            uint64_t cpu = model_ps(&sc, 0, 0u);
+            Run r;
+            run_init(&r, &sc);
+            r.split.budget_permille = 0u;
+            r.split.heavy = true;
+            r.sim->wake_ps = UINT64_C(8000000000);
+            r.sim->wake_runs = 1u;
+            r.sim->cold_percent = COLD[i][0];
+            r.sim->cold_for_ps = COLD[i][1] * UINT64_C(1000000000);
+            uint64_t sum = 0u, at[3] = {0u, 0u, 0u};
+            for (int t = 0; t < 1000; ++t) {
+                sum += run_wave(&r);
+                at[0] = t == 44 ? sum : at[0];
+                at[1] = t == 199 ? sum : at[1];
+                at[2] = t == 999 ? sum : at[2];
+            }
+            printf("card %llux cold, warm after %3llu ms: of the CPU alone: 45 calls %llu %%, 200 calls %llu %%, "
+                   "1000 calls %llu %%\n",
+                   (unsigned long long)(COLD[i][0] / 100u), (unsigned long long)COLD[i][1],
+                   (unsigned long long)(at[0] / (cpu / 100u * 45u)), (unsigned long long)(at[1] / (cpu / 100u * 200u)),
+                   (unsigned long long)(at[2] / (cpu / 100u * 1000u)));
+            assert(at[0] < cpu * 45u + cpu * 45u / 20u && at[1] < cpu * 200u && at[2] < cpu * 600u);
+            free(r.sim);
         }
-        printf("%-26s of the CPU alone: 45 calls %llu %%, 200 calls %llu %%, 1000 calls %llu %%\n", sc.name,
-               (unsigned long long)(at[0] / (cpu / 100u * 45u)), (unsigned long long)(at[1] / (cpu / 100u * 200u)),
-               (unsigned long long)(at[2] / (cpu / 100u * 1000u)));
-        assert(at[0] < cpu * 45u && at[1] < cpu * 140u && at[2] < cpu * 600u);
-        free(r.sim);
     }
 
     /* The same card as traced on a loop of 16384 x 16384: 2.7 ms to start a send

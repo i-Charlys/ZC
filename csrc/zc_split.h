@@ -179,6 +179,7 @@ typedef struct ZcSplitGroup {
     uint16_t checked;  /* sixteenths of each quarter of the rows where the device's bits matched */
     uint8_t rechecks;  /* checks since all rows matched, which pick the next rows */
     uint8_t late;      /* checks in a row not done in time, the wakes apart */
+    uint8_t dev_last;  /* the last call of both ended on the device */
     uint64_t since_ps; /* calls using the device since the last check */
     uint64_t check_ps; /* what that check took beyond the kept way */
     uint8_t tried;     /* ways that have had their trial, as bits */
@@ -1105,9 +1106,17 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
         /* The share that was timed, else the one that ends both sides together:
          * the device's rows also have to be copied back, once it is done. */
         uint64_t b = g->back_row_ps < d ? g->back_row_ps : 0u;
-        uint64_t use = g->share != 0u ? g->share : c + d > b ? zc_split_mul(c, 1024u) / (c + d - b) : 512u;
+        /* A device alone that took half as long again as the CPU was raced, or is
+         * slower still: its time says little, so both starts on an eighth. */
+        uint64_t use = g->share != 0u             ? g->share
+                       : d >= zc_split_add(c, c / 2u) ? 128u
+                       : c + d > b                ? zc_split_mul(c, 1024u) / (c + d - b)
+                                                  : 512u;
         if (!trial && g->turns % 8u == 7u) {
-            uint64_t moved = (g->turns / 8u) % 2u == 0u ? use + 32u : use - (use > 32u ? 32u : 0u);
+            /* Towards the side that ended first, taken up only if faster. Up
+             * in quarters every other time: a warming device is far off. */
+            uint64_t up = (g->turns / 8u) % 2u == 0u && use / 4u > 32u ? use / 4u : 32u;
+            uint64_t moved = g->dev_last == 0u ? use + up : use - (use > 32u ? 32u : 0u);
             use = moved < 1024u ? moved : use;
         }
         use = use < 32u ? 32u : use > 992u ? 992u : use;
@@ -1167,6 +1176,9 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
         return;
     }
     w->device_rows = k;
+    if (way == ZC_SPLIT_BOTH) {
+        g->dev_last = waited ? 1u : 0u;
+    }
     if (way == ZC_SPLIT_DEVICE) {
         g->back_row_ps = back / n;
     }
