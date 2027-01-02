@@ -13861,6 +13861,62 @@ class _C11Codegen:
         self._indent -= 1
         self._emit_line("}")
 
+    def _len_guard(self, expr: BinExpr) -> Optional[Tuple[Expr, Expr]]:
+        """`(i, s.len)` for `i >= s.len || s[i] ..` or `i < s.len && s[i] ..`, `i` signed."""
+        cmp = expr.left
+        want = {"||": ">=", "&&": "<"}.get(expr.op)
+        if want is None or not isinstance(cmp, BinExpr) or cmp.op != want:
+            return None
+        idx, ln = cmp.left, cmp.right
+        if not (isinstance(idx, IdentExpr) and isinstance(ln, FieldExpr) and ln.field == "len"
+                and isinstance(ln.target, IdentExpr) and isinstance(self.tc.type_of(ln.target), SliceTy)
+                and self.tc.type_of(idx) in (I32_TY, I64_TY)):
+            return None
+        # The next thing evaluated must be `s[i]`, so that a negative `i` traps
+        # where it did: nothing runs between the guard and that access.
+        use = expr.right
+        if isinstance(use, BinExpr) and isinstance(use.right, LitExpr):
+            use = use.left
+        if not (isinstance(use, IndexExpr) and isinstance(use.target, IdentExpr)
+                and use.target.name == ln.target.name
+                and isinstance(use.index, IdentExpr) and use.index.name == idx.name):
+            return None
+        return idx, ln
+
+    def _emit_len_guard(self, res: str, op: str, guard: Tuple[Expr, Expr], signed_c: str) -> None:
+        """One unsigned comparison for the guard and the index test after it. It tells
+        the C compiler the access is in range; a negative index still traps."""
+        idx_c = f"(uint64_t){_paren_operand(self._emit_expr(guard[0]))}"
+        len_c = f"(uint64_t){_paren_operand(self._emit_expr(guard[1]))}"
+        inside = op == "&&"
+        self._emit_line(f"bool {res} = {idx_c} {'<' if inside else '>='} {len_c};")
+        self._emit_line(f"if (ZC_RT_UNLIKELY({'!' if inside else ''}{res})) {{")
+        self._indent += 1
+        self._emit_line(f"{res} = {_strip_outer_parens(signed_c)};")
+        self._emit_line(
+            f"if ({'' if inside else '!'}{res}) {{ zc_rt_check_idx({idx_c}, {len_c}, \"array index OOB\"); }}"
+        )
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _scans_bytes(self, stmt: ForStmt) -> bool:
+        """`for _ in 0..N { if i >= s.len || s[i] .. { stop } .. }` with a small N."""
+        lo, hi = self._const_int_expr(stmt.start), self._const_int_expr(stmt.end)
+        if lo is None or hi is None or not 8 <= hi - lo <= 64 or not stmt.body.stmts:
+            return False
+        first = stmt.body.stmts[0]
+        test = first.expr if isinstance(first, ExprStmt) else first
+        if not isinstance(test, IfExpr) or test.else_branch is not None:
+            return False
+        if not any(isinstance(n, BreakStmt) for n in _walk_nodes(test.then_block)):
+            return False
+        cond = test.cond
+        while isinstance(cond, BinExpr) and cond.op == "||":
+            if self._len_guard(cond) is not None:
+                return True
+            cond = cond.left
+        return False
+
     def _emit_plain_for_loop(
         self,
         stmt: ForStmt,
@@ -14123,6 +14179,8 @@ class _C11Codegen:
                     self._emit_line(line)
                 if self._lanes_are_independent(stmt):
                     self._emit_line("ZC_IVDEP")
+                if self._scans_bytes(stmt):
+                    self._emit_line("ZC_UNROLL_SCAN")
                 self._emit_line(f"for ({init}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
                 for line in pf_body:
@@ -16297,7 +16355,11 @@ class _C11Codegen:
                     return f"({_paren_operand(lhs)} {expr.op} {_paren_operand(rhs)})"
                 res_tmp = self._fresh_tmp("sc")
                 lhs = self._emit_expr(expr.left)
-                self._emit_line(f"bool {res_tmp} = {_strip_outer_parens(lhs)};")
+                guard = self._len_guard(expr)
+                if guard is None:
+                    self._emit_line(f"bool {res_tmp} = {_strip_outer_parens(lhs)};")
+                else:
+                    self._emit_len_guard(res_tmp, expr.op, guard, lhs)
                 if expr.op == "&&":
                     self._emit_line(f"if ({res_tmp}) {{")
                 else:

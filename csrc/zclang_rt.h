@@ -3652,6 +3652,15 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
 #  define ZC_IVDEP
 #endif
 
+/* A short loop that stops on the byte it reads: four bytes a turn. */
+#if defined(__clang__)
+#  define ZC_UNROLL_SCAN _Pragma("unroll 4")
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#  define ZC_UNROLL_SCAN _Pragma("GCC unroll 4")
+#else
+#  define ZC_UNROLL_SCAN
+#endif
+
 /* True when `acc` plus or minus `n` products `x*y` cannot leave int64 at any step (n <= 1024).
  * `bx` and `by` are the OR of `v ^ (v + v)` over each factor: no |v| exceeds the highest
  * power of two in it (1 when it is zero, so a missing factor is passed as 0).
