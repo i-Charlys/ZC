@@ -56,7 +56,7 @@ const KIND_COUNT := 2u32
 const KIND_MAP := 3u32
 const KIND_BYTE := 4u32
 const KIND_PRINT := 5u32
-const KIND_COLUMNS := 6u32                          // built in: not a directory
+const KIND_COLUMNS := 6u32 // built in: not a directory
 
 const MIN_BLOCK := 16384u64
 const MAX_BLOCK := 262144u64
@@ -119,17 +119,17 @@ const NEEDLE := FOUND + 256u64 * 256u64 * 32u64 // the text being searched
 // JSON: a block's (or group's) fields as columns, while they are being made.
 const J_FIELDS := 64u64
 const J_RECORDS := 524288u64
-const J_TAGS := NEEDLE + 4096u64                   // 64 x 524288 x u8
-const J_VALS := J_TAGS + 64u64 * 524288u64         // 64 x 524288 x u64
-const J_OFFS := J_VALS + 64u64 * 524288u64 * 8u64  // 524288 x u32
-const J_NAMES := J_OFFS + 524288u64 * 4u64         // 64 x 264 B: length, bytes
-const J_KEY := J_NAMES + 64u64 * 264u64            // one dictionary key, decoded
-const J_WANT := J_KEY + 33554432u64 + 16u64        // the value asked for
+const J_TAGS := NEEDLE + 4096u64 // 64 x 524288 x u8
+const J_VALS := J_TAGS + 64u64 * 524288u64 // 64 x 524288 x u64
+const J_OFFS := J_VALS + 64u64 * 524288u64 * 8u64 // 524288 x u32
+const J_NAMES := J_OFFS + 524288u64 * 4u64 // 64 x 264 B: length, bytes
+const J_KEY := J_NAMES + 64u64 * 264u64 // one dictionary key, decoded
+const J_WANT := J_KEY + 33554432u64 + 16u64 // the value asked for
 const TOTAL := J_WANT + 4096u64
 
 const T_INT := 1u8
-const T_TEXT := 2u8                                // a string, decoded
-const T_RAW := 3u8                                 // any other value, as written
+const T_TEXT := 2u8 // a string, decoded
+const T_RAW := 3u8 // any other value, as written
 
 const MAX_NEEDLES := 256u64
 const NEEDLE_BASE := 1048576u64 // node of find/TEXT: this + its slot
@@ -170,7 +170,7 @@ const I_DIRTY_LO := 304u64
 const I_DIRTY_HI := 312u64
 const I_VERSION := 320u64
 const I_FRESH := 328u64
-const I_JSON := 368u64                              // 0 not JSON, 1 objects, 2 in an array
+const I_JSON := 368u64 // 0 not JSON, 1 objects, 2 in an array
 const I_KNOWN := 336u64 // 1 once it was cut
 const I_GEN := 344u64
 const I_MNSEC := 352u64
@@ -1450,7 +1450,7 @@ fn decode(m: u8[], from: u64, end: u64, out: u64) -> u64 {
             next
         }
         d := if e == 'n' { '\n' } else if e == 't' { '\t' } else if e == 'r' { '\r' }
-            else if e == 'b' { u8(8) } else if e == 'f' { u8(12) } else { e }
+        else if e == 'b' { u8(8) } else if e == 'f' { u8(12) } else { e }
         m[w] = d
         w += 1u64
     }

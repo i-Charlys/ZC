@@ -19,7 +19,7 @@ extern "C" {
 }
 
 const PIECE := 65536i64
-const ASK_AHEAD := 32u64   // pieces asked for before they are reached
+const ASK_AHEAD := 32u64 // pieces asked for before they are reached
 
 fn line_from(s: const u8[], from: i64) -> i64 {
     n := len(s)
@@ -74,9 +74,9 @@ pub fn estimate(s: const u8[], parts: u64, least: u64, seed: u64, finish: bool, 
         ask_piece(s, order[k])
     }
     mean := 0.0
-    spread := 0.0     // sum of squared distances to the mean (Welford)
+    spread := 0.0 // sum of squared distances to the mean (Welford)
     total := 0u64
-    with := 0u64      // pieces with something to count
+    with := 0u64 // pieces with something to count
     result := Approx { count: 0u64, margin: 0u64, pieces: 0u64, of: pieces }
     for k in 0u64..pieces {
         if k + ASK_AHEAD < pieces => ask_piece(s, order[k + ASK_AHEAD])

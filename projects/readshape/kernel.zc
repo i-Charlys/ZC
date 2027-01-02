@@ -23,9 +23,9 @@ pub fn zc_kernel(s: const u8[], out: u64[]) {
     for b in 0..chunks {
         i := b * 32
         here := u8x32_load(s, i)
-        hit := u8x32_movemask(u8x32_eq(here, quote))
-            & u8x32_movemask(u8x32_eq(u8x32_load(s, i + 1), vee))
-            & u8x32_movemask(u8x32_eq(u8x32_load(s, i + 2), quote))
+        hit := u8x32_movemask(u8x32_eq(here, quote)) &
+        u8x32_movemask(u8x32_eq(u8x32_load(s, i + 1), vee)) &
+        u8x32_movemask(u8x32_eq(u8x32_load(s, i + 2), quote))
         for _k in 0..32 {
             if hit == 0u32 => stop
             at := i + i64(u64_trailing_zeros(u64(hit)))

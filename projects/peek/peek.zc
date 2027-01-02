@@ -8,9 +8,9 @@ extern "C" {
     fn madvise(addr: *void, length: u64, advice: i32) -> i32
 }
 
-const RANDOM := 1i32     // MADV_RANDOM: load only what is touched
-const WILLNEED := 3i32   // MADV_WILLNEED: start loading now
-const AHEAD := 64        // lines asked for before they are reached
+const RANDOM := 1i32 // MADV_RANDOM: load only what is touched
+const WILLNEED := 3i32 // MADV_WILLNEED: start loading now
+const AHEAD := 64 // lines asked for before they are reached
 
 pub struct Probable {
     pub count: u64
@@ -102,10 +102,10 @@ pub fn parse(s: const u8[]) -> Exact ! i32 {
     depth := 0
     inside := false
     escaped := false
-    from := 0i64      // start of the string being read
-    plain := true     // no backslash in it
-    is_age := false   // the last outer string was "age": a ':' makes it the key
-    want := false     // the value that comes is the age
+    from := 0i64 // start of the string being read
+    plain := true // no backslash in it
+    is_age := false // the last outer string was "age": a ':' makes it the key
+    want := false // the value that comes is the age
     over := false
     for i in 0..n {
         c := s[i]
