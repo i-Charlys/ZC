@@ -145,15 +145,15 @@ test de depassement, sauf la ligne « verifie » ; ZC les verifie toujours.
 
 | boucle | C `int64_t` gcc / clang | C `uint8_t` gcc / clang | ZC blocs | ZC tableau |
 |---|---|---|---|---|
-| `s += x` | 0,29 / 0,29 | 0,14 / 0,14 | 0,03 | 0,45 |
-| compter `x > 100` | 0,36 / 0,46 | 0,15 / 0,39 | 0,06 | 0,52 |
-| somme filtree par une autre colonne | 0,75 / 0,57 | 0,70 / 0,32 | 0,27 | 1,47 |
+| `s += x` | 0,29 / 0,29 | 0,14 / 0,14 | 0,03 | 0,31 |
+| compter `x > 100` | 0,36 / 0,46 | 0,15 / 0,39 | 0,05 | 0,38 |
+| somme filtree par une autre colonne | 0,75 / 0,57 | 0,70 / 0,32 | 0,26 | 0,63 |
 | la meme, verifiee | 0,93 / 0,58 | | | |
 | `x += 1` | 0,29 / 0,29 | 0,017 / 0,017 | 0,004 | 0,34 |
 
 Les blocs passent sous le C 8 bits ecrit sans intrinseques : leur somme d'octets emploie
 `psadbw`, et leur `+=` ne change qu'une base (le C 8 bits enroule a 255, ZC non). Les
-tableaux simples de ZC restent derriere le C, surtout sur la somme filtree.
+sommes sur tableaux simples sont au niveau du C 64 bits (section suivante).
 
 ## Sommes sur tableaux ordinaires
 
