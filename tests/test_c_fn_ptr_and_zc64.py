@@ -512,6 +512,62 @@ int main(void)
 }
 """
 
+VALUES_C = r"""
+typedef unsigned long size_t;
+size_t strlen(const char *);
+static int twice(int x) { return x * 2; }
+static int apply(int (*f)(int), int x) { return f(x); }
+struct cb { int (*f)(int); };
+extern void ext_cb(int (*f)(int, int), int);
+static int sum(int a, int b) { return a + b; }
+int pick(int c, int x)
+{
+	int (*f)(int) = c ? twice : &twice;
+	return apply(f, x) + apply(&twice, 1) + (f == twice);
+}
+int call_apply(int x) { int (*g)(int (*)(int), int) = apply; return g(twice, x); }
+void install(struct cb *cb) { cb->f = twice; ext_cb(sum, 3); }
+const char *name(int i) { if (i == 1) return "one\t\"q\" \\ " "\x1" "2" "\0" "7"; if (i == 2) return "é \001" "3"; return __func__; }
+int letter(int i) { return "abcdef"[i]; }
+int noise(int x)
+{
+	int a, b;
+	(void)(&a == &b);
+	1;
+	sizeof(x);
+	({ int t = x + 1; (void)t; 1; });
+	return x;
+}
+"""
+
+VALUES_MAIN_C = r"""
+#include <stdio.h>
+#include <string.h>
+struct cb { int (*f)(int); };
+int pick(int, int), call_apply(int), letter(int), noise(int);
+void install(struct cb *);
+const char *name(int);
+static int (*kept)(int, int); static int keptn;
+void ext_cb(int (*f)(int, int), int n) { kept = f; keptn = n; }
+int main(void)
+{
+	struct cb c;
+	install(&c);
+	printf("%d %d %d %d %d %d\n", pick(0, 5), pick(1, 7), call_apply(9), c.f(4), kept(keptn, 2), noise(3));
+	for (int i = 0; i < 3; i++) {
+		const char *s = name(i);
+		for (int j = 0; j < (i == 1 ? 15 : 20); j++) {
+			printf("%02x ", (unsigned char)s[j]);
+			if (!s[j] && i != 1) break;
+		}
+		printf("\n");
+	}
+	for (int i = 0; i < 6; i++)
+		printf("%c", letter(i));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -908,6 +964,41 @@ class TestNative64Zc(unittest.TestCase):
         source = "int f(long a, int b) { int r; __builtin_add_overflow(a, b, &r); return r; }\n"
         with self.assertRaises(ZC64Error):
             translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_strings_and_function_values_behave_like_the_original(self) -> None:
+        self._same_output(VALUES_C, VALUES_C.replace(
+            "typedef unsigned long size_t;", "#include <stddef.h>"), VALUES_MAIN_C)
+
+    def test_string_that_is_not_utf8_is_refused(self) -> None:
+        source = 'const char *f(void) { return "\\xff"; }\n'
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_function_named_by_addr_of_stays_callable_from_c(self) -> None:
+        source = (
+            "fn one(x: i32) -> i32 { x +% 1i32 }\n"
+            "pub extern \"C\" static tbl: u64[1] := [addr_of(one)]\n"
+            'pub extern "C" fn addr() -> u64 { raw { addr_of(one) } }\n'
+        )
+        main = (
+            "#include <stdint.h>\n"
+            "extern const struct { uint64_t data[1]; } tbl; uint64_t addr(void);\n"
+            "int main(void) { int (*f)(int) = (int (*)(int))addr();\n"
+            "  return !(f(41) == 42 && ((int (*)(int))tbl.data[0])(1) == 2); }\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(source, work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "main.c").write_text(main, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=gnu11", "-O2", f"-I{REPO_ROOT / 'csrc'}", "-o", str(work / "t"),
+                 str(work / "main.c"), str(work / "m.c")],
+                capture_output=True, text=True, timeout=120, check=True,
+            )
+            subprocess.run([str(work / "t")], timeout=60, check=True)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:

@@ -207,7 +207,11 @@ _FARKAS_MOD = _load_farkas_module()
 
 def _c_string_literal(s: str) -> str:
     out = ['"']
+    escaped = False  # a `\x` escape runs on into any hex digit that follows it
     for ch in s:
+        if escaped and ch in "0123456789abcdefABCDEF":
+            out.append('""')
+        escaped = ch not in "\n\r\t" and not 32 <= ord(ch) < 127
         if ch == "\\":
             out.append("\\\\")
         elif ch == '"':
@@ -1225,6 +1229,8 @@ class _C11Codegen:
                 _walk_e(fn_name, e.body, True)
             elif isinstance(e, CallExpr):
                 ct = self.tc.call_targets.get(id(e))
+                if self._is_addr_of(ct):
+                    return  # C calls through that address: it makes no function first-class
                 if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
                     plan = (
                         self._phase_report.schedule_by_call.get(id(e))
@@ -1470,6 +1476,8 @@ class _C11Codegen:
                 return False
             if isinstance(e, CallExpr):
                 ct = self.tc.call_targets.get(id(e))
+                if self._is_addr_of(ct):
+                    return False
                 if ct is not None:
                     if ct.kind in ("closure", "local"):
                         return True
@@ -3509,6 +3517,10 @@ class _C11Codegen:
             return f"ZC_TAG_{_mangle_ident(ic.enum_name)}_{_mangle_ident(ic.ctor_name)}"
         return None
 
+    @staticmethod
+    def _is_addr_of(target: Any) -> bool:
+        return target is not None and target.kind == "builtin" and target.name == "addr_of"
+
     def _addr_of_c(self, expr: Any) -> str:
         target = expr.args[0]
         if not isinstance(target, IdentExpr):
@@ -3522,6 +3534,13 @@ class _C11Codegen:
         else:
             finfo = self.tc.fns[target.name]
             if finfo.extern_abi != "C":
+                if target.name in self._fns_needing_env:
+                    # Its first parameter is the hidden runtime environment: C cannot call it.
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`addr_of({target.name})`: the function needs the ZC runtime, so make it `extern \"C\"`",
+                        span=expr.span,
+                    )
                 symbol = f"&zc_fn_{_mangle_ident(target.name)}"
             else:
                 symbol = f"&{target.name}"
