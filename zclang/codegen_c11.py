@@ -21179,6 +21179,8 @@ class _C11Codegen:
             hi_bound_c = self._fresh_tmp("pred_hi_t")
             self._emit_line(f"{idx_c_ty} {lo_bound_c} = ({idx_c_ty})zc_lo;")
             self._emit_line(f"{idx_c_ty} {hi_bound_c} = ({idx_c_ty})zc_hi;")
+            # a body with no subscript to bound reads neither
+            self._emit_line(f"(void){lo_bound_c}; (void){hi_bound_c};")
         red_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {
             expr.var: (None, None, lo_bound_c, hi_bound_c, idx_ty, ())
         }
