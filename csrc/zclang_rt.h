@@ -221,6 +221,13 @@ static inline void zc_rt_check_slice(uint64_t off, uint64_t width, uint64_t len,
     }
 }
 
+// `width` elements from `start` fit in `len`; one branch, and no sum that could wrap.
+static inline void zc_rt_check_span(uint64_t start, uint64_t width, uint64_t len, const char *msg) {
+    if (ZC_RT_UNLIKELY((width > len) | (start > len - width))) {
+        zc_rt_trap(msg, start, width);
+    }
+}
+
 static inline void zc_rt_check_subslice(uint64_t start, uint64_t end, uint64_t len, const char *msg) {
     if (ZC_RT_UNLIKELY(start > end || end > len)) {
         zc_rt_trap(msg, start, end);
