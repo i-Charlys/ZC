@@ -478,6 +478,40 @@ int main(void)
 }
 """
 
+BUILTIN_C = r"""
+typedef unsigned long size_t;
+unsigned int swap32(unsigned int x) { return __builtin_bswap32(x) + __builtin_bswap16((unsigned short)x); }
+unsigned long swap64(unsigned long x) { return __builtin_bswap64(x); }
+void copy(void *d, const void *s, size_t n) { __builtin_memcpy(d, s, n); }
+void fill(char *d) { __builtin_memset(d, 'x', 3); __builtin_memmove(d + 1, d, 2); }
+int cmp(const void *a, const void *b) { return __builtin_memcmp(a, b, 4); }
+size_t mul(size_t a, size_t b) { size_t r; if (__builtin_mul_overflow(a, b, &r)) return 1; return r; }
+int addi(int a, int b) { int r; return __builtin_add_overflow(a, b, &r) ? -1 : r; }
+unsigned int subu(unsigned int a, unsigned short b) { unsigned int r = 0; if (__builtin_sub_overflow(a, b, &r)) r = 7; return r; }
+int checked(int x) { if (x > 3) return x; __builtin_unreachable(); }
+int ladder(int x) { if (x > 0) return 1; else if (x < 0) return 2; else return 3; }
+"""
+
+BUILTIN_MAIN_C = r"""
+#include <stdio.h>
+#include <string.h>
+unsigned int swap32(unsigned int); unsigned long swap64(unsigned long);
+void copy(void *, const void *, unsigned long); void fill(char *); int cmp(const void *, const void *);
+unsigned long mul(unsigned long, unsigned long); int addi(int, int); unsigned int subu(unsigned int, unsigned short);
+int checked(int), ladder(int);
+int main(void)
+{
+	unsigned long v[] = { 0, 1, 2, 3, 100, 70000, 0x7fffffff, 0x80000000, 0xffffffff, 1UL << 40, ~0UL };
+	for (int i = 0; i < 11; i++)
+		for (int j = 0; j < 11; j++)
+			printf("%lu %d %u ", mul(v[i], v[j]), addi(v[i], v[j]), subu(v[i], v[j]));
+	char b[8] = "abcdefg";
+	copy(b + 4, "zz", 2); fill(b);
+	printf("%u %lu %s %d %d %d\n", swap32(0x11223344), swap64(0x1122334455667788UL), b, cmp(b, "xxxd") > 0, checked(9), ladder(-1));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -864,6 +898,16 @@ class TestNative64Zc(unittest.TestCase):
         for source in sources:
             with self.assertRaises(ZC64Error, msg=source):
                 translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_gcc_builtins_behave_like_the_original(self) -> None:
+        self._same_output(BUILTIN_C, BUILTIN_C.replace(
+            "typedef unsigned long size_t;", "#include <stddef.h>"), BUILTIN_MAIN_C)
+
+    def test_overflow_builtin_on_mixed_types_is_refused(self) -> None:
+        source = "int f(long a, int b) { int r; __builtin_add_overflow(a, b, &r); return r; }\n"
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(source), source=source)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
