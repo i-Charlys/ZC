@@ -792,6 +792,21 @@ int main(void)
 }
 """
 
+OFFSETOF_C = r"""
+struct inner { char c; long v[3]; };
+struct outer { int a; struct inner in; struct outer *next; };
+int get_a(struct inner *i) { return ((struct outer *)((char *)(i) - __builtin_offsetof(struct outer, in)))->a; }
+unsigned long where_at(void) { return __builtin_offsetof(struct outer, in.v) * 1000 + __builtin_offsetof(struct outer, next); }
+"""
+
+OFFSETOF_MAIN_C = r"""
+#include <stdio.h>
+struct inner { char c; long v[3]; };
+struct outer { int a; struct inner in; struct outer *next; };
+int get_a(struct inner *i); unsigned long where_at(void);
+int main(void) { struct outer o = { 42 }; printf("%d %lu\n", get_a(&o.in), where_at()); return 0; }
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1266,6 +1281,10 @@ class TestNative64Zc(unittest.TestCase):
         # the qualifier belongs to the pointer that is read, not to what it points at
         self.assertIn("ZcStruct_node * const volatile *)", generated)
         self.assertIn("int32_t * volatile *)", generated)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_offsetof_behaves_like_the_original(self) -> None:
+        self._same_output(OFFSETOF_C, OFFSETOF_C, OFFSETOF_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:

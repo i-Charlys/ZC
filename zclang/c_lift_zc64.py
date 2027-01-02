@@ -26,7 +26,7 @@ from zclang.c_lift_ast import (
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CGoto, CIdent, CIf, CIndex,
     CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
     CSizeof, CStmtExpr, CStrLit, CSwitch, CTernary, CType,
-    CUnaryOp, CVarDecl, CWhile,
+    COffsetof, CUnaryOp, CVarDecl, CWhile,
 )
 
 FOREVER = "0u64..18446744073709551615u64"
@@ -452,6 +452,21 @@ class _Fn:
         s, t, lit = self.expr(e)
         return self.cast(s, t, dst, lit)
 
+    def offset_of(self, e: COffsetof) -> int:
+        """`offsetof(T, a.b)`, from the layout the C compiler gave `T`."""
+        ty, offset = self.ctype(e.target_type), 0
+        for name in e.field.split("."):
+            if ty.base != "struct" or ty.ptr or not _PLAIN_NAME_RE.fullmatch(name):
+                raise ZC64Error(f"unsupported `offsetof(.., {e.field})` in `{self.fn.name}`")
+            agg = self.tr.aggregate(ty.name)
+            member = agg.members.get(name)
+            if member is None or member.bitfield:
+                raise ZC64Error(f"unsupported `offsetof(.., {e.field})` in `{self.fn.name}`")
+            offset += member.offset
+            if name != e.field.split(".")[-1]:
+                ty = self.tr.member_type(agg, name)
+        return offset
+
     def size_of(self, e: CSizeof) -> int:
         """LP64 size of a scalar or pointer; aggregates are refused, not guessed."""
         if e.target_type is not None:
@@ -564,6 +579,9 @@ class _Fn:
         if isinstance(e, CSizeof):
             size = self.size_of(e)
             return _lit(size, U64), U64, size
+        if isinstance(e, COffsetof):
+            offset = self.offset_of(e)
+            return _lit(offset, U64), U64, offset
         if isinstance(e, CIdent):
             if e.name in self.scope:
                 ty = self.scope[e.name]
