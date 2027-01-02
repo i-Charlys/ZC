@@ -1,0 +1,93 @@
+// A yes/no question on a file, then work that depends on the answer.
+//   avance MODE DATA WORK S SEED     MODE: 0 = one after the other, 1 = ahead
+// "Are there at least S bytes <= 76 in DATA?" A sample of 256 units drawn from
+// SEED gives a Probable; reading every byte gives the Exact. The work hashes WORK, one way
+// for yes and another for no. mesure.py prepares the files and drops DATA from
+// memory before each run.
+import "std/io"
+import "std/time"
+import "std/guess"
+import "std/bytes"
+import "std/env"
+
+const UNIT: i64 := 4096
+const SAMPLE_UNITS: i64 := 256
+
+fn number(idx: i32) -> u64 ! i32 {
+    buf := [0u8; 32]
+    n := arg_copy(idx, buf)?
+    v := 0u64
+    for i in 0..i64(n) {
+        if buf[i] >= '0' && buf[i] <= '9' { v = v *% 10u64 +% u64(buf[i] - '0') }
+    }
+    Ok(v)
+}
+
+// Units drawn from the seed; the share of matches in them.
+fn sample(d: const u8[], s: u64, seed: u64) -> Probable {
+    units := len(d) / UNIT
+    r := seed
+    found := 0u64
+    seen := 0u64
+    for _k in 0..SAMPLE_UNITS {
+        r = r *% 6364136223846793005u64 +% 1442695040888963407u64
+        u := i64((r >> 31u64) % u64(units))
+        at := u * UNIT
+        for i in at..at + UNIT {
+            found += u64(d[i] <= 76u8)
+        }
+        seen += u64(UNIT)
+    }
+    Probable { guess: f64(found) * f64(len(d)) / f64(seen) >= f64(s) }
+}
+
+fn count(d: const u8[]) -> u64 {
+    n := 0u64
+    for i in 0..len(d) {
+        n += u64(d[i] <= 76u8)
+    }
+    n
+}
+
+// The work that depends on the answer: a pure computation.
+fn hash(w: const u8[], yes: bool) -> u64 {
+    h := yes ? 14695981039346656037u64 : 1099511628211u64
+    for i in 0..len(w) {
+        h = (h ^ u64(w[i])) *% 1099511628211u64
+    }
+    h
+}
+
+fn run() -> i64 ! i32 {
+    mode := number(1)?
+    data_path := [0u8; 512]
+    data_len := arg_copy(2, data_path)?
+    mapped := bytes_map(data_path[0..i64(data_len)])?
+    d: const u8[] := mapped[0..len(mapped)]
+    work_path := [0u8; 512]
+    work_len := arg_copy(3, work_path)?
+    work := bytes_map(work_path[0..i64(work_len)])?
+    w: const u8[] := work[0..len(work)]
+    s := number(4)?
+    seed := number(5)?
+    t := now_ns()
+    p := sample(d, s, seed)
+    print_i64(c"guess", i64(p.guess ? 1 : 0))
+    result := 0u64
+    if mode == 0u64 {
+        e := Exact { yes: count(d) >= s }
+        print_i64(c"exact_us", i64(elapsed_us(t)))
+        result = hash(w, e.yes)
+    } else {
+        result = ahead(p, || {
+            e := Exact { yes: count(d) >= s }
+            print_i64(c"exact_us", i64(elapsed_us(t)))
+            e
+        }, |yes| hash(w, yes))
+    }
+    print_i64(c"done_us", i64(elapsed_us(t)))
+    print_i64(c"result", i64(result >> 1u64))
+    Ok(0)
+}
+
+fn main() -> i64 { switch run() { Ok(c) => c, Err(_) => 1, } }

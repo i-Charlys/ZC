@@ -564,6 +564,8 @@ _EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
     ("zc_std_col_", None),
     ("zc_std_ordset_", None),
     ("zc_std_ordmap_", None),
+    ("zc_std_ordset_", None),
+    ("zc_std_ordmap_", None),
     ("zc_std_tape_", None),
     ("zc_std_smap_", None),
     ("zc_std_csr_", None),
@@ -1124,6 +1126,7 @@ class TypeChecker:
         self.phases: Dict[str, PhaseInfo] = {}
         self.for_each_info: Dict[int, ForEachInfo] = {}
         self.run_phases_calls: Dict[int, RunPhasesInfo] = {}
+        self._ahead_sites: List[Tuple[CallExpr, List[Tuple[str, Type]]]] = []
         self.phase_fns: List[FnDef] = []
         self._until_idle_sites: List[CallExpr] = []
         self.table_apply_calls: Dict[int, TableApplyInfo] = {}
@@ -1605,6 +1608,7 @@ class TypeChecker:
         # Wall 3B: enforce `#[deterministic]` purity effect guard (`E5301`)
         self._check_deterministic_fns()
         self._check_memo_fn_purity()
+        self._check_ahead_sites()
         self.errors.raise_if_errors()
 
         typed = TypedProgram(
@@ -6697,6 +6701,168 @@ class TypeChecker:
         finally:
             self._pop_scope()
 
+    def _synth_ahead(self, expr: CallExpr) -> Type:
+        """`ahead(p, decide, then)`: run `then(p.guess)` while `decide()` finds the
+        exact answer, and run it again only if the answer differs. The result is
+        `then(decide().yes)`. `then` must be silent (`_check_ahead_sites`)."""
+
+        def answer(name: str, fname: str) -> Optional[StructTy]:
+            info = self.structs.get(name)
+            if info is None or fname not in info.field_map or info.field_map[fname].ty != BOOL_TY:
+                return None
+            return StructTy(name)
+
+        def refuse(message: str, span: SourceSpan) -> ZcError:
+            return ZcError.single(code="E2001", message=message, span=span)
+
+        if len(expr.args) != 3:
+            raise refuse(f"`ahead` expects `(probable, decide, then)`, found {len(expr.args)} argument(s)", expr.span)
+        probable, exact = answer("Probable", "guess"), answer("Exact", "yes")
+        if probable is None or exact is None:
+            raise refuse('`ahead` needs `import "std/guess"`', expr.span)
+        guess_e, decide_e, then_e = expr.args
+        if not (isinstance(decide_e, ClosureExpr) and isinstance(then_e, ClosureExpr)):
+            raise refuse(
+                "`ahead` takes what it runs as closures, `|| ...` and `|yes| ...`, so that it can check them", expr.span
+            )
+        guess_ty = self._synth_expr(guess_e)
+        if not is_error_type(guess_ty) and guess_ty != probable:
+            raise refuse(f"`ahead` starts from a `Probable`, found `{guess_ty.pretty()}`", guess_e.span)
+
+        # What each closure takes from here: names of the enclosing function.
+        def captures(e: ClosureExpr) -> List[Tuple[str, Type]]:
+            names: Dict[str, None] = {}
+            todo: List[object] = [e.body]
+            while todo:
+                node = todo.pop()
+                if isinstance(node, (list, tuple)):
+                    todo.extend(node)
+                elif is_dataclass(node) and not isinstance(node, SourceSpan):
+                    if isinstance(node, IdentExpr):
+                        names[node.name] = None
+                    todo.extend(getattr(node, f.name) for f in fields(node) if f.name != "span")
+            own = {p.name for p in e.params}
+            bound = ((n, self._lookup(n)) for n in names if n not in own)
+            return [(n, b.ty) for n, b in bound if b is not None]
+
+        taken = captures(decide_e) + captures(then_e)
+        # The decision gives an `Exact`, never a `Probable`; what follows takes a `bool`.
+        self._check_closure_expr(decide_e, expected=FnTy(params=(), return_type=exact))
+        then_ty = self._check_closure_expr(then_e, expected=FnTy(params=(BOOL_TY,), return_type=None))
+        assert isinstance(then_ty, FnTy)
+        self._ahead_sites.append((expr, taken))
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="ahead")
+        return self._record_expr(expr, then_ty.return_type)
+
+    def _holds_view(self, ty: object, seen: Set[str], *, slices: bool) -> bool:
+        """True if a `ty` value can reach memory it does not own: a writable view,
+        or with `slices` any view at all."""
+        if isinstance(ty, SliceTy):
+            return slices or ty.is_mut or self._holds_view(ty.elem, seen, slices=slices)
+        if isinstance(ty, (VarArrayTy, PtrTy, ChanTy, FnTy, RowHandleTy, TableRefTy)):
+            return True
+        if isinstance(ty, (tuple, list)):
+            return any(self._holds_view(t, seen, slices=slices) for t in ty)
+        if isinstance(ty, StructTy) and ty.name in self.structs:
+            if ty.name in seen:
+                return False
+            seen.add(ty.name)
+            return any(self._holds_view(f.ty, seen, slices=slices) for f in self.structs[ty.name].fields)
+        if isinstance(ty, EnumTy) and ty.name in self.enums:
+            info = self.enums[ty.name]
+            if info.is_recursive:
+                return True  # its cells live in the arena of the thread that built them
+            return any(self._holds_view(v.payload_types, seen, slices=slices) for v in info.variants)
+        if isinstance(ty, Type):
+            return any(self._holds_view(getattr(ty, f.name), seen, slices=slices) for f in fields(ty))
+        return False
+
+    def _check_ahead_sites(self) -> None:
+        """`E5303`: what runs before the exact answer changes nothing outside itself.
+
+        `then` and all it calls take no writable view from the enclosing function,
+        use no table, no `raw`, no C function but libm, no function value and no
+        parallel construct: its only effect is the value it returns. `decide` runs at
+        the same time, so it takes no writable view either."""
+        for call, taken in self._ahead_sites:
+            result = self.expr_types.get(id(call))
+            if result == UNIT_TY or self._holds_view(result, set(), slices=True):
+                self.errors.error(
+                    code="E5303",
+                    message=f"`ahead` returns a value of its own, not `{result.pretty()}`",
+                    span=call.span,
+                    hint="return numbers, booleans, or structs and fixed arrays of them",
+                )
+            for name, ty in taken:
+                if self._holds_view(ty, set(), slices=False):
+                    self.errors.error(
+                        code="E5303",
+                        message=f"`ahead` cannot take `{name}`: through it memory could change before the answer",
+                        span=call.span,
+                        hint=f"bind a read-only view first, as in `view: const T[] := {name}`",
+                    )
+            then_e = call.args[2]
+            assert isinstance(then_e, ClosureExpr)
+            self._check_silent(then_e.body, then_e.span)
+
+    def _check_silent(self, root: object, at: SourceSpan) -> None:
+        """Report the first thing `root` does that cannot be taken back."""
+        math_only = _PURE_EXTERNS - {"memcpy", "memmove", "memset"}
+        table_types = (RowHandleTy, RowViewTy, TableRefTy, TableSnapshotTy, TablePatchTy, ViewRefTy, PhaseRefTy)
+        seen: Set[str] = set()
+        todo: List[Tuple[object, Tuple[str, ...]]] = [(root, ())]
+        while todo:
+            node, path = todo.pop()
+            if isinstance(node, (list, tuple)):
+                todo.extend((n, path) for n in reversed(node))
+                continue
+            if not is_dataclass(node) or isinstance(node, SourceSpan):
+                continue
+            what: Optional[str] = None
+            called: Optional[str] = None
+            if isinstance(node, RawBlockExpr):
+                what = "a `raw { ... }` block"
+            elif isinstance(node, (ParForStmt, ParReduceExpr, ParallelExpr)):
+                what = "a parallel construct"
+            elif isinstance(node, ChanNewExpr):
+                what = "a channel"
+            elif isinstance(node, StateTransitionExpr) or isinstance(self.expr_types.get(id(node)), table_types):
+                what = "a table"
+            elif isinstance(node, CallExpr):
+                ct = self.call_targets.get(id(node))
+                if ct is None or ct.kind in ("ctor", "flags_method"):
+                    pass
+                elif ct.kind == "fn" and ct.name in self.fns:
+                    called = ct.name
+                elif ct.kind == "extern" and ct.name in math_only:
+                    pass
+                elif ct.kind == "builtin" and ct.name not in ("ahead", "span_computed"):
+                    pass
+                else:
+                    what = f"calling `{ct.name}`"
+            elif isinstance(node, IdentExpr) and node.name in self.fns and isinstance(self.expr_types.get(id(node)), FnTy):
+                what = f"using `{node.name}` as a value"
+            if called is not None and called not in seen:
+                seen.add(called)
+                attrs = {a.name for a in self.fns[called].attrs}
+                if attrs & {"memo", "memo_ring", "may_not_end"}:
+                    what = f"calling `{called}` (`#[memo]` writes a cache, `#[may_not_end]` may never return)"
+                else:
+                    todo.append((self.fns[called].ast_node, path + (called,)))
+            if what is not None:
+                via = " (through " + " -> ".join(f"`{n}`" for n in path) + ")" if path else ""
+                self.errors.error(
+                    code="E5303",
+                    message=f"{what}{via} could be seen before the exact answer of `ahead`",
+                    span=at,
+                    hint="do it with the value `ahead` returns, once the answer is exact",
+                )
+                return
+            children = [getattr(node, f.name) for f in fields(node) if f.name != "span"]
+            if isinstance(node, CallExpr) and isinstance(node.callee, IdentExpr):
+                children = [node.args]  # the name is the call itself, not a value
+            todo.extend((c, path) for c in reversed(children))
+
     def _check_closure_expr(
         self, expr: ClosureExpr, expected: Optional[FnTy] | Optional[Type]
     ) -> Type:
@@ -6749,7 +6915,7 @@ class TypeChecker:
             ann_ret = self._resolve_te(expr.return_type, allow_void=True)
             if ann_ret == VOID_TY:
                 ann_ret = UNIT_TY
-            if exp_fn is not None and ann_ret != exp_fn.return_type:
+            if exp_fn is not None and exp_fn.return_type is not None and ann_ret != exp_fn.return_type:
                 raise ZcError.single(
                     code="E2001",
                     message=f"closure return type `{ann_ret.pretty()}` mismatches expected `{exp_fn.return_type.pretty()}`",
@@ -8231,6 +8397,9 @@ class TypeChecker:
                 return self._synth_span_computed(expr)
             if name == "flow_sum" and name not in self.fns:
                 return self._synth_flow_sum(expr)
+
+            if name == "ahead" and name not in self.fns:
+                return self._synth_ahead(expr)
 
             if name == "addr_of":
                 if self._raw_depth <= 0:

@@ -582,6 +582,24 @@ A project can limit code it did not write, without editing it, under `[caps]` in
 
 Keys are files or directories, and the most specific one wins. Every function defined there is held to the list, with what it calls. A library may still call the functions the program passes to it. `csource`, `cimport` and `link` need `ffi`. `zc build`, `zc test` and `zc run` check it in a project; compiling a single file does not read `zc.toml`.
 
+### Going ahead of the exact answer: `ahead`
+
+`std/guess` has two types: `Probable` rests on part of the data and `Exact` on all of it. One is never passed for the other (`E2001`); turning one into the other takes a written gesture, such as `Exact { yes: p.guess }`.
+
+`ahead(p, decide, then)` runs `then(p.guess)` on a second thread while `decide()` finds the `Exact` answer. Its value is the one `then(decide().yes)` gives: the speculative result is kept when the guess held, otherwise `then` runs again with the exact answer. A trap in the speculative run ends that run only; the program traps if the run with the exact answer does.
+
+```zc
+import "std/guess"
+
+fn answer(data: const u8[], sure: Probable) -> u64 {
+    ahead(sure, || Exact { yes: count(data) >= 1000u64 }, |yes| summarize(data, yes))
+}
+```
+
+`then` may change nothing outside itself (`E5303`): it takes no writable view from the enclosing function, uses no table, no `raw`, no C function but libm, no function value and no parallel construct, and returns a value of its own (no view). `decide` takes no writable view either, since it runs at the same time; it may read files. Both are closures. What the program prints, writes or sends, it does after `ahead` returns.
+
+The wait drops only when `then` has something to do while `decide` waits, on a disk or on another core. A wrong guess costs nothing more as long as the discarded run is shorter than the decision plus the run that replaces it. Figures: `benchmarks/avance/LISEZMOI.md`.
+
 ---
 
 ## 10. Parallelism (`par for` / `par reduce`) & Loop Fusion
@@ -907,6 +925,7 @@ Run `zc explain <CODE>` (or `zc explain --list`) for full details and quick fixe
 | `E5001`–`E5106` | AARA, Farkas & GPU | `E5001` stack bound, `E5101` `par for` data race, `E5102` reduction determinism, `E5105`/`E5106` GPU admissibility |
 | `E5201`–`E5205` | Static Contracts | `E5201`–`E5204` violated `requires`/`ensures`/`invariant`/`decreases`, `E5205` unproved under `--strict` |
 | `E5301` | Determinism | Non-deterministic effect inside `#[deterministic]` |
+| `E5303` | Ahead | Something in `ahead` could be seen before the exact answer |
 | `E5401`–`E5404` | Relational Tables & Phases | `E5401`/`E5402` undeclared read/write, `E5403` state invariant, `E5404` bad transition/view |
 | `E5501`–`E5503` | FFI Bridge | `E5501` non-C-ABI type, `E5502` missing `restrict`, `E5503` unbounded raw pointer |
 | `E5601`–`E5604` | Ultra-Memory Engine | `E5601` `#[ram_budget]` exceeded, `E5602`–`E5604` `@virtual` / catalytic constraints |

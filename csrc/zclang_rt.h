@@ -185,7 +185,22 @@ extern "C" {
  * 0. Runtime Trap / Bounds-Assertion Helpers
  * ========================================================================= */
 
+/* In what runs ahead of an exact answer (`ahead`, zc_ahead.h) a trap gives the
+ * thread up instead of the program: it may be a trap the program never reaches. */
+#ifdef ZC_RT_CAN_RETREAT
+#include <setjmp.h>
+#ifdef _MSC_VER
+static __declspec(thread) jmp_buf *zc_rt_retreat_to;
+#else
+static _Thread_local jmp_buf *zc_rt_retreat_to;
+#endif
+#define zc_rt_retreat() do { if (zc_rt_retreat_to != NULL) { longjmp(*zc_rt_retreat_to, 1); } } while (0)
+#else
+#define zc_rt_retreat() ((void)0)
+#endif
+
 _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_trap(const char *msg, uint64_t a, uint64_t b) {
+    zc_rt_retreat();
     fprintf(stderr, "zclang runtime trap: %s (%llu, %llu)\n",
             msg ? msg : "error",
             (unsigned long long)a,
@@ -254,12 +269,14 @@ static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_head(const char *where, c
 }
 
 _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail(const char *where, const char *msg) {
+    zc_rt_retreat();
     zc_rt_assert_head(where, msg);
     abort();
 }
 
 _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_i64(const char *where, const char *msg,
                                                                         int64_t a, int64_t b) {
+    zc_rt_retreat();
     zc_rt_assert_head(where, msg);
     fprintf(stderr, "  left:  %lld\n  right: %lld\n", (long long)a, (long long)b);
     abort();
@@ -267,6 +284,7 @@ _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_i64(const 
 
 _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_u64(const char *where, const char *msg,
                                                                         uint64_t a, uint64_t b) {
+    zc_rt_retreat();
     zc_rt_assert_head(where, msg);
     fprintf(stderr, "  left:  %llu\n  right: %llu\n", (unsigned long long)a, (unsigned long long)b);
     abort();
@@ -274,6 +292,7 @@ _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_u64(const 
 
 _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_fail_f64(const char *where, const char *msg,
                                                                         double a, double b) {
+    zc_rt_retreat();
     zc_rt_assert_head(where, msg);
     fprintf(stderr, "  left:  %.17g\n  right: %.17g\n", a, b);
     abort();
