@@ -645,7 +645,7 @@ class _Fn:
         if isinstance(e, CUnaryOp):
             return self.unary(e)
         if isinstance(e, CAssign):
-            return self.assign(e), self.expr(e.target)[1], None
+            return self.assign(e), self.peek(e.target)[1], None  # typing it must not run it again
         if isinstance(e, CCast):
             if e.target_type.kind == "void" and not e.target_type.ptr_depth:
                 s, _, _ = self.expr(e.expr)

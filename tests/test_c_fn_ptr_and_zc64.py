@@ -936,6 +936,29 @@ int main(void)
 }
 """
 
+ASSIGN_VALUE_C = r"""
+char *copy(char *d, const char *s) { while ((*d++ = *s++) != 0) ; return --d; }
+int fill(int *a, int n) { int i = 0, sum = 0; while (i < n) sum += (a[i++] = 3); return 100 * sum + i; }
+struct cur { int *p; int v; };
+int through(struct cur *c, int *out) { int r = (c->p++)[0] + (*out++ = c->v++) + *(c->p); return 1000 * r + c->v; }
+"""
+
+ASSIGN_VALUE_MAIN_C = r"""
+#include <stdio.h>
+struct cur { int *p; int v; };
+char *copy(char *, const char *);
+int fill(int *, int), through(struct cur *, int *);
+int main(void)
+{
+	char buf[32];
+	int a[8] = { 0 }, data[4] = { 5, 6, 7, 8 }, out[2] = { 0 };
+	struct cur c = { data, 9 };
+	char *end = copy(buf, "translated");
+	printf("%s %d %d %d %d %d\n", buf, (int)(end - buf), fill(a, 8), through(&c, out), out[0], (int)(c.p - data));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1434,6 +1457,10 @@ class TestNative64Zc(unittest.TestCase):
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_condition_runs_its_side_effect_once(self) -> None:
         self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_value_of_an_assignment_moves_its_pointer_once(self) -> None:
+        self._same_output(ASSIGN_VALUE_C, ASSIGN_VALUE_C, ASSIGN_VALUE_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_auto_type_and_unaligned_loads(self) -> None:
