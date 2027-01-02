@@ -1,0 +1,198 @@
+// Tests of probable.zc on three 16 MiB files written here: random bytes, bursts (regimes of 64 KiB), and a trap
+// (zeros, one unit full of 255 and 30 lone 255). Returns 0 when everything holds; prints the coverage it measured.
+import "probable"
+import "std/mmap"
+import "std/io"
+
+const FSIZE: i64 := 16777216
+const CHUNK: i64 := 65536
+
+fn lcg(x: u64) -> u64 {
+    x *% 6364136223846793005u64 +% 1442695040888963407u64
+}
+
+/// Writes the file and returns the true number of bytes in [lo, hi].
+fn make(const path: u8[], kind: i64, lo: u8, hi: u8) -> i64 ! i32 {
+    mf := switch mmap_open_rw(path, u64(FSIZE)) {
+        Ok(h) => h
+        Err(e) => return Err(e)
+    }
+    chunk := [0u8; 65536]
+    x: u64 := 12345u64 + u64(kind)
+    mu: i64 := 100
+    truth: i64 := 0
+    for c in 0..256 {
+        if kind == 1 and c % 1 == 0 {
+            x = lcg(x)
+            mu = 20 + i64((x >> 33) % 180u64)
+        }
+        for i in 0..65536 {
+            x = lcg(x)
+            r := (x >> 33) & 0xFFu64
+            b: u8 := 0u8
+            if kind == 0 {
+                b = u8(r)
+            } else if kind == 1 {
+                v := mu + i64((x >> 40) % 61u64) - 30
+                if v < 0 {
+                    v = 0
+                }
+                if v > 255 {
+                    v = 255
+                }
+                b = u8(v)
+            } else {
+                b = 0u8
+            }
+            chunk[i] = b
+        }
+        if kind == 2 {
+            if c == 100 {
+                for i in 0..4096 {
+                    chunk[8192 + i] = 255u8
+                }
+            }
+            if c % 8 == 3 and c < 240 {
+                chunk[1000 + c] = 255u8
+            }
+        }
+        for i in 0..65536 {
+            if chunk[i] >= lo and chunk[i] <= hi {
+                truth += 1
+            }
+        }
+        _w := switch mmap_write(mf, u64(c) * u64(CHUNK), chunk[0..65536]) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+        }
+    }
+    mmap_close(mf)
+    Ok(truth)
+}
+
+fn absf(x: f64) -> f64 {
+    if x < 0.0 {
+        return 0.0 - x
+    }
+    x
+}
+
+fn one_kind(const path: u8[], kind: i64, lo: u8, hi: u8, label: cstr) -> i32 {
+    truth := switch make(path, kind, lo, hi) {
+        Ok(v) => v
+        Err(_) => return 1
+    }
+    f := switch mmap_open_ro(path) {
+        Ok(h) => h
+        Err(_) => return 2
+    }
+    // 1. exact: a threshold above the truth forces every unit to be read
+    a := ask_new(FSIZE, lo, hi, truth + 1, 7u64)
+    r := switch ask_run(&a, f, 0u64) {
+        Ok(v) => v
+        Err(_) => return 3
+    }
+    if not r.exact or r.count_read != truth or r.units_read != r.units_total or not r.decided or r.yes {
+        return 4
+    }
+    // 2. a YES stops early: threshold at half the truth (when there is something to count)
+    if truth >= 2 {
+        b := ask_new(FSIZE, lo, hi, truth / 2, 7u64)
+        r2 := switch ask_run(&b, f, 0u64) {
+            Ok(v) => v
+            Err(_) => return 5
+        }
+        if not r2.decided or not r2.yes or r2.units_read >= r2.units_total {
+            return 6
+        }
+        print_i64("  OUI certain apres unites lues", r2.units_read)
+    }
+    // 3. replay: same seed, same reads; another seed, other reads
+    c1 := ask_new(FSIZE, lo, hi, truth + 1, 99u64)
+    c2 := ask_new(FSIZE, lo, hi, truth + 1, 99u64)
+    c3 := ask_new(FSIZE, lo, hi, truth + 1, 100u64)
+    x1 := switch ask_run_units(&c1, f, 50) {
+        Ok(v) => v
+        Err(_) => return 7
+    }
+    x2 := switch ask_run_units(&c2, f, 50) {
+        Ok(v) => v
+        Err(_) => return 8
+    }
+    x3 := switch ask_run_units(&c3, f, 50) {
+        Ok(v) => v
+        Err(_) => return 9
+    }
+    if x1.count_read != x2.count_read or x1.units_read != x2.units_read {
+        return 10
+    }
+    if kind == 0 and x1.count_read == x3.count_read {
+        return 11
+    }
+    // 4. coverage of the margins over 400 seeds, 100 units each (about 2.4 % of the file)
+    cov_sure: i64 := 0
+    cov_norm: i64 := 0
+    reliable: i64 := 0
+    lies: i64 := 0
+    silent_lies: i64 := 0
+    for seed in 0..400 {
+        d := ask_new(FSIZE, lo, hi, truth + 1, u64(seed) + 1000u64)
+        p := switch ask_run_units(&d, f, 100) {
+            Ok(v) => v
+            Err(_) => return 12
+        }
+        t := f64(truth)
+        ok_sure := absf(p.estimate - t) <= p.margin_sure
+        ok_norm := absf(p.estimate - t) <= p.margin_normal
+        if ok_sure {
+            cov_sure += 1
+        }
+        if ok_norm {
+            cov_norm += 1
+        }
+        if p.normal_reliable {
+            reliable += 1
+            if not ok_norm {
+                lies += 1
+            }
+        } else if not ok_norm {
+            silent_lies += 1
+        }
+    }
+    print_i64(label, 0)
+    print_i64("  couverture marge sure, sur 400", cov_sure)
+    print_i64("  couverture marge normale, sur 400", cov_norm)
+    print_i64("  tirages ou la marge normale est declaree fiable", reliable)
+    print_i64("  ... dont la marge normale a menti", lies)
+    print_i64("  marge normale fausse ET declaree non fiable", silent_lies)
+    if cov_sure < 380 {
+        return 13
+    }
+    if reliable > 0 and lies * 100 > reliable * 12 {
+        return 14
+    }
+    if kind == 2 and (reliable > 0 or silent_lies < 300) {
+        return 15
+    }
+    if kind != 2 and reliable < 300 {
+        return 16
+    }
+    mmap_close(f)
+    0
+}
+
+fn main() -> i32 {
+    rc := one_kind("/tmp/nv/zc_random.bin", 0, 0u8, 76u8, "donnees au hasard, octets dans [0,76]")
+    if rc != 0 {
+        return 100 + rc
+    }
+    rc = one_kind("/tmp/nv/zc_paquets.bin", 1, 0u8, 76u8, "donnees en paquets, octets dans [0,76]")
+    if rc != 0 {
+        return 200 + rc
+    }
+    rc = one_kind("/tmp/nv/zc_piege.bin", 2, 255u8, 255u8, "piege : une unite pleine de 255 et 30 isoles")
+    if rc != 0 {
+        return 300 + rc
+    }
+    0
+}
