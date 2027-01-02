@@ -375,6 +375,13 @@ static inline void zc_vk_rows_open(ZcVkRows *rows, int64_t lo, int64_t hi, ZcPar
     rows->bite = (hi - lo) / 256;
     rows->bite = rows->bite < least ? least : rows->bite > most ? most : rows->bite;
     rows->bite = (rows->bite + 127) / 128 * 128;
+    /* A range too short to give every thread 128 long rows is shared out in runs
+     * down to 32, the narrowest the grouped loops take: 256 rows of 16384 steps
+     * each ran on 2 threads out of 20. */
+    const int64_t even = ((hi - lo) / (int64_t)zc_vk_threads() + 31) / 32 * 32;
+    if (even < rows->bite && zc_vk_work((uint64_t)(even > 32 ? even : 32), cost) >= (UINT64_C(1) << 18)) {
+        rows->bite = even > 32 ? even : 32;
+    }
     pthread_mutex_init(&rows->lock, NULL);
 }
 
@@ -412,11 +419,20 @@ static inline void *zc_vk_cpu_hand(void *arg) {
     return NULL;
 }
 
+/* No more threads than there are runs of rows to take, one more if the caller
+ * has something else to do first. */
+static inline uint32_t zc_vk_hands(const ZcVkRows *rows, uint32_t n, int leads) {
+    const uint64_t runs = ((uint64_t)(rows->back - rows->front) + (uint64_t)rows->bite - 1u) / (uint64_t)rows->bite;
+    const uint64_t most = runs + (leads ? 1u : 0u);
+    return most < n ? (uint32_t)(most > 0u ? most : 1u) : n;
+}
+
 /* Run the queue on `n` threads, the calling thread among them, which does `lead`
  * first; then close it. The threads are new each time: the scheduler places a
  * new thread on an idle core, and none is left spinning on one afterwards. On an
  * i7-12700K, threads kept from call to call made the CPU alone 11% slower. */
 static inline void zc_vk_team(ZcVkRows *rows, uint32_t n, void (*lead)(ZcVkRows *rows, void *arg), void *arg) {
+    n = zc_vk_hands(rows, n, lead != NULL);
     pthread_t threads[ZC_PAR_MAX_THREADS];
     ZcVkHand hands[ZC_PAR_MAX_THREADS];
     uint32_t started = 0;
@@ -449,6 +465,7 @@ static inline void zc_vk_kept_part(int64_t lo, int64_t hi, uint32_t worker, void
 
 /* The queue on the shared pool's threads, which stay from one call to the next. */
 static inline void zc_vk_team_kept(ZcVkRows *rows, uint32_t n) {
+    n = zc_vk_hands(rows, n, 0);
     zc_par_for_range(0, (int64_t)n, 1, n, zc_vk_kept_part, rows);
     pthread_mutex_destroy(&rows->lock);
 }
@@ -504,8 +521,8 @@ static inline void zc_vk_team_timed(ZcVkTeamPick *p, int kept, uint64_t ns) {
         }
     }
     if (zc_vk_trace()) {
-        fprintf(stderr, "zc-vk: cpu threads %s: %llu us, %s in use\n", kept ? "kept" : "new",
-                (unsigned long long)(ns / 1000u), p->kept ? "kept" : "new");
+        fprintf(stderr, "zc-vk: cpu threads %s: %llu us for %lld rows, %s in use\n", kept ? "kept" : "new",
+                (unsigned long long)(ns / 1000u), (long long)p->rows, p->kept ? "kept" : "new");
     }
 }
 #endif
