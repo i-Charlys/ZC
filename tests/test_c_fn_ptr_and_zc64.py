@@ -756,6 +756,42 @@ int main(void)
 }
 """
 
+VOLATILE_C = r"""
+struct node { struct node *next; int v; };
+static struct node c = { 0, 3 }, b = { &c, 2 }, a = { &b, 1 };
+static int *cursor;
+int walk(void)
+{
+	struct node *n = &a;
+	int sum = 0;
+	while (n) {
+		sum = sum * 10 + *(const volatile typeof(n->v) *)&(n->v);
+		n = *(const volatile typeof(n->next) *)&(n->next);
+	}
+	return sum;
+}
+void set_cursor(int *p)
+{
+	*(volatile typeof(cursor) *)&(cursor) = p;
+	**(const volatile typeof(cursor) *)&(cursor) += 5;
+}
+struct node *peek(struct node **from) { return *(const volatile typeof(*from) *)&(*from); }
+void store(struct node **to, struct node *n) { *(volatile typeof(*to) *)&(*to) = n; }
+"""
+
+VOLATILE_MAIN_C = r"""
+#include <stdio.h>
+struct node { struct node *next; int v; };
+int walk(void); void set_cursor(int *); struct node *peek(struct node **); void store(struct node **, struct node *);
+int main(void)
+{
+	int x = 1; struct node n = { 0, 9 }, *slot = 0;
+	set_cursor(&x); set_cursor(&x); store(&slot, &n);
+	printf("%d %d %d\n", walk(), x, peek(&slot)->v);
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1218,6 +1254,18 @@ class TestNative64Zc(unittest.TestCase):
     def test_pointer_subtraction_behaves_like_the_original(self) -> None:
         self._same_output(POINTER_C, POINTER_C.replace(
             "typedef unsigned long size_t;", "#include <stddef.h>"), POINTER_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_volatile_pointer_objects_behave_like_the_original(self) -> None:
+        self._same_output(VOLATILE_C, VOLATILE_C, VOLATILE_MAIN_C)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(VOLATILE_C), source=VOLATILE_C), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            generated = (work / "m.c").read_text(encoding="utf-8")
+        # the qualifier belongs to the pointer that is read, not to what it points at
+        self.assertIn("ZcStruct_node * const volatile *)", generated)
+        self.assertIn("int32_t * volatile *)", generated)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
