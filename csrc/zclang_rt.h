@@ -100,6 +100,19 @@
 #  endif
 #endif
 
+/* Copy one whole struct between a byte buffer and a local. Safe at any
+   alignment and under any alias, like memcpy, but gcc splits it into the
+   struct's fields, where a memcpy is kept whole and stalls on reload. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define ZC_RT_LOAD(out, addr) \
+    ((out) = ((const struct __attribute__((packed, may_alias)) { __typeof__(out) v; } *)(const void *)(addr))->v)
+#  define ZC_RT_STORE(addr, val) \
+    (((struct __attribute__((packed, may_alias)) { __typeof__(val) v; } *)(void *)(addr))->v = (val))
+#else
+#  define ZC_RT_LOAD(out, addr)  memcpy(&(out), (addr), sizeof(out))
+#  define ZC_RT_STORE(addr, val) memcpy((addr), &(val), sizeof(val))
+#endif
+
 #ifndef ZC_RT_HAVE_STRUCTURED_CONCURRENCY
 #  if defined(_MSC_VER) || defined(__STDC_NO_ATOMICS__)
 #    define ZC_RT_HAVE_STRUCTURED_CONCURRENCY 0

@@ -33,8 +33,8 @@ les six versions donnent les mêmes réponses. Pour relancer :
 | csv_grand | 224 | 224 | 131 | 126 | 86 | 60 |
 | lz_petit | 68 | 66 | 61 | 57 | 82 | 86 |
 | lz_grand | 267 | 271 | 259 | 256 | 329 | 358 |
-| formes_petit | 54 | 104 | 113 | 98 | 895 | 51 |
-| formes_grand | 227 | 239 | 239 | 239 | 931 | 239 |
+| formes_petit | 54 | 104 | 112 | 98 | 53 | 50 |
+| formes_grand | 217 | 230 | 233 | 233 | 228 | 231 |
 
 Deux lignes trompent si on s'arrête au tableau :
 
@@ -49,7 +49,6 @@ Deux lignes trompent si on s'arrête au tableau :
 
 | programme | écart | contre | cause |
 |---|---|---|---|
-| formes avec `--cc gcc` | 17 fois en petit, 4 en grand | C | le C généré pour une `enum` à données est mal compilé par gcc (clang, le défaut, va bien) |
 | arbre_grand | 3,3 fois | Rust | pas d'ensemble ordonné dans la bibliothèque ZC ; Rust a `BTreeSet`, un autre arbre |
 | csv | 1,8 à 2 fois | C, même lecteur | pas encore cherchée |
 | arbre_petit | 1,8 fois Rust, 1,55 fois C à procédé égal | | récursion avec budget de profondeur, index au lieu de pointeurs |
@@ -67,4 +66,22 @@ Deux lignes trompent si on s'arrête au tableau :
 - `[0u8; 512 * 12]` refusé : la taille d'un tableau doit être écrite en un seul
   nombre.
 - Pas de lecteur de nombres à virgule, pas d'ensemble ordonné.
-- `--cc gcc` sur une `enum` à données : voir ci-dessus.
+- `--cc gcc` sur une `enum` à données était 17 fois plus lent que C (895 ms en
+  petit, 931 en grand) : corrigé, voir ci-dessous. `formes` est remesuré dans le
+  tableau.
+
+## Corrigé : `enum` à données avec gcc
+
+Deux causes, toutes deux dans le C généré (clang n'était pas touché) :
+
+- la charge utile était une `union` : gcc ne la découpe pas en champs, écrit
+  chaque valeur seule puis relit le tout en bloc. Quand toutes les variantes ont
+  le même type à chaque position, ZC émet maintenant une `struct`, de même
+  taille et aux mêmes décalages ;
+- un élément de tableau qui contient une telle `enum` était copié par `memcpy` :
+  il l'est maintenant par une affectation qui accepte tout alignement et tout
+  alias (`ZC_RT_LOAD`, `ZC_RT_STORE`). Les autres structures gardent `memcpy`,
+  plus rapide pour elles sous gcc (`interp` passait de 240 à 306 ms sinon).
+
+Une `enum` dont deux variantes mettent des types différents à la même position
+garde sa `union`, et reste probablement lente avec gcc : pas mesuré.
