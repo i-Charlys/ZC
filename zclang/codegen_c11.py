@@ -14902,6 +14902,23 @@ class _C11Codegen:
         prods = (l_lo * r_lo, l_lo * r_hi, l_hi * r_lo, l_hi * r_hi)
         return min(prods) >= t_lo and max(prods) <= t_hi
 
+    def _try_emit_digit_step(self, expr: BinExpr, res_ty: Type) -> Optional[str]:
+        """`a * 10 + i64(byte)` in i64, the step of reading a number: one range
+        test stands for the two overflow checks, with the same traps."""
+        mul, add = expr.left, expr.right
+        if expr.op != "+" or res_ty != I64_TY or not isinstance(mul, BinExpr) or mul.op != "*":
+            return None
+        if not (isinstance(add, CastExpr) and self.tc.type_of(add.expr) == U8_TY):
+            return None
+        a, k = mul.left, mul.right
+        if not (isinstance(k, LitExpr) and k.kind == "int" and 0 < int(k.value) < 1 << 31):
+            return None
+        if id(mul) in self._irange_safe_ops or self._is_proved_no_signed_overflow("*", a, k, res_ty):
+            return None
+        a_c = self._emit_expr(a)
+        byte_c = self._emit_expr(add.expr)
+        return f"zc_rt_i64_mul_add_u8_chk((int64_t)({a_c}), INT64_C({int(k.value)}), (uint8_t)({byte_c}))"
+
     def _emit_bin_c_expr(
         self, op: str, lhs: str, rhs: str, res_ty: Type, *, no_ovf_proved: bool = False
     ) -> str:
@@ -16329,6 +16346,9 @@ class _C11Codegen:
             )
             if fast_divmod is not None:
                 return fast_divmod
+            digit_step = self._try_emit_digit_step(expr, res_ty)
+            if digit_step is not None:
+                return digit_step
             lhs = self._emit_expr(expr.left)
             rhs = self._emit_expr(expr.right)
             lt_b = self.tc.type_of(expr.left)

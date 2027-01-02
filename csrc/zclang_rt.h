@@ -1950,6 +1950,16 @@ static inline int64_t zc_rt_i64_mul_chk(int64_t a, int64_t b) {
     return out;
 }
 
+/* `a * k + b` for a constant k > 0 and a byte b. While |a| <= (MAX - 255) / k
+ * neither step can overflow, so reading a number costs one comparison a digit. */
+static inline int64_t zc_rt_i64_mul_add_u8_chk(int64_t a, int64_t k, uint8_t b) {
+    const uint64_t m = (uint64_t)((INT64_MAX - 255) / k);
+    if (ZC_RT_LIKELY((uint64_t)a + m <= 2u * m)) {
+        return a * k + (int64_t)b;
+    }
+    return zc_rt_i64_add_chk(zc_rt_i64_mul_chk(a, k), (int64_t)b);
+}
+
 static inline int64_t zc_rt_i64_div_chk(int64_t a, int64_t b) {
     if (ZC_RT_UNLIKELY(b == 0)) {
         zc_rt_trap("signed division by zero", (uint64_t)a, (uint64_t)b);
