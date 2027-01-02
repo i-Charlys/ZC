@@ -1,0 +1,50 @@
+// peek MODE on "data.json": j (parse as JSON), s (scan), p (peek), x (fixed rows).
+import "peek.zc"
+import "std/span"
+import "std/io"
+import "std/time"
+import "std/env"
+
+fn run(mode: i32) -> u32 ! i32 {
+    f := span_file("data.json", 0u64)?
+    s := span_bytes(f)
+    start := now_ns()
+    if mode == 0 {
+        r := parse(s)?
+        print_i64(c"exact", i64(r.count))
+        print_i64(c"lines", i64(r.lines))
+        print_i64(c"looked", i64(r.looked))
+    } else if mode == 1 {
+        r := peek(s, learn(s, 64))
+        print_i64(c"probable", i64(r.count))
+        print_i64(c"lines", i64(r.lines))
+        print_i64(c"looked", i64(r.looked))
+    } else if mode == 3 {
+        r := scan(s)
+        print_i64(c"probable", i64(r.count))
+        print_i64(c"lines", i64(r.lines))
+        print_i64(c"looked", i64(r.looked))
+    } else {
+        r := fixed(s, Fixed { record: 40, at: 22 })
+        print_i64(c"exact", i64(r.count))
+        print_i64(c"lines", i64(r.lines))
+        print_i64(c"looked", i64(r.looked))
+    }
+    print_i64(c"us", i64((now_ns() - start) / 1000u64))
+    span_close(f)
+    Ok(0u32)
+}
+
+#[caps(fs, ffi, time, stdout, env)]
+fn main() -> i32 {
+    arg := [0u8; 8]
+    match arg_copy(1, arg) {
+        Ok(_) => {},
+        Err(e) => return e,
+    }
+    mode := if arg[0] == 'p' { 1i32 } else if arg[0] == 'x' { 2i32 } else if arg[0] == 's' { 3i32 } else { 0i32 }
+    match run(mode) {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}
