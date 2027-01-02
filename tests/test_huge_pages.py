@@ -28,21 +28,30 @@ static int asked(const void *p) {
     }
     return -1;
 }
+/* 2 MB with 4 KB pages, 32 MB with 16 KB pages */
+static size_t huge_page(void) {
+    FILE *f = fopen("/sys/kernel/mm/transparent_hugepage/hpage_pmd_size", "r");
+    unsigned long n = 0;
+    if (f) { if (fscanf(f, "%lu", &n) != 1) n = 0; fclose(f); }
+    return n;
+}
 int main(void) {
+    size_t huge = huge_page();
+    if (huge == 0) return 10;
     ZcVmemRegion r;
-    if (zc_vmem_reserve(&r, (size_t)1 << 30, 0) || zc_vmem_ensure_committed(&r, (size_t)64 << 20)) return 1;
+    if (zc_vmem_reserve(&r, 64 * huge, 0) || zc_vmem_ensure_committed(&r, 32 * huge)) return 1;
     if (asked(r.base) != 0) return 2; /* committed, maybe never written */
     zc_vmem_hint_filled(&r);
     if (asked(r.base) != 1) return 3;
     ZcVmemVec v;
-    size_t small = ((size_t)16 << 20) / 8, large = ((size_t)64 << 20) / 8;
-    if (zc_vvec_init(&v, (size_t)1 << 30, 0)) return 4;
+    size_t small = 8 * huge / 8, large = 24 * huge / 8; /* either side of 16 huge pages */
+    if (zc_vvec_init(&v, 64 * huge, 0)) return 4;
     for (size_t i = 0; i < large; i++) {
         if (zc_vvec_push_u64(&v, i)) return 5;
         if (i == small && asked(v.region.base) != 0) return 6;
     }
     if (asked(v.region.base) != 1) return 7;
-    if (v.region.committed_bytes - v.len_bytes > ((size_t)2 << 20)) return 8; /* one huge page at most */
+    if (v.region.committed_bytes - v.len_bytes > huge) return 8; /* one huge page at most */
     for (size_t i = 0; i < large; i += 4096)
         if (zc_vvec_at_u64(&v, i) != i) return 9;
     return 0;

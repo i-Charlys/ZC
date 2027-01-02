@@ -331,16 +331,22 @@ static inline void zc_vmem_hint_filled(ZcVmemRegion *r) {
 #endif
 }
 
+/* How many huge pages a region written front to back fills before asking for
+ * them: at 16, the partly used one adds at most a sixteenth. */
+#ifndef ZC_VMEM_HUGE_AFTER
+#define ZC_VMEM_HUGE_AFTER 16u
+#endif
+
 /* zc_vmem_ensure_committed for a region written front to back, [0, need_bytes)
- * all in use. Once that reaches 16 huge pages, it commits up to a huge page
- * boundary and asks for huge pages, so at most one of them is partly used. */
+ * all in use. From ZC_VMEM_HUGE_AFTER huge pages on, it commits up to a huge
+ * page boundary and asks for huge pages, so at most one of them is partly used. */
 static inline ZcVmemStatus zc_vmem_grow_filled(ZcVmemRegion *r, size_t need_bytes) {
 #if !defined(_WIN32) && defined(__linux__) && defined(MADV_HUGEPAGE)
     if (r != NULL && r->base != NULL && need_bytes > r->committed_bytes &&
         need_bytes <= r->reserved_bytes) {
         size_t huge = zc_vmem_pmd_hugepage_size(r->page_size);
         size_t want = 0u;
-        if (need_bytes >= 16u * huge &&
+        if (need_bytes >= (size_t)ZC_VMEM_HUGE_AFTER * huge &&
             zc_vmem_ceil_align(need_bytes, r->commit_granularity, &want) &&
             want <= r->reserved_bytes) {
             size_t past = (size_t)(((uintptr_t)r->base + want) % huge);
