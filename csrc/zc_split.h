@@ -20,12 +20,15 @@
  * the first call of a kernel the CPU runs every row, and the device redoes a
  * few of them beside it, into a buffer that is compared and thrown away. When
  * the copy back is cheap, the next calls let it redo the whole call that way, so
- * the verdict rests on a measured time and not on two small ones. No
- * call waits for such a trial: one still unfinished when the CPU is done is
- * given up, and measuring goes on at a later call. A device whose bits differ is
- * never used for that kernel again. Without those two functions the device runs the probe rows for real, the CPU idle. Either
- * way two sizes are sent, each twice, and only the second send counts: the
- * first of a size is often much slower than the next ones.
+ * the verdict rests on a measured time and not on two small ones. For such a
+ * whole-call trial the caller waits, until a quarter more than the CPU's own
+ * time has passed: a device about as fast as the CPU, which helps a lot when
+ * both run, is otherwise lost to a race. No call waits longer, and none waits
+ * for a small trial: one still unfinished is given up, and measuring goes on at
+ * a later call. A device whose bits differ is never used for that kernel again.
+ * Without those two functions the device runs the probe rows for real, the CPU
+ * idle. Either way two sizes are sent, each twice, and only the second send
+ * counts: the first of a size is often much slower than the next ones.
  *
  * Both sides may disturb each other, which no linear model sees: speeds do not
  * simply add. So for a wave of one group the model only says what is worth
@@ -38,9 +41,12 @@
  * measured again every 256 calls.
  *
  * Trials are paid for. What the calls with a trial took beyond the CPU's own
- * time may not pass one call plus a sixteenth of all the CPU time the kernel
+ * time may not pass eight calls plus an eighth of all the CPU time the kernel
  * has been worth so far; past that, no new trial starts until more calls have
- * gone by. A trial that is faster than the CPU costs nothing.
+ * gone by. Eight, because a device often pays once for its first large copy
+ * back, several calls' worth: with one call of margin that single cost stopped
+ * the trials of a device that wins. A trial that is faster than the CPU costs
+ * nothing.
  *
  * A group too small to pay for a launch stays on the CPU. Integers only, no
  * allocation, and only the host clock: a real board reported 50 us for runs of
@@ -185,7 +191,7 @@ static inline uint64_t zc_split_learn(uint64_t old, uint64_t sample) {
 /* May a call of n rows start one more trial? */
 static inline bool zc_split_affords(const ZcSplitGroup *g, uint64_t n) {
     uint64_t row = g->alone_row_ps != 0u ? g->alone_row_ps : g->cpu_row_ps;
-    uint64_t rows = zc_split_add(zc_split_add(g->trial_rows, n), g->seen_rows / 16u);
+    uint64_t rows = zc_split_add(zc_split_add(g->trial_rows, zc_split_mul(n, 8u)), g->seen_rows / 8u);
     return g->trial_ps <= zc_split_mul(row, rows);
 }
 
@@ -373,6 +379,11 @@ static inline void zc_split_measure_beside(const ZcSplit *s, ZcSplitWork *w) {
         g->cpu(g->cpu_ctx, pos, count);
         cpu_ps = zc_split_add(cpu_ps, zc_split_ps(t0, zc_split_now(s)));
         pos += count;
+        if (ticket != 0u && pos >= w->hi && end - start > n / 2u) {
+            uint64_t limit = zc_split_add(sent_ns, cpu_ps / 800u); /* 1.25 times the CPU, in ns */
+            while (!s->device->done(s->device->ctx, ticket) && zc_split_now(s) < limit) {
+            }
+        }
         if (ticket == 0u || !s->device->done(s->device->ctx, ticket) || pos < end) {
             continue; /* compare only once the CPU has written the rows */
         }
