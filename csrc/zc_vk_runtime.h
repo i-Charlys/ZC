@@ -1800,6 +1800,7 @@ typedef struct {
     ZcParRangeFn fn;
     void *ctx;
     uint64_t patience_ns; /* how long a run may take before it is raced */
+    uint64_t allowed_ns;  /* the caller's patience for the next run, 0 = ours */
     uint64_t cpu_upto;    /* the CPU raced and did [job.lo, cpu_upto) */
     uint64_t piece;       /* rows of the pieces a run comes back in, 0 = whole */
 } ZcVkDevice;
@@ -1807,6 +1808,8 @@ typedef struct {
 /* Start rows [first, first + count) of a group without waiting. 0 means refused. */
 static inline uint64_t zc_vk_dev_send(void *ctx, uint32_t group, uint64_t first, uint64_t count, uint64_t piece) {
     ZcVkDevice *d = (ZcVkDevice *)ctx;
+    const uint64_t allowed = d->allowed_ns; /* for this send only, sent or not */
+    d->allowed_ns = 0;
     if (d->open != 0 || group >= d->ngroups || count == 0 || first > INT32_MAX || count > INT32_MAX) {
         return 0;
     }
@@ -1820,12 +1823,16 @@ static inline uint64_t zc_vk_dev_send(void *ctx, uint32_t group, uint64_t first,
     /* Half as long again as the last run of this size; a size never timed is
      * raced at once, the CPU having nothing else to do while it waits. */
     ZcVkKernel *k = g->kernel;
-    d->patience_ns = k->seen_rows == count ? k->seen_ns + k->seen_ns / 2u : 0u;
+    d->patience_ns = allowed != 0 ? allowed : k->seen_rows == count ? k->seen_ns + k->seen_ns / 2u : 0u;
     return d->open;
 }
 
 static inline uint64_t zc_vk_dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
     return zc_vk_dev_send(ctx, group, first, count, ((const ZcVkDevice *)ctx)->piece);
+}
+
+static inline void zc_vk_dev_patience(void *ctx, uint64_t ns) {
+    ((ZcVkDevice *)ctx)->allowed_ns = ns;
 }
 
 #ifdef ZC_VK_AVAILABLE
@@ -2061,7 +2068,8 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
                              zc_vk_dev_try_submit,
                              zc_vk_dev_try_collect,
                              zc_vk_dev_ready_ns,
-                             true};
+                             true,
+                             zc_vk_dev_patience};
     const ZcSplit split = {.device = &device,
                            .align = l->k->local,
                            /* a lowered floor asks to see the device used, as before */
@@ -2080,10 +2088,11 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
                 (long long)(hi - first), (unsigned long long)work.device_rows,
                 (unsigned long long)((zc_vk_now() - t0) / 1000u));
         /* what it has learned, in picoseconds: why the device is or is not used */
-        fprintf(stderr, " (cpu %llu/row, device go %llu back %llu/row, launch %llu, %s, step %u)\n",
-                (unsigned long long)g->cpu_row_ps, (unsigned long long)g->go_row_ps,
-                (unsigned long long)g->back_row_ps, (unsigned long long)g->launch_ps,
-                g->known != 0u ? "measured" : "measuring", (unsigned)g->step);
+        fprintf(stderr, " (whole calls per row: cpu %llu, device %llu, both %llu, kept %s%s)\n",
+                (unsigned long long)g->way_row_ps[ZC_SPLIT_CPU], (unsigned long long)g->way_row_ps[ZC_SPLIT_DEVICE],
+                (unsigned long long)g->way_row_ps[ZC_SPLIT_BOTH],
+                g->way == ZC_SPLIT_CPU ? "cpu" : g->way == ZC_SPLIT_DEVICE ? "device" : "both",
+                g->in_trial != 0u ? ", on trial" : "");
     }
     pthread_mutex_unlock(&lock);
 }
