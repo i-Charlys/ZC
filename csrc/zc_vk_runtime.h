@@ -1240,6 +1240,9 @@ static inline int zc_vk_end(ZcVkJob *job) {
     const int waited = zc_p_vkGetFenceStatus(zc_vk.dev, zc_vk.fence) == VK_NOT_READY;
     uint64_t finished = 0; /* when the host first saw the fence */
     for (uint32_t c = 0; job->pieces > 1 && c + 1 < job->pieces; ++c) {
+        if (job->lo + (c + 1u) * job->piece_rows <= job->back) {
+            continue; /* brought back while the caller polled */
+        }
         int ready = 0;
         while (!ready && finished == 0) {
             VkResult ev = zc_p_vkGetEventStatus(zc_vk.dev, zc_vk.piece[c]);
@@ -1798,16 +1801,18 @@ typedef struct {
     void *ctx;
     uint64_t patience_ns; /* how long a run may take before it is raced */
     uint64_t cpu_upto;    /* the CPU raced and did [job.lo, cpu_upto) */
+    uint64_t piece;       /* rows of the pieces a run comes back in, 0 = whole */
 } ZcVkDevice;
 
 /* Start rows [first, first + count) of a group without waiting. 0 means refused. */
-static inline uint64_t zc_vk_dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
+static inline uint64_t zc_vk_dev_send(void *ctx, uint32_t group, uint64_t first, uint64_t count, uint64_t piece) {
     ZcVkDevice *d = (ZcVkDevice *)ctx;
     if (d->open != 0 || group >= d->ngroups || count == 0 || first > INT32_MAX || count > INT32_MAX) {
         return 0;
     }
     const ZcVkGroup *g = &d->groups[group];
-    if (zc_vk_begin(&d->job, g->kernel, g->args, g->push, (int64_t)first, (int64_t)(first + count)) != NULL) {
+    if (zc_vk_begin_pieces(&d->job, g->kernel, g->args, g->push, (int64_t)first, (int64_t)(first + count), piece) !=
+        NULL) {
         return 0;
     }
     d->open = ++d->tickets;
@@ -1817,6 +1822,10 @@ static inline uint64_t zc_vk_dev_submit(void *ctx, uint32_t group, uint64_t firs
     ZcVkKernel *k = g->kernel;
     d->patience_ns = k->seen_rows == count ? k->seen_ns + k->seen_ns / 2u : 0u;
     return d->open;
+}
+
+static inline uint64_t zc_vk_dev_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
+    return zc_vk_dev_send(ctx, group, first, count, ((const ZcVkDevice *)ctx)->piece);
 }
 
 #ifdef ZC_VK_AVAILABLE
@@ -1841,11 +1850,19 @@ static inline bool zc_vk_dev_done(void *ctx, uint64_t ticket) {
     if (zc_vk_look() || d->cpu_upto != 0u) {
         return true;
     }
+    /* A piece that is ready is brought back now, while the rest is computed. */
+    ZcVkJob *job = &d->job;
+    if (!job->trial && job->pieces > 1) {
+        const uint64_t c = (job->back - job->lo) / job->piece_rows;
+        if (c + 1u < job->pieces && zc_p_vkGetEventStatus(zc_vk.dev, zc_vk.piece[c]) == VK_EVENT_SET) {
+            zc_vk_bring_back(job, job->lo + (c + 1u) * job->piece_rows);
+        }
+    }
     if (d->fn == NULL || d->job.trial || zc_vk_now() - d->job.sent_ns < d->patience_ns) {
         return false;
     }
     ZcVkRows rows;
-    zc_vk_rows_open(&rows, (int64_t)d->job.lo, (int64_t)d->job.hi, d->fn, d->ctx, zc_vk_cost(d->job.kernel));
+    zc_vk_rows_open(&rows, (int64_t)d->job.back, (int64_t)d->job.hi, d->fn, d->ctx, zc_vk_cost(d->job.kernel));
     rows.race = 1;
     zc_vk_team(&rows, zc_vk_threads(), NULL, NULL);
     d->cpu_upto = (uint64_t)rows.front;
@@ -1895,11 +1912,13 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
     zc_vk_learn_time(&d->job);
 #endif
     if (zc_vk_end(&d->job) != 0) {
-        /* Rows the CPU already did must not be run again by the caller. */
-        if (d->cpu_upto == 0u) {
+        /* Rows the CPU already did, or brought back in pieces, must not be run
+         * again by the caller. */
+        const uint64_t from = d->cpu_upto > d->job.back ? d->cpu_upto : d->job.back;
+        if (from == d->job.lo) {
             return false;
         }
-        d->fn((int64_t)d->cpu_upto, (int64_t)d->job.hi, 0u, d->ctx);
+        d->fn((int64_t)from, (int64_t)d->job.hi, 0u, d->ctx);
         *transfer_ns = 0;
         *compute_ns = 0;
         return true;
@@ -1934,7 +1953,7 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
  * written. */
 static inline uint64_t zc_vk_dev_try_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
     ZcVkDevice *d = (ZcVkDevice *)ctx;
-    const uint64_t ticket = zc_vk_dev_submit(ctx, group, first, count);
+    const uint64_t ticket = zc_vk_dev_send(ctx, group, first, count, 0); /* compared once, when all is done */
     if (ticket != 0) {
         d->job.trial = 1;
         d->job.same = 1;
@@ -2034,14 +2053,15 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
     const uint64_t work_size = zc_vk_work((uint64_t)whole, zc_vk_cost(l->k));
     const int size = 63 - __builtin_clzll((unsigned long long)work_size);
     const ZcVkGroup group = {l->k, l->args, l->push};
-    ZcVkDevice dev = {.groups = &group, .ngroups = 1, .fn = l->fn, .ctx = l->ctx};
+    ZcVkDevice dev = {.groups = &group, .ngroups = 1, .fn = l->fn, .ctx = l->ctx, .piece = l->piece};
     const ZcDevice device = {&dev,
                              zc_vk_split_submit,
                              zc_vk_dev_done,
                              zc_vk_dev_collect,
                              zc_vk_dev_try_submit,
                              zc_vk_dev_try_collect,
-                             zc_vk_dev_ready_ns};
+                             zc_vk_dev_ready_ns,
+                             true};
     const ZcSplit split = {.device = &device,
                            .align = l->k->local,
                            /* a lowered floor asks to see the device used, as before */

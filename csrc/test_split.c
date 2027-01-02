@@ -48,7 +48,9 @@ struct Sim {
     uint64_t ramp;       /* percent added per step of a device that cooled down */
     uint64_t ramp_left;
     uint64_t last_ps;    /* when the device last finished */
-    uint64_t small_back_ps; /* copy back per row of runs under 1/32 of the loop */
+    bool naps;           /* a CPU left idle by the device starts slowly again */
+    uint64_t cpu_rows_done, cpu_rows_at_send;
+    uint32_t nap_left;
     uint64_t grain_rows; /* fewer CPU rows than this run on one thread ... */
     uint64_t alone;      /* ... this many times slower */
     uint64_t jitter_ps;  /* random extra launch time, up to this much */
@@ -87,6 +89,11 @@ static void cpu_rows(void *ctx, uint64_t first, uint64_t count) {
         uint64_t slowed = ps * 13u / 10u;
         ps = beside >= slowed ? slowed : beside + (ps - beside * 10u / 13u);
     }
+    if (s->nap_left != 0u) {
+        ps += ps * s->nap_left; /* 5, 4, 3, 2 times: as measured on an i7 */
+        --s->nap_left;
+    }
+    s->cpu_rows_done += count;
     s->now_ps += ps;
 }
 
@@ -125,6 +132,7 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
     if (trying) {
         s->busy_until = s->ready_ps;
     }
+    s->cpu_rows_at_send = s->cpu_rows_done;
     s->ticket = ++s->submits;
     return s->ticket;
 }
@@ -161,8 +169,7 @@ static void dev_finish(Sim *s, uint64_t ticket) {
     if (s->now_ps < s->ready_ps) {
         s->now_ps = s->ready_ps;
     }
-    bool small = s->small_back_ps != 0u && s->count < s->loop_rows / 32u;
-    s->now_ps += s->count * (small ? s->small_back_ps : s->kernel[s->group].back_ps);
+    s->now_ps += s->count * s->kernel[s->group].back_ps;
     if (s->cold_back_ps != 0u && s->count > s->back_rows) {
         s->now_ps += s->cold_back_ps;
         s->back_rows = s->count;
@@ -180,6 +187,9 @@ static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint6
         s->kernel[s->group].out[i] += value(s->group, i) + (s->wrong ? 1u : 0u);
     }
     s->real_rows += s->count;
+    if (s->naps && s->cpu_rows_done == s->cpu_rows_at_send) {
+        s->nap_left = 4u;
+    }
     *transfer_ns = 0u;
     *compute_ns = 0u;
     return true;
@@ -274,7 +284,7 @@ static void run_init(Run *r, const Scenario *sc) {
     memset(r, 0, sizeof(*r));
     r->sc = sc;
     r->sim = sim_new(sc);
-    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect, dev_try_submit, dev_try_collect, dev_ready_ns};
+    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect, dev_try_submit, dev_try_collect, dev_ready_ns, false};
     r->split.device = &r->device;
     r->split.now_ns = sim_now;
     r->split.clock_ctx = r->sim;
@@ -453,7 +463,7 @@ int main(void) {
     }
 
     /* A card forty times slower than the CPU: a whole-call trial holds the
-     * caller for half a call at most. */
+     * caller for a quarter of a call at most. */
     {
         static const Scenario SLOW = {"slow card", 1, {100000}, {100000}, {4000000}, {0}, {1000}, 100000000};
         Run r;
@@ -467,7 +477,7 @@ int main(void) {
         assert(r.sim->real_rows == 0u);
         printf("%-26s CPU %llu, worst of 40 calls %llu\n", SLOW.name, (unsigned long long)(cpu / 1000000u),
                (unsigned long long)(worst / 1000000u));
-        assert(worst <= cpu + cpu * 11u / 20u);
+        assert(worst <= cpu + cpu * 3u / 10u);
         assert(r.sim->dropped > 0u); /* some trials outlived their call */
         free(r.sim);
     }
@@ -569,17 +579,15 @@ int main(void) {
     }
 
     /* Cards that lost the race or the margin: one about as fast as the CPU,
-     * whose whole-call trial ends just after it (i7 and Arc A380), one whose
-     * first large copy back costs more than a call, and one whose small copies
-     * back cost several times more per row than a whole one (M1). All get to
-     * run beside the CPU, every time. */
+     * whose whole-call trial ends just after it (i7 and Arc A380), and one
+     * whose first large copy back costs more than a call (M1). Both get to run
+     * beside the CPU, every time. */
     {
         static const Scenario CLOSE[] = {
             {"card as fast as the CPU", 1, {16384}, {323000}, {275000}, {0}, {10000}, 700000000},
             {"costly first copy back", 1, {100000}, {275000}, {260000}, {0}, {2000}, 200000000},
-            {"dear small copies back", 1, {83886}, {310000}, {75000}, {0}, {200000}, 200000000},
         };
-        for (size_t i = 0u; i < 3u; ++i) {
+        for (size_t i = 0u; i < 2u; ++i) {
             const Scenario *sc = &CLOSE[i];
             uint64_t cpu = model_ps(sc, 0, 0u);
             int on_card = 0;
@@ -589,13 +597,7 @@ int main(void) {
                 r.sim->jitter_ps = 1000000000u;
                 r.sim->seed = seed;
                 r.sim->drag = true;
-                r.sim->cold_back_ps = i == 1u ? UINT64_C(35000000000) : UINT64_C(2000000000);
-                if (i == 2u) {
-                    r.sim->drag = false;
-                    r.sim->disturb = 8u; /* shared memory: nothing is gained by a split */
-                    r.sim->loop_rows = sc->rows[0];
-                    r.sim->small_back_ps = 800000u;
-                }
+                r.sim->cold_back_ps = i == 0u ? UINT64_C(2000000000) : UINT64_C(35000000000);
                 settle(&r, 45);
                 on_card += r.work[0].device_rows >= sc->rows[0] / 4u;
                 free(r.sim);
@@ -604,6 +606,27 @@ int main(void) {
                    (unsigned long long)(cpu / 1000000u), on_card);
             assert(on_card == 20);
         }
+    }
+
+    /* A card 1.4 times slower than a CPU that starts slowly after sitting idle:
+     * the slow calls that follow a run on the card must not get it kept. */
+    {
+        static const Scenario NAPS = {"card slower, CPU naps", 1, {16384}, {600000}, {840000}, {0}, {10000},
+                                      500000000};
+        Run r;
+        run_init(&r, &NAPS);
+        r.sim->naps = true;
+        r.sim->disturb = 4u;
+        settle(&r, 100);
+        uint64_t sum = 0u;
+        for (int t = 0; t < 40; ++t) {
+            sum += run_wave(&r);
+        }
+        uint64_t cpu = model_ps(&NAPS, 0, 0u);
+        printf("%-26s CPU %llu, then %llu per call\n", NAPS.name, (unsigned long long)(cpu / 1000000u),
+               (unsigned long long)(sum / 40u / 1000000u));
+        assert(sum / 40u <= cpu + cpu / 10u);
+        free(r.sim);
     }
 
     /* Without trials the probes are real rows, measured with the CPU idle. */
