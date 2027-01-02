@@ -110,6 +110,7 @@ from zclang.errors import (
     TextEdit,
     ZcError,
 )
+from zclang.par_tables import TableEffects, Use as TableUse
 from zclang.phase_cycle import (
     PHASE_FN_PREFIX,
     find_wallless_cycle,
@@ -1145,6 +1146,8 @@ class TypeChecker:
         self._loop_labels: List[Optional[str]] = []
         # Written bounds of the `par for` being checked, for narrowing casts of its index
         self._par_range: Optional[Tuple[int, int]] = None
+        # `par for`, `par reduce` and `parallel` met so far, for `_check_par_effects`
+        self._par_sites: Dict[int, Tuple[str, Any]] = {}
         self._block_frames: List[_BlockYieldFrame] = []
         self._raw_depth: int = 0
         self._strict_pub_modules: Set[str] = set()
@@ -1592,6 +1595,8 @@ class TypeChecker:
                     self.errors.extend(exc.diagnostics)
 
         self._check_phase_callee_effects()
+        self.errors.raise_if_errors()
+        self._check_par_effects()
         self.errors.raise_if_errors()
         self._check_phase_cycles()
 
@@ -5206,6 +5211,7 @@ class TypeChecker:
 
         if isinstance(expr, ParallelExpr):
             if isinstance(expected, TupleTy) and len(expected.elems) == 2:
+                self._par_sites[id(expr)] = ("parallel", expr)
                 self._synth_expr(expr.shared)
                 ta = self._check_expr(expr.left, expected.elems[0])
                 tb = self._check_expr(expr.right, expected.elems[1])
@@ -6130,6 +6136,7 @@ class TypeChecker:
             return self._record_expr(expr, U64_TY)
 
         if isinstance(expr, ParallelExpr):
+            self._par_sites[id(expr)] = ("parallel", expr)
             self._synth_expr(expr.shared)
             ta = self._synth_expr(expr.left)
             tb = self._synth_expr(expr.right)
@@ -10340,90 +10347,6 @@ class TypeChecker:
                     return (local_outer_aliases[r], True)
             return (None, False)
 
-        # Transitive impurity check for helper functions called inside `par for` / `par reduce`
-        impure_fn_cache: Dict[str, Optional[str]] = {}
-
-        def _fn_par_impurity_reason(fn_name: str, visiting: Set[str]) -> Optional[str]:
-            if fn_name in impure_fn_cache:
-                return impure_fn_cache[fn_name]
-            if fn_name in visiting or fn_name not in self.fns:
-                return None
-            visiting.add(fn_name)
-            fi = self.fns[fn_name]
-            if any(a.name in ("memo", "memo_ring") for a in fi.attrs):
-                impure_fn_cache[fn_name] = f"`#[memo]` / `#[memo_ring]` function `{fn_name}` (non-atomic static cache)"
-                return impure_fn_cache[fn_name]
-            reason: Optional[str] = None
-
-            def _scan_body(n: object) -> None:
-                nonlocal reason
-                if reason is not None or n is None:
-                    return
-                if isinstance(n, RawBlockExpr):
-                    reason = f"`raw {{}}` inside `{fn_name}`"
-                    return
-                if isinstance(n, CallExpr):
-                    ct_sub = self.call_targets.get(id(n))
-                    if ct_sub is not None:
-                        if ct_sub.kind in ("extern", "closure", "local"):
-                            reason = f"`{ct_sub.kind}` call `{ct_sub.name}` inside `{fn_name}`"
-                            return
-                        if ct_sub.kind == "fn" and ct_sub.name in self.fns:
-                            sub_r = _fn_par_impurity_reason(ct_sub.name, visiting)
-                            if sub_r is not None:
-                                reason = f"transitive call to {sub_r}"
-                                return
-                    _scan_body(n.callee)
-                    for a in n.args:
-                        _scan_body(a)
-                    return
-                if isinstance(n, Block):
-                    for s in n.stmts:
-                        _scan_body(s)
-                    _scan_body(n.tail_expr)
-                elif isinstance(n, LetStmt):
-                    _scan_body(n.init)
-                elif isinstance(n, AssignStmt):
-                    _scan_body(n.target)
-                    _scan_body(n.value)
-                elif isinstance(n, ReturnStmt):
-                    _scan_body(n.value)
-                elif isinstance(n, ExprStmt):
-                    _scan_body(n.expr)
-                elif isinstance(n, IfExpr):
-                    for ci in n.cond_inits:
-                        _scan_body(ci.init)
-                    _scan_body(n.cond)
-                    _scan_body(n.then_block)
-                    _scan_body(n.else_branch)
-                elif isinstance(n, (WhileStmt, ForStmt, ParForStmt)):
-                    _scan_body(n.body)
-                elif isinstance(n, BinExpr):
-                    _scan_body(n.left)
-                    _scan_body(n.right)
-                elif isinstance(n, UnaryExpr):
-                    _scan_body(n.operand)
-                elif isinstance(n, TernaryExpr):
-                    _scan_body(n.cond)
-                    _scan_body(n.then_expr)
-                    _scan_body(n.else_expr)
-                elif isinstance(n, CastExpr):
-                    _scan_body(n.expr)
-                elif isinstance(n, IndexExpr):
-                    _scan_body(n.target)
-                    _scan_body(n.index)
-                elif isinstance(n, FieldExpr):
-                    _scan_body(n.target)
-                elif isinstance(n, MatchExpr):
-                    _scan_body(n.scrutinee)
-                    for arm in n.arms:
-                        _scan_body(arm.body)
-
-            _scan_body(fi.ast_node.body)
-            visiting.discard(fn_name)
-            impure_fn_cache[fn_name] = reason
-            return reason
-
         def _extract_local_guards(
             cond: Expr,
             gb: Dict[str, Set[Tuple[str, Union[int, str]]]],
@@ -10708,19 +10631,9 @@ class TypeChecker:
                         ),
                         span=e.span,
                     )
-                # Reject direct or transitive `#[memo]`/`raw`/`extern`/closure calls and `mut`/`by_ref` args
+                # Reject `mut`/`by_ref` args; what the callee does itself is checked once all are typed
                 if ct is not None and ct.kind == "fn" and ct.name in self.fns:
                     callee_info = self.fns[ct.name]
-                    imp_reason = _fn_par_impurity_reason(ct.name, set())
-                    if imp_reason is not None:
-                        raise ZcError.single(
-                            code="E5101",
-                            message=(
-                                f"data race in `{construct}`: cannot call `{ct.name}` "
-                                f"({imp_reason}) across parallel iterations"
-                            ),
-                            span=e.span,
-                        )
                     for pinfo, aexpr in zip(callee_info.params, e.args):
                         is_mut_param = pinfo.is_mut or pinfo.by_ref or (isinstance(pinfo.ty, SliceTy) and pinfo.ty.is_mut)
                         if is_mut_param:
@@ -11638,6 +11551,135 @@ class TypeChecker:
             return any(self._holds_fn_value(getattr(ty, f.name), seen) for f in fields(ty))
         return False
 
+    def _check_par_effects(self) -> None:
+        """What a parallel body reaches through the functions it calls, and through
+        tables. Run once every function is typechecked."""
+        from zclang.contract_verifier import _walk_nodes  # it imports this module
+
+        cache: Dict[str, Optional[str]] = {}
+        effects = TableEffects(self)
+        for construct, node in self._par_sites.values():
+            if isinstance(node, ParallelExpr):
+                left, right = effects.of(node.left), effects.of(node.right)
+                for one, other in ((left, right), (right, left)):
+                    shared = [name for name in one.writes if name in other.uses]
+                    if shared:
+                        name = shared[0]
+                        self._par_table_error(
+                            f"data race in `parallel`: one branch changes `{name}` while the other uses it",
+                            one.writes[name],
+                            f"run the two one after the other, or keep `{name}` in one branch",
+                        )
+                        break
+                continue
+            for call in _walk_nodes(node):
+                ct = self.call_targets.get(id(call)) if isinstance(call, CallExpr) else None
+                if ct is not None and ct.kind == "fn" and ct.name in self.fns:
+                    reason = self._fn_par_impurity_reason(ct.name, set(), cache)
+                    if reason is not None:
+                        self.errors.error(
+                            code="E5101",
+                            message=(
+                                f"data race in `{construct}`: cannot call `{ct.name}` "
+                                f"({reason}) across parallel iterations"
+                            ),
+                            span=call.span,
+                        )
+            for name, use in effects.of(node).writes.items():
+                self._par_table_error(
+                    f"data race in `{construct}`: every thread would change `{name}`",
+                    use,
+                    f"change `{name}` in a `for` outside the loop; inside it, write to an array at the loop "
+                    "variable and copy afterwards",
+                )
+
+    def _par_table_error(self, message: str, use: "TableUse", hint: str) -> None:
+        through = " (through " + " -> ".join(f"`{n}`" for n in use.path) + ")" if use.path else ""
+        self.errors.error(code="E5101", message=f"{message}: `{use.how}`{through}", span=use.span, hint=hint)
+
+    def _fn_par_impurity_reason(
+        self, fn_name: str, visiting: Set[str], impure_fn_cache: Dict[str, Optional[str]]
+    ) -> Optional[str]:
+        if fn_name in impure_fn_cache:
+            return impure_fn_cache[fn_name]
+        if fn_name in visiting or fn_name not in self.fns:
+            return None
+        visiting.add(fn_name)
+        fi = self.fns[fn_name]
+        if any(a.name in ("memo", "memo_ring") for a in fi.attrs):
+            impure_fn_cache[fn_name] = f"`#[memo]` / `#[memo_ring]` function `{fn_name}` (non-atomic static cache)"
+            return impure_fn_cache[fn_name]
+        reason: Optional[str] = None
+
+        def _scan_body(n: object) -> None:
+            nonlocal reason
+            if reason is not None or n is None:
+                return
+            if isinstance(n, RawBlockExpr):
+                reason = f"`raw {{}}` inside `{fn_name}`"
+                return
+            if isinstance(n, CallExpr):
+                ct_sub = self.call_targets.get(id(n))
+                if ct_sub is not None:
+                    if ct_sub.kind in ("extern", "closure", "local"):
+                        reason = f"`{ct_sub.kind}` call `{ct_sub.name}` inside `{fn_name}`"
+                        return
+                    if ct_sub.kind == "fn" and ct_sub.name in self.fns:
+                        sub_r = self._fn_par_impurity_reason(ct_sub.name, visiting, impure_fn_cache)
+                        if sub_r is not None:
+                            reason = f"transitive call to {sub_r}"
+                            return
+                _scan_body(n.callee)
+                for a in n.args:
+                    _scan_body(a)
+                return
+            if isinstance(n, Block):
+                for s in n.stmts:
+                    _scan_body(s)
+                _scan_body(n.tail_expr)
+            elif isinstance(n, LetStmt):
+                _scan_body(n.init)
+            elif isinstance(n, AssignStmt):
+                _scan_body(n.target)
+                _scan_body(n.value)
+            elif isinstance(n, ReturnStmt):
+                _scan_body(n.value)
+            elif isinstance(n, ExprStmt):
+                _scan_body(n.expr)
+            elif isinstance(n, IfExpr):
+                for ci in n.cond_inits:
+                    _scan_body(ci.init)
+                _scan_body(n.cond)
+                _scan_body(n.then_block)
+                _scan_body(n.else_branch)
+            elif isinstance(n, (WhileStmt, ForStmt, ParForStmt)):
+                _scan_body(n.body)
+            elif isinstance(n, BinExpr):
+                _scan_body(n.left)
+                _scan_body(n.right)
+            elif isinstance(n, UnaryExpr):
+                _scan_body(n.operand)
+            elif isinstance(n, TernaryExpr):
+                _scan_body(n.cond)
+                _scan_body(n.then_expr)
+                _scan_body(n.else_expr)
+            elif isinstance(n, CastExpr):
+                _scan_body(n.expr)
+            elif isinstance(n, IndexExpr):
+                _scan_body(n.target)
+                _scan_body(n.index)
+            elif isinstance(n, FieldExpr):
+                _scan_body(n.target)
+            elif isinstance(n, MatchExpr):
+                _scan_body(n.scrutinee)
+                for arm in n.arms:
+                    _scan_body(arm.body)
+
+        _scan_body(fi.ast_node.body)
+        visiting.discard(fn_name)
+        impure_fn_cache[fn_name] = reason
+        return reason
+
     def _current_outer_var_types(self) -> Dict[str, Type]:
         out: Dict[str, Type] = {}
         for scope in self._scopes:
@@ -11651,6 +11693,7 @@ class TypeChecker:
             stmt.exec_space, stmt.gpu_index, stmt.tile, stmt.halo, stmt.threads
         )
         self._check_par_control_flow(stmt.body, construct="par for")
+        self._par_sites[id(stmt)] = ("par for", stmt.body)
         outer_names = self._current_outer_var_names()
         outer_types = self._current_outer_var_types()
         start_c = self._eval_guard_const_int(stmt.start)
@@ -11702,6 +11745,7 @@ class TypeChecker:
             expr.exec_space, expr.gpu_index, expr.tile, expr.halo, expr.threads
         )
         self._check_par_control_flow(expr.body, construct=f"par reduce({expr.op})")
+        self._par_sites[id(expr)] = (f"par reduce({expr.op})", expr.body)
         outer_names = self._current_outer_var_names()
         outer_types = self._current_outer_var_types()
         saved_labels = self._loop_labels
