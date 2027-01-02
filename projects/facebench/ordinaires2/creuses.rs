@@ -62,6 +62,6 @@ fn run(rng: &mut Rng, name: &str, n: usize, per_row: usize, repeat: usize) {
 
 fn main() {
     let mut rng = Rng(1);
-    run(&mut rng, "creuses_petit", 2000, 10, 50);
+    run(&mut rng, "creuses_petit", 2000, 10, 500);
     run(&mut rng, "creuses_grand", 100_000, 20, 1);
 }

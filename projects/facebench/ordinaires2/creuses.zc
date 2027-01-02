@@ -88,7 +88,7 @@ fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, per_row: i
     for i in 0..acc.len { acc[i] = 0.0 }
     answer := 0u64
     t := now_ns()
-    for k in 0..64 {
+    for k in 0..512 {
         if k >= repeat { break }
         nnz := product(a_first, a_col, a_val, b_first, b_col, b_val, acc, seen, touched, out_col, out_val, out_first)
         answer = u64(nnz)
@@ -101,7 +101,7 @@ fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, per_row: i
 fn run() -> i32 ! i32 {
     arena := arena_reserve(1u64 << 30u64)?
     rng := 1u64
-    _a := one(arena, &rng, c"creuses_petit", c"creuses_petit_ms", 2000, 10, 50)?
+    _a := one(arena, &rng, c"creuses_petit", c"creuses_petit_ms", 2000, 10, 500)?
     _b := one(arena, &rng, c"creuses_grand", c"creuses_grand_ms", 100000, 20, 1)?
     Ok(0i32)
 }

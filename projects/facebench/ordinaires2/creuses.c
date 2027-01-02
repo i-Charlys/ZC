@@ -39,6 +39,6 @@ static void run(const char *name, long n, int per_row, int repeat) {
     report(name, now() - t, (int64_t)answer);
 }
 int main(void) {
-    run("creuses_petit", 2000, 10, 50);
+    run("creuses_petit", 2000, 10, 500);
     run("creuses_grand", 100000, 20, 1);
 }

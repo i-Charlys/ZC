@@ -6,7 +6,7 @@ la première série (`../ordinaires/README.md`).
 | nom | ce que fait le programme | petite taille | grande taille |
 |---|---|---|---|
 | `interp` | interpréteur d'une petite machine à registres : dix sortes d'instructions, programme tiré au hasard | 64 instructions, 2 M de tours | 100 000 instructions, 1 000 tours |
-| `creuses` | produit de deux matrices creuses (lignes compressées, accumulateur dense), en `f64` | 2 000 lignes, 10 valeurs par ligne, 50 fois | 100 000 lignes, 20 valeurs par ligne |
+| `creuses` | produit de deux matrices creuses (lignes compressées, accumulateur dense), en `f64` | 2 000 lignes, 10 valeurs par ligne, 500 fois (50 au départ, trop court) | 100 000 lignes, 20 valeurs par ligne |
 | `arbre` | ensemble ordonné : ajouter la clé si elle manque, la retirer sinon | 1 000 clés, 3 M d'opérations | 1 M de clés, 3 M d'opérations |
 | `csv` | lire un CSV en mémoire (texte, nombres à virgule, entiers) et additionner par catégorie | 100 000 lignes, 10 fois | 3 M de lignes |
 | `lz` | compresser (LZ77 à table de hachage), décompresser, vérifier | 64 Ko, 300 fois | 64 Mo |
@@ -25,7 +25,7 @@ les six versions donnent les mêmes réponses. Pour relancer :
 |---|---|---|---|---|---|---|
 | interp_petit | 165 | 182 | 168 | 167 | 240 | 216 |
 | interp_grand | 878 | 853 | 900 | 895 | 946 | 890 |
-| creuses_petit | 31 | 28 | 57 | 53 | 41 | 36 |
+| creuses_petit | 293 | 281 | 555 | 536 | 400 | 354 |
 | creuses_grand | 505 | 501 | 595 | 598 | 518 | 528 |
 | arbre_petit | 312 | 391 | 250 | 248 | 474 | 440 |
 | arbre_grand | 2841 | 3490 | 768 | 762 | 2564 | 3080 |
@@ -55,7 +55,7 @@ Deux lignes trompent si on s'arrête au tableau :
 | arbre_petit | 1,8 fois Rust, 1,55 fois C à procédé égal | | récursion avec budget de profondeur, index au lieu de pointeurs |
 | interp_petit | 1,31 fois | C | pas encore cherchée |
 | lz | 1,2 à 1,4 fois | Rust et C | pas encore cherchée |
-| creuses_petit | 1,29 fois (8 ms) | C | pas encore cherchée, mesure courte |
+| creuses_petit | 1,26 fois | C | pas encore cherchée (confirmé avec dix fois plus de tours) |
 
 ## Ce que ZC a refusé ou mal compilé
 
