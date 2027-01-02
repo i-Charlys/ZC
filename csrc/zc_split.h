@@ -782,16 +782,25 @@ static inline uint64_t zc_split_meet(const ZcSplit *s, ZcSplitGroup *g, uint64_t
     uint64_t align = s->align != 0u ? s->align : 256u;
     uint64_t ticket = 0u, sent_ns = 0u, allowed_ns = 0u, start = 0u, count = 0u, rows = 0u;
     while (front < back || ticket != 0u) {
-        if (ticket == 0u && !*stop && back - front >= 8u * align) {
-            start = base + (back - (back - front) / 4u - base) / align * align;
-            count = back - start;
-            allowed_ns = zc_split_mul(zc_split_mul(count, row_ps) / 1000u, 2u);
-            if (s->device->patience != NULL) {
-                s->device->patience(s->device->ctx, allowed_ns);
+        if (ticket == 0u) {
+            if (!*stop && back - front >= 8u * align) {
+                start = base + (back - (back - front) / 4u - base) / align * align;
+                count = back - start;
+                allowed_ns = zc_split_mul(zc_split_mul(count, row_ps) / 1000u, 2u);
+                if (s->device->patience != NULL) {
+                    s->device->patience(s->device->ctx, allowed_ns);
+                }
+                sent_ns = zc_split_now(s);
+                ticket = s->device->submit(s->device->ctx, g->device_group, start, count);
+                back = ticket != 0u ? start : back;
             }
-            sent_ns = zc_split_now(s);
-            ticket = s->device->submit(s->device->ctx, g->device_group, start, count);
-            back = ticket != 0u ? start : back;
+            if (ticket == 0u) {
+                /* Nothing for the device any more: one run for all the rest. A
+                 * run has its own cost, and short ones add up (an M1: 1.3 s
+                 * for what takes 0.5 in one). */
+                g->cpu(g->cpu_ctx, front, back - front);
+                break;
+            }
         }
         if (front < back) {
             uint64_t bite = zc_split_rows(s, (back - front) / 32u); /* small: the device is looked at in between */

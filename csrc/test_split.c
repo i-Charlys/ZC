@@ -59,6 +59,8 @@ struct Sim {
     uint64_t rest_from_ps;
     uint64_t allowed_ps; /* patience for the next run: then the CPU races it */
     uint64_t raced;      /* runs raced */
+    uint64_t run_ps;     /* what each run of CPU rows costs on top of them */
+    uint64_t sags_after; /* submissions after which the device is 40 times slower */
     uint64_t grain_rows; /* fewer CPU rows than this run on one thread ... */
     uint64_t alone;      /* ... this many times slower */
     uint64_t jitter_ps;  /* random extra launch time, up to this much */
@@ -102,7 +104,7 @@ static void cpu_rows(void *ctx, uint64_t first, uint64_t count) {
         --s->nap_left;
     }
     s->cpu_rows_done += count;
-    s->now_ps += ps;
+    s->now_ps += ps + s->run_ps;
 }
 
 static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count, bool trying) {
@@ -132,6 +134,9 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
     }
     if (trying && s->drag) {
         run = run * 14u / 10u;
+    }
+    if (s->sags_after != 0u && s->submits >= s->sags_after) {
+        run *= 40u;
     }
     s->ready_ps = s->now_ps + s->launch_ps + run;
     if (s->jitter_ps != 0u) {
@@ -791,6 +796,23 @@ int main(void) {
             }
             free(r.sim);
         }
+    }
+
+    /* The device is dropped in the middle of a long call: what is left goes to
+     * the CPU at once. Each run of CPU rows costs 5 ms on top here. */
+    {
+        Scenario sc = {"dropped mid-call", 1, {100000}, {5000000}, {1600000}, {0}, {2000}, 100000000};
+        Run r;
+        run_init(&r, &sc);
+        r.split.long_cpu_ns = UINT64_C(200000000);
+        r.sim->run_ps = UINT64_C(5000000000);
+        r.sim->sags_after = 5u; /* the four checks and one run are fine */
+        uint64_t took = run_wave(&r);
+        uint64_t cpu = model_ps(&sc, 0, 0u);
+        printf("%-30s CPU %llu, took %llu\n", sc.name, (unsigned long long)(cpu / 1000000u),
+               (unsigned long long)(took / 1000000u));
+        assert(r.sim->submits > 4u + 1u && took <= cpu + cpu / 5u);
+        free(r.sim);
     }
 
     /* By default a first long call leaves the device alone, whatever rows it
