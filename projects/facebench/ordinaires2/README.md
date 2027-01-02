@@ -109,7 +109,11 @@ Mesures à part, médiane de 7, sur des C retouchés à la main.
   paramètres de fonction, et qu'aucun contrôle ne reste dans la boucle.
 - Pour le rendre à ZC : sortir le chemin rapide dans une fonction à paramètres
   `restrict`, suivre le maximum des index de colonne, et sortir de la boucle les
-  contrôles du curseur de sortie. Pas fait.
+  contrôles du curseur de sortie.
+- Essayé ensuite dans le compilateur, avec les tests qu'il faut pour retirer ces
+  contrôles sans danger : 396 à 409 ms avec gcc, 359 à 343 avec clang, et
+  `restrict` n'apporte rien. Le 315 / 290 ci-dessus retirait des contrôles sans
+  rien tester : ce n'est pas un gain atteignable tel quel. Non retenu.
 
 ## Sur la branche commune
 
