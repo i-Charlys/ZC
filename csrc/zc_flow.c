@@ -9,6 +9,11 @@
  * A file that is not, at each read, the one that was opened (inode, size, mtime, ctime)
  * is an error, never data.
  *
+ * A program that does not care which file comes first may ask for the files of a folder
+ * in the order the disk holds them (ext4 and XFS; elsewhere the positions the system
+ * gives are not places, and name order stays). The order is a guess made once at open:
+ * what is read and checked does not depend on it.
+ *
  * shortcut: Linux only (getdents64). Add macOS when something needs it.
  */
 #ifndef __linux__
@@ -19,14 +24,18 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
+#include <linux/fiemap.h>
+#include <linux/fs.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
+#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -43,6 +52,7 @@
 typedef struct {
     uint64_t ino, size, msec, mnsec, csec, cnsec;
     uint32_t name;
+    uint64_t place; /* where its first block is, for a folder read in disk order */
 } File;
 
 typedef struct {
@@ -218,7 +228,7 @@ static int32_t add_file(Flow *w, const char *name, const struct stat *s) {
     memcpy(w->names + w->names_len, name, n);
     w->files[w->nfiles++] = (File){(uint64_t)s->st_ino, (uint64_t)s->st_size, (uint64_t)s->st_mtim.tv_sec,
                                    (uint64_t)s->st_mtim.tv_nsec, (uint64_t)s->st_ctim.tv_sec,
-                                   (uint64_t)s->st_ctim.tv_nsec, w->names_len};
+                                   (uint64_t)s->st_ctim.tv_nsec, w->names_len, UINT64_MAX};
     w->names_len += (uint32_t)n;
     return 0;
 }
@@ -286,6 +296,37 @@ static bool absent(const char *path, uint64_t size) {
     return seen && there < seen / 2;
 }
 
+static int by_place(const void *a, const void *b, void *names) {
+    const File *x = a, *y = b;
+    if (x->place != y->place)
+        return x->place < y->place ? -1 : 1;
+    return by_name(a, b, names);
+}
+
+/* Files whose place the system does not say (empty, not yet on the disk) go last. */
+static void sort_by_place(Flow *w) {
+    struct statfs fs;
+    if (fstatfs(w->dir, &fs) || ((unsigned long)fs.f_type != 0xEF53ul /* ext4 */ && (unsigned long)fs.f_type != 0x58465342ul /* XFS */))
+        return;
+    for (uint32_t i = 0; i < w->nfiles; i++) {
+        union {
+            struct fiemap map;
+            char room[sizeof(struct fiemap) + sizeof(struct fiemap_extent)];
+        } u;
+        int fd = openat(w->dir, w->names + w->files[i].name, O_RDONLY | O_CLOEXEC);
+        if (fd < 0)
+            continue; /* the read will say why */
+        memset(&u, 0, sizeof u);
+        u.map.fm_length = ~(uint64_t)0;
+        u.map.fm_extent_count = 1;
+        if (!ioctl(fd, FS_IOC_FIEMAP, &u.map) && u.map.fm_mapped_extents &&
+            !(u.map.fm_extents[0].fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_DATA_INLINE)))
+            w->files[i].place = u.map.fm_extents[0].fe_physical;
+        close(fd);
+    }
+    qsort_r(w->files, w->nfiles, sizeof *w->files, by_place, w->names);
+}
+
 static void plan(Flow *w) {
     for (uint32_t i = 0; i < w->nfiles;) {
         uint64_t size = w->files[i].size;
@@ -327,7 +368,7 @@ void zc_flow_close(Flow *w) {
     munmap(w, sizeof *w);
 }
 
-Flow *zc_flow_open(const char *path, int32_t *out_err) {
+Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err) {
     struct stat s;
     int32_t rc = 0;
     Flow *w = reserve(sizeof *w);
@@ -360,6 +401,8 @@ Flow *zc_flow_open(const char *path, int32_t *out_err) {
     if (w->folder) {
         w->dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         rc = w->dir < 0 ? -errno : list(w);
+        if (!rc && any_order)
+            sort_by_place(w);
     } else {
         rc = add_file(w, path, &s);
     }

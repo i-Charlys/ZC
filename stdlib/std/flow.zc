@@ -1,6 +1,8 @@
 // std/flow.zc — a file or a folder read with several requests in flight (Linux).
 //
 //   f := flow_open(path)?        a file, or the files of a folder, in name order
+//   f := flow_open_any(path)?    the files of a folder, whole, in whatever order is quickest:
+//                                only for a result that does not depend on which comes first
 //   n := flow_read(f, buf)?      the next whole lines, as many as `buf` holds; 0 at the end
 //   flow_requests(f)             requests in flight now (measured, 1 to 64)
 //   flow_close(f)
@@ -18,21 +20,29 @@ pub const FLOW_SHORTER: i32 := -61i32    // -ENODATA: shorter than when opened
 pub opaque Flow
 
 extern "C" {
-    fn zc_flow_open(path: cstr, out_err: *i32) -> Flow
+    fn zc_flow_open(path: cstr, any_order: bool, out_err: *i32) -> Flow
     fn zc_flow_ok(f: Flow) -> bool
     fn zc_flow_read(f: Flow, out: *u8, room: u64) -> i64
     fn zc_flow_requests(f: Flow) -> u32
     fn zc_flow_close(f: Flow)
 }
 
-pub fn flow_open(path: cstr) -> Flow ! i32 {
+fn open_as(path: cstr, any_order: bool) -> Flow ! i32 {
     err := [0i32; 1]
-    f := zc_flow_open(path, as_ptr(err))
+    f := zc_flow_open(path, any_order, as_ptr(err))
     if zc_flow_ok(f) {
         Ok(f)
     } else {
         Err(err[0])
     }
+}
+
+pub fn flow_open(path: cstr) -> Flow ! i32 {
+    open_as(path, false)
+}
+
+pub fn flow_open_any(path: cstr) -> Flow ! i32 {
+    open_as(path, true)
 }
 
 pub fn flow_read(f: Flow, buf: u8[]) -> i64 ! i32 {

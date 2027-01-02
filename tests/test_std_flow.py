@@ -2,6 +2,7 @@
 gives, and a file that fails, shrinks or changes under it is an error, never data."""
 from __future__ import annotations
 
+import os
 import pathlib
 import random
 import subprocess
@@ -21,7 +22,7 @@ fn sweep(path: cstr, room: u64, out: u64[], victim: const u8[], spoil: const u8[
     mem := span_new(room)?
     assert(span_widen(mem, room), "buffer")
     buf := span_bytes(mem)
-    f := flow_open(path)?
+    f := OPEN(path)?
     err := 0i32
     for turn in 0..1000000 {
         match flow_read(f, buf) {
@@ -32,6 +33,7 @@ fn sweep(path: cstr, room: u64, out: u64[], victim: const u8[], spoil: const u8[
                     out[0] += 1u64
                     if buf[i] == '\n' => out[1] += 1u64
                     out[2] = out[2] *% 1099511628211u64 +% u64(buf[i])
+                    out[3] += u64(buf[i])
                 }
             },
             Err(e) => {
@@ -48,7 +50,7 @@ fn sweep(path: cstr, room: u64, out: u64[], victim: const u8[], spoil: const u8[
 
 #[caps(fs, ffi, stdout, env)]
 fn main() -> i32 {
-    out := [0u64; 3]
+    out := [0u64; 4]
     code := match sweep(PATH, ROOM, out, VICTIM, SPOIL) {
         Ok(_) => 0i32,
         Err(e) => e,
@@ -57,6 +59,7 @@ fn main() -> i32 {
     print_i64(c"lines", i64(out[1]))
     print_i64(c"hash", i64(out[2] >> 1u64))
     print_i64(c"code", i64(code))
+    print_i64(c"added", i64(out[3]))
     0
 }
 """
@@ -69,8 +72,9 @@ def expected(data: bytes) -> tuple[int, int, int]:
     return len(data), data.count(b"\n"), h >> 1
 
 
-def build(d: pathlib.Path, path: str, room: int, victim: str = "", spoil: str = "") -> list[str]:
-    source = (PROGRAM.replace("PATH", f'"{path}"').replace("ROOM", f"{room}u64")
+def build(d: pathlib.Path, path: str, room: int, victim: str = "", spoil: str = "",
+          opening: str = "flow_open") -> list[str]:
+    source = (PROGRAM.replace("OPEN", opening).replace("PATH", f'"{path}"').replace("ROOM", f"{room}u64")
               .replace("VICTIM", f'"{victim}"').replace("SPOIL", f'"{spoil}"'))
     (d / "t.zc").write_text(source)
     built = subprocess.run(ZC_BIN + ["t.zc", "-o", "t"], capture_output=True, text=True, cwd=str(d))
@@ -119,6 +123,12 @@ def test_std_flow() -> None:
             want.append(part if not part or part.endswith(b"\n") else part + b"\n")
         got = build(d, "many", 1 << 20)
         assert tuple(map(int, got[:3])) == expected(b"".join(want)) and got[3] == "0", got
+
+        # in the order the disk holds them: other order, same files, same lines
+        os.sync()  # a file not yet on the disk has no place
+        got = build(d, "many", 1 << 20, opening="flow_open_any")
+        joined = b"".join(want)
+        assert (int(got[0]), int(got[1]), got[3], int(got[4])) == (len(joined), joined.count(b"\n"), "0", sum(joined)), got
 
         # changed and shortened while being read: an error. The files are larger than the
         # 128 MiB read ahead, so their end has not been read when they are spoilt.

@@ -68,3 +68,17 @@ The C figures are not reached. The bytes are copied once more into the
 program's buffer, and that copy and the computation follow each other on one
 thread. With the file already in memory `par reduce` over `bytes_map` (275 ms)
 stays well ahead of `std/flow` (733 ms).
+
+### Many small files, by their place on the disk: `flow_open_any`
+
+For a result that does not depend on which file comes first (a sum, a count),
+`flow_open_any` reads a folder's files in the order the disk holds them. It asks
+FIEMAP once per file, on ext4 and XFS only; elsewhere the positions are not places
+and name order stays. Each file is still checked at each read, so a file moved or
+changed meanwhile cannot give a wrong sum; at worst the order is no longer the best.
+
+`./flow.py` (32 768 files, 1 GiB, written in a shuffled order, 7 runs) on a virtual
+ext4 disk: 644 ms by name, 640 ms by place. No gain there. Asking the positions cost
+57 ms (the times include it; the files' inodes were already in memory). On a real
+XFS SSD the C benchmark gained from this order (358 ms against 433 at 32 requests);
+`flow.py` has not been run there yet.
