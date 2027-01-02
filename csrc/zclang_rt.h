@@ -22,6 +22,9 @@
  * the test is always false, warns about iterations that never run, and `-Werror` rejects a
  * program that would have stopped on its own check. */
 #  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
+ * 32 byte write past an array on a path that the index check has already stopped. */
+#  pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
 #if !defined(_WIN32)
@@ -1659,6 +1662,15 @@ typedef struct {
     bool    ok;
 } ZcRtIdxRange;
 
+static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+/* A recursion that follows indices stored in a slice nests at most once per element:
+ * going deeper means an index came back, and the calls would repeat for ever. */
+static inline uint64_t zc_rt_walk_step(uint64_t left) {
+    if (left == 0u) zc_rt_trap("recursion comes back to an index it is visiting", 0u, 0u);
+    return left - 1u;
+}
+
 static inline ZcRtIdxRange zc_rt_irange_const(int64_t v) {
     ZcRtIdxRange r = { v, v, true };
     return r;
@@ -1866,6 +1878,23 @@ static inline uint64_t zc_rt_u64_rem_chk(uint64_t a, uint64_t b) {
         zc_rt_trap("unsigned remainder by zero", (uint64_t)a, (uint64_t)b);
     }
     return a % b;
+}
+
+/* A count outside 0..width-1 is C undefined behaviour: trap. A negative count becomes a
+ * huge unsigned one. A constant or masked count folds the test away. */
+static inline uint32_t zc_rt_shamt(uint64_t s, uint32_t width) {
+    if (ZC_RT_UNLIKELY(s >= (uint64_t)width)) {
+        zc_rt_trap("shift count out of range", s, (uint64_t)width);
+    }
+    return (uint32_t)s;
+}
+
+/* `abs` of the smallest value of a signed type does not fit that type. */
+static inline int64_t zc_rt_abs_chk(int64_t x, uint32_t width) {
+    if (ZC_RT_UNLIKELY(x == (int64_t)(0u - (UINT64_C(1) << (width - 1u))))) {
+        zc_rt_trap("signed integer overflow in abs", (uint64_t)x, (uint64_t)width);
+    }
+    return x < 0 ? -x : x;
 }
 
 static inline int32_t zc_rt_i32_div_chk(int32_t a, int32_t b) {
@@ -2451,6 +2480,35 @@ static inline bool zc_rt_spsc_try_recv_u64(ZcSpscChan *ch, uint64_t *out_val) {
 static inline uint64_t zc_rt_spsc_recv_u64(ZcSpscChan *ch) {
     uint64_t v = 0u;
     while (!zc_rt_spsc_try_recv_u64(ch, &v)) {
+        zc_rt_yield();
+    }
+    return v;
+}
+
+/* Scalar pipes of ZC programs (`ZcSpscSlotChan`). */
+static inline bool zc_rt_slot_try_send_u64(ZcSpscSlotChan *ch, uint64_t val) {
+    ZcConcStatus st = zc_spsc_slot_try_push(ch, val);
+    if (st == ZC_CONC_OK) return true;
+    if (st == ZC_CONC_ERR_FULL) return false;
+    zc_rt_trap("spsc_try_send_u64 failed", (uint64_t)(int64_t)st, 0u);
+}
+
+static inline void zc_rt_slot_send_u64(ZcSpscSlotChan *ch, uint64_t val) {
+    while (!zc_rt_slot_try_send_u64(ch, val)) {
+        zc_rt_yield();
+    }
+}
+
+static inline bool zc_rt_slot_try_recv_u64(ZcSpscSlotChan *ch, uint64_t *out_val) {
+    ZcConcStatus st = zc_spsc_slot_try_pop(ch, out_val);
+    if (st == ZC_CONC_OK) return true;
+    if (st == ZC_CONC_ERR_EMPTY) return false;
+    zc_rt_trap("spsc_try_recv_u64 failed", (uint64_t)(int64_t)st, 0u);
+}
+
+static inline uint64_t zc_rt_slot_recv_u64(ZcSpscSlotChan *ch) {
+    uint64_t v = 0u;
+    while (!zc_rt_slot_try_recv_u64(ch, &v)) {
         zc_rt_yield();
     }
     return v;

@@ -2455,7 +2455,7 @@ fn main() -> i32 {
     p_max := par reduce(max) i in 0..N {
         a[i] * 3 + b[i]
     }
-    p_prod := par reduce(*) i in 0..N {
+    p_prod := par reduce(*%) i in 0..N {
         (i % 3) * 2 + 1
     }
 

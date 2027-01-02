@@ -30,6 +30,7 @@
 #include "zc_syscall_batch.h"
 #include "zc_boot_arena.h"
 #include "zc_vmem.h"
+#include "zc_col.h"
 #include "zc_nvme_ring.h"
 #include "zc_dma_uma.h"
 #ifndef ZC_SHIM_HAVE_URING_HEADER
@@ -182,6 +183,17 @@ int32_t zc_std_csr_build(void *h, uint32_t num_v, const uint32_t *row_off, int64
                          const uint64_t *weights, int64_t weights_len);
 int32_t zc_std_csr_tropical_sssp(void *h, uint32_t src, uint64_t *out_dist, int64_t out_dist_len);
 void zc_std_csr_close(void *h);
+void *zc_std_col_open(uint64_t max_rows, int32_t *out_err);
+bool zc_std_col_is_valid(void *h);
+int32_t zc_std_col_push(void *h, int64_t v);
+int32_t zc_std_col_set(void *h, uint64_t row, int64_t v);
+int64_t zc_std_col_get(void *h, uint64_t row, int32_t *out_err);
+uint64_t zc_std_col_len(void *h);
+int64_t zc_std_col_sum(void *h, int32_t *out_err);
+uint64_t zc_std_col_count_gt(void *h, int64_t t);
+int32_t zc_std_col_add_all(void *h, int64_t d);
+uint64_t zc_std_col_bytes(void *h);
+void zc_std_col_close(void *h);
 void *zc_std_nvme_open_ring(uint32_t qd, uint32_t slot_bytes, int32_t *out_err);
 bool zc_std_nvme_is_valid(void *h);
 bool zc_std_nvme_is_native_uring(void *h);
@@ -2462,6 +2474,172 @@ int32_t zc_std_mmap_sync(void *h) { (void)h; return -38; }
 void zc_std_mmap_close(void *h) { (void)h; }
 
 #endif /* ZC_SHIM_HAVE_DATAPLANE_HEADER */
+
+/* =========================================================================
+ * std/col.zc — i64 columns stored at the width their values need (zc_col.h)
+ * ========================================================================= */
+
+#ifndef ZC_STD_MAX_COL_SLOTS
+#define ZC_STD_MAX_COL_SLOTS 64u
+#endif
+
+typedef struct {
+    uint8_t         in_use;
+    zc_slot_state_t state;
+    ZcCol           col;
+} ZcStdColSlot;
+
+static ZcStdColSlot g_zc_col_pool[ZC_STD_MAX_COL_SLOTS];
+static zc_spinlock_t g_zc_col_lock = ZC_SPINLOCK_INIT;
+
+/* Every call holds the slot: a write may move all the rows of its block. */
+static ZcStdColSlot *zc_col_lock_slot(const void *handle) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_col_pool, sizeof(g_zc_col_pool[0]), ZC_STD_MAX_COL_SLOTS);
+    if (idx < 0 || !zc_slot_state_lock_excl(&g_zc_col_pool[(unsigned)idx].state)) {
+        return NULL;
+    }
+    return &g_zc_col_pool[(unsigned)idx];
+}
+
+void *zc_std_col_open(uint64_t max_rows, int32_t *out_err) {
+    ZcCol tmp;
+    int rc = zc_col_open(&tmp, max_rows);
+    void *handle = NULL;
+    if (rc == ZC_COL_OK) {
+        zc_spinlock_lock(&g_zc_col_lock);
+        for (unsigned i = 0u; i < ZC_STD_MAX_COL_SLOTS; ++i) {
+            if (!g_zc_col_pool[i].in_use) {
+                g_zc_col_pool[i].in_use = 1u;
+                g_zc_col_pool[i].col = tmp;
+                zc_slot_state_init(&g_zc_col_pool[i].state, ZC_SLOT_READY_BIT);
+                handle = &g_zc_col_pool[i];
+                break;
+            }
+        }
+        zc_spinlock_unlock(&g_zc_col_lock);
+        if (handle == NULL) {
+            zc_col_close(&tmp);
+            rc = -24; /* -EMFILE */
+        }
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return handle;
+}
+
+bool zc_std_col_is_valid(void *h) {
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s == NULL) {
+        return false;
+    }
+    zc_slot_state_unlock_excl(&s->state);
+    return true;
+}
+
+int32_t zc_std_col_push(void *h, int64_t v) {
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s == NULL) {
+        return -9; /* -EBADF */
+    }
+    int rc = zc_col_push(&s->col, v);
+    zc_slot_state_unlock_excl(&s->state);
+    return rc;
+}
+
+int32_t zc_std_col_set(void *h, uint64_t row, int64_t v) {
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s == NULL) {
+        return -9;
+    }
+    int rc = zc_col_set(&s->col, row, v);
+    zc_slot_state_unlock_excl(&s->state);
+    return rc;
+}
+
+int64_t zc_std_col_get(void *h, uint64_t row, int32_t *out_err) {
+    int64_t v = 0;
+    int rc = -9;
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s != NULL) {
+        rc = zc_col_get(&s->col, row, &v);
+        zc_slot_state_unlock_excl(&s->state);
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return v;
+}
+
+uint64_t zc_std_col_len(void *h) {
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = s->col.len;
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+int64_t zc_std_col_sum(void *h, int32_t *out_err) {
+    int64_t v = 0;
+    int rc = -9;
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s != NULL) {
+        rc = zc_col_sum(&s->col, &v);
+        zc_slot_state_unlock_excl(&s->state);
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return v;
+}
+
+uint64_t zc_std_col_count_gt(void *h, int64_t t) {
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = zc_col_count_gt(&s->col, t);
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+int32_t zc_std_col_add_all(void *h, int64_t d) {
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s == NULL) {
+        return -9;
+    }
+    int rc = zc_col_add_all(&s->col, d);
+    zc_slot_state_unlock_excl(&s->state);
+    return rc;
+}
+
+uint64_t zc_std_col_bytes(void *h) {
+    ZcStdColSlot *s = zc_col_lock_slot(h);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = zc_col_bytes(&s->col);
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+void zc_std_col_close(void *h) {
+    ZcCol tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    zc_spinlock_lock(&g_zc_col_lock);
+    int idx = zc_shim_ptr_to_slot_idx(h, g_zc_col_pool, sizeof(g_zc_col_pool[0]), ZC_STD_MAX_COL_SLOTS);
+    if (idx >= 0 && g_zc_col_pool[(unsigned)idx].in_use) {
+        ZcStdColSlot *slot = &g_zc_col_pool[(unsigned)idx];
+        zc_slot_state_close_drain(&slot->state);
+        tmp = slot->col;
+        memset(&slot->col, 0, sizeof(slot->col));
+        slot->in_use = 0u;
+    }
+    zc_spinlock_unlock(&g_zc_col_lock);
+    zc_col_close(&tmp);
+}
 
 /* =========================================================================
  * std/vmem.zc — MMU 64-bit Virtual-Reservation Memory & Pointerless Pools

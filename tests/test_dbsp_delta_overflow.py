@@ -132,11 +132,75 @@ fn main() -> i64 {
 """
 
 
-def main() -> int:
+# Totals without `group_by` are read again from the table once many rows have
+# changed since the last `sync`; both ways have to give the same answer.
+RESCAN = """
+table Units [cap 2048] {
+    id: i64
+    hp: i64
+}
+
+incremental view Total :=
+    from Units
+    where hp > 20
+    sum(hp)
+
+incremental view Fit :=
+    from Units
+    where hp > 20
+    count()
+
+fn check() -> i64 {
+    Total.sync()
+    Fit.sync()
+    acc: i64 := 0
+    n: i64 := 0
+    for u in Units {
+        if u.hp > 20 {
+            acc += u.hp
+            n += 1
+        }
+    }
+    if Total.get(0i64) != acc { return 1 }
+    if Fit.count() != n { return 2 }
+    0
+}
+
+fn touch(every: i64, by: i64) {
+    for u in Units {
+        if u.id % every == 0 { u.hp = u.hp + by }
+    }
+}
+
+fn main() -> i64 {
+    for i in 0..1000 { _u := Units.spawn(i, i % 50) }
+    if check() != 0 { return 1 }
+    touch(500, 3)            // few rows: delta by delta
+    if check() != 0 { return 2 }
+    touch(1, 1)              // every row: read again
+    if check() != 0 { return 3 }
+    touch(1, 5)
+    for u in Units {
+        if u.id % 3 == 0 { Units.delete(u.handle()) }
+    }
+    _v := Units.spawn(5000, 99)
+    if check() != 0 { return 4 }
+    touch(1, -1000)          // nothing passes `where`: both views are empty
+    if check() != 0 { return 5 }
+    if Total.get(0i64) != 0 || Fit.count() != 0 { return 6 }
+    touch(1, 2000)
+    touch(700, 1)
+    if check() != 0 { return 7 }
+    0
+}
+"""
+
+
+def _build_and_run(program: str, name: str) -> None:
     with tempfile.TemporaryDirectory(prefix="zc_dbsp_of_") as td:
-        src = Path(td) / "p.zc"
-        out = Path(td) / ("p.exe" if sys.platform == "win32" else "p")
-        src.write_text(PROGRAM, encoding="utf-8")
+        src = Path(td) / f"{name}.zc"
+        out = Path(td) / (f"{name}.exe" if sys.platform == "win32" else name)
+        src.write_text(program, encoding="utf-8")
         flags = [] if sys.platform == "win32" else ["--sanitize", "ubsan"]
         cc = subprocess.run(
             [sys.executable, "-B", str(ROOT / "bin" / "zc"), str(src), "-o", str(out), *flags],
@@ -145,8 +209,18 @@ def main() -> int:
         assert cc.returncode == 0, cc.stderr
         got = subprocess.run([str(out)], capture_output=True, text=True, timeout=120)
         assert got.returncode == 0, (got.returncode, got.stderr)
+
+
+def main() -> int:
+    _build_and_run(PROGRAM, "p")
     print("[PASS] sum, min, join and reach views survive long runs of writes")
+    _build_and_run(RESCAN, "rescan")
+    print("[PASS] totals read again after many changes agree with a full recompute")
     return 0
+
+
+def test_views_survive_and_rescan() -> None:
+    assert main() == 0
 
 
 if __name__ == "__main__":

@@ -68,6 +68,7 @@ foreach(t IN ITEMS
     test_dataplane
     test_syscall_math
     test_vmem
+    test_col
     test_nvme_ring
     test_dma_uma
     test_par_for
@@ -116,7 +117,7 @@ foreach(t IN ITEMS
        OR t STREQUAL "test_magic_div_gen" OR t STREQUAL "test_syscall_batch"
        OR t STREQUAL "test_boot_arena" OR t STREQUAL "test_io_uring"
        OR t STREQUAL "test_dataplane" OR t STREQUAL "test_syscall_math"
-       OR t STREQUAL "test_vmem" OR t STREQUAL "test_nvme_ring"
+       OR t STREQUAL "test_vmem" OR t STREQUAL "test_col" OR t STREQUAL "test_nvme_ring"
        OR t STREQUAL "test_dma_uma" OR t STREQUAL "test_par_for"
        OR t STREQUAL "test_packed_compact" OR t STREQUAL "test_vm_graph"
        OR t STREQUAL "test_ai_fabric" OR t STREQUAL "test_ai_infer"

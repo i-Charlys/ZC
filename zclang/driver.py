@@ -984,10 +984,14 @@ def link_libs_for_compiler(compiler: str, *, target: Optional[str] = None) -> Li
             return []
         if "windows" in t_low or "mingw" in t_low:
             return ["-lm"]
+        if "linux" in t_low:
+            return ["-Wl,--as-needed", "-lpthread", "-lm"]
         return ["-lpthread", "-lm"]
     cc_stem = Path(compiler).stem.lower()
     if cc_stem in ("cl", "clang-cl") or (sys.platform == "win32" and cc_stem == "clang" and _builds_for_msvc(compiler)):
         return []
+    if sys.platform.startswith("linux") and cc_stem != "ccomp":
+        return ["-Wl,--as-needed", "-lpthread", "-lm"]
     return ["-lpthread", "-lm"]
 
 
@@ -1125,7 +1129,7 @@ def build_linker_tail_args(
             tail.extend(["-L", ld])
 
     for lb in deduped_libs:
-        tail.append(f"-l{lb}")
+        tail.append(lb if lb.startswith("-Wl,") else f"-l{lb}")
     return tail
 
 
@@ -1749,6 +1753,16 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
+    if (
+        eff_plat.startswith("linux")
+        and eff_backend != "compcert"
+        and not compile_only
+        and any(
+            fl in ("-fuse-ld=lld", "-fuse-ld=mold") or fl.endswith(("/ld.lld", "/mold"))
+            for fl in compile_flags
+        )
+    ):
+        cmd.append("-Wl,-z,rodynamic")
     if tiny and eff_backend != "compcert" and eff_plat != "darwin":
         if not debug_lines and sanitize == "none":
             cmd.append("-s")
@@ -2226,6 +2240,8 @@ def compile_source(
     critical_svg: Optional[str] = None,
     dump_situations: bool = False,
     no_situations: bool = False,
+    dump_columns: bool = False,
+    no_block_columns: bool = False,
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
@@ -2273,7 +2289,9 @@ def compile_source(
     )
     sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
     contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
-    aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
+    aara = verify_aara_bounds(
+        prog, tc, qr, elided_let_ids=elided_lets, static_memory_asked=ram_budget is not None
+    )
     dbsp_rep: Optional[DbspPlanReport] = (
         analyze_dbsp_views(prog, tc) if tc.incremental_views else None
     )
@@ -2323,12 +2341,13 @@ def compile_source(
     if critical_path or critical_svg:
         _print_critical_path(prog, tc, phase_rep, durations_path, cores, critical_svg, filename)
 
-    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations:
+    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations and not dump_columns:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
     gpu_bundles: List[Any] = []
     situation_rows: List[Dict[str, Any]] = []
+    column_rows: List[Dict[str, Any]] = []
     c_code = emit_c11(
         prog,
         tc,
@@ -2354,7 +2373,21 @@ def compile_source(
         situations=not (no_situations or tiny or ram_budget is not None),
         situation_sink=situation_rows,
         vulkan=vulkan,
+        # Block columns reserve address space with mmap, on the host only. The Windows
+        # path of zc_col.h has never run, so tables keep plain arrays there.
+        block_columns=not (
+            no_block_columns or tiny or ram_budget is not None or target is not None
+            or eff_backend == "compcert" or target_info.os == "windows" or sys.platform == "win32"
+        ),
+        column_sink=column_rows,
     )
+
+    if dump_columns:
+        if not column_rows:
+            print("block columns: no `i64` table column to choose for")
+        for row in column_rows:
+            name = ".".join(p for p in (row["table"], row["state"], row["column"]) if p != "Default")
+            print(f"{name}: {'blocks' if row['blocks'] else 'plain i64, because ' + row['why_not']}")
 
     if dump_situations:
         if not situation_rows:
@@ -2925,6 +2958,18 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         dest="no_situations",
         action="store_true",
         help="Compute every table row, never reuse the result of an identical one",
+    )
+    parser.add_argument(
+        "--dump-columns",
+        dest="dump_columns",
+        action="store_true",
+        help="Say which i64 table columns are stored in blocks at the width their values need, and why the others are not",
+    )
+    parser.add_argument(
+        "--no-block-columns",
+        dest="no_block_columns",
+        action="store_true",
+        help="Store every table column as a plain array",
     )
     parser.add_argument(
         "--no-fusion",
@@ -4906,6 +4951,9 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser.add_argument("--report", action="store_true", help="Print lifting telemetry report")
     parser.add_argument("--preprocess", action="store_true", help="Run `gcc -E` preprocessing before C11 parsing")
     parser.add_argument("--allow-raw", action="store_true", help="Allow `raw {}` blocks for genuinely unliftable constructs")
+    parser.add_argument("--flat", action="store_true", help="Use agnostic linear-memory flat lifter (`c_lift_flat`) for arbitrary C11")
+    parser.add_argument("-D", "--define", dest="defines", action="append", default=[], metavar="NAME[=VAL]", help="Macro definition for `--preprocess` (repeatable)")
+    parser.add_argument("-I", "--include-dir", dest="include_dirs", action="append", default=[], metavar="DIR", help="Include directory for `--preprocess` (repeatable)")
 
     try:
         ns = parser.parse_args(list(argv))
@@ -4914,7 +4962,7 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
 
     c_path = Path(ns.file)
     if not c_path.is_file():
-        print(f"{prog} lift: error[E0002]: C input file not found: `{c_path}`", file=sys.stderr)
+        print(f"{prog} lift: error[E0002]: input file not found: `{c_path}`", file=sys.stderr)
         return EXIT_CLI_IO
 
     # Strictly lazy-import `zclang.c_lift` inside `cmd_lift` so `zc --version`/`zc doctor` stay fast!
@@ -4926,11 +4974,51 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     )
     from zclang.c_lift_parser import CLiftParseError
 
+    if ns.flat:
+        from zclang.c_lift_flat import lift_c_flat_file
+
+        try:
+            flat_src = lift_c_flat_file(
+                str(c_path),
+                preprocess=bool(ns.preprocess),
+                defines=tuple(ns.defines),
+                include_dirs=tuple(ns.include_dirs),
+            )
+        except (CLiftParseError, CLiftError, OSError) as exc:
+            print(f"{prog} lift --flat: error[E0001]: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        if ns.out_zc is not None:
+            out_path = Path(ns.out_zc)
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(flat_src, encoding="utf-8")
+            except OSError as exc:
+                print(f"{prog} lift: error[E0002]: cannot write `{out_path}`: {exc}", file=sys.stderr)
+                return EXIT_CLI_IO
+        else:
+            sys.stdout.write(flat_src)
+        if ns.verify:
+            vres = verify_lifted_equivalence(c_path, flat_src, allow_raw=False)
+            v_stream = sys.stdout if ns.out_zc is not None else sys.stderr
+            if vres.passed:
+                zm_s = "0-malloc=OK" if vres.zero_malloc_ok else "0-malloc=N/A"
+                print(
+                    f"{prog} lift --flat --verify: PASS (bit-identical, UBSan=OK, {zm_s}, rc={vres.zc_rc})",
+                    file=v_stream,
+                )
+                return EXIT_OK
+            for err in vres.errors:
+                print(f"{prog} lift --flat --verify: error: {err}", file=sys.stderr)
+            return EXIT_CLI_IO
+        return EXIT_OK
+
     try:
         res = lift_c_file(
             c_path,
             preprocess=bool(ns.preprocess),
             allow_raw=bool(ns.allow_raw),
+            defines=tuple(ns.defines),
+            include_dirs=tuple(ns.include_dirs),
         )
     except (CLiftParseError, CLiftError, OSError) as exc:
         print(f"{prog} lift: error[E0001]: {exc}", file=sys.stderr)
@@ -5397,6 +5485,7 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         and not ns.critical_path
         and not ns.critical_svg
         and not ns.dump_situations
+        and not ns.dump_columns
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
@@ -5499,6 +5588,8 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 critical_svg=ns.critical_svg,
                 dump_situations=ns.dump_situations,
                 no_situations=ns.no_situations,
+                dump_columns=ns.dump_columns,
+                no_block_columns=ns.no_block_columns,
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
