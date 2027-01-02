@@ -23691,7 +23691,7 @@ class _C11Codegen:
         )
         held: List[Tuple[str, str, str, str, bool]] = []  # column, ZcCol, buffer, rows, written
         whole = start is None and stop is None and situations is None and sit is None
-        sums = self._row_sums(stmt, sinfo) if whole and not walked and not used else None
+        sums = self._row_chunks(stmt, sinfo) if whole and not walked and not used else None
         if by_block:
             first = self._fresh_tmp("zb")
             many = self._fresh_tmp("zn")
@@ -23740,7 +23740,10 @@ class _C11Codegen:
                 ptr = self._direct_cols[(stmt.var, column)]
                 return f"zc_tbl_{_mangle_ident(fe.table_name)}_load_col_{cid}({ptr}, {row})"
 
-            self._emit_row_sums(sums, sinfo, _direct, first, many)
+            if sums.shifts:
+                self._emit_row_shifts(sums, stmt.var, fe.table_name, sinfo, _direct, first, many)
+            else:
+                self._emit_row_sums(sums, sinfo, _direct, first, many)
             self._emit_line(
                 f"for (uint32_t {di_tmp} = {first}; {di_tmp} < {first} + {many}; ++{di_tmp}) {{"
             )
@@ -23832,23 +23835,100 @@ class _C11Codegen:
         if sit is not None:
             self._emit_line(f"if ({sit['on']}) {{ ZC_SIT_DONE({sit['busy']}); }}")
 
-    def _loop_shortcut(self, stmt: ForEachStmt, columns: Container[str]) -> Optional["Shortcut"]:
+    def _loop_shortcut(
+        self, stmt: ForEachStmt, columns: Container[str], plain: bool = False
+    ) -> Optional["Shortcut"]:
         """`block_loops.shortcut` with the names `block_columns.choose` takes as fixed."""
-        return block_shortcut(stmt, columns, self.tc.type_of, lambda n: n not in self.tc.statics)
+        return block_shortcut(stmt, columns, self.tc.type_of, lambda n: n not in self.tc.statics, plain)
 
-    def _row_sums(self, stmt: ForEachStmt, sinfo: Any) -> Optional["Shortcut"]:
-        """The sums of a loop over plain columns that one test per chunk can cover."""
+    def _row_chunks(self, stmt: ForEachStmt, sinfo: Any) -> Optional["Shortcut"]:
+        """What a loop over plain columns may do a chunk at a time behind one test:
+        its sums, or `+=` and `-=` on `i32` columns (measured to gain on no other)."""
         if self.backend != "c11":
             return None
-        short = self._loop_shortcut(stmt, sinfo.col_map)
-        if short is None or short.shifts:
+        short = self._loop_shortcut(stmt, sinfo.col_map, plain=True)
+        if short is None:
             return None
         read = {f.column for a in short.sums for f in a.factors if f.column}
+        read |= {sh.source for sh in short.shifts if sh.source}
         if short.condition is not None:
             read.add(short.condition.column)
         if not all((stmt.var, column) in self._direct_cols for column in read):
             return None
+        for sh in short.shifts:
+            # every row marked dirty at once, and no view to tell about each
+            store = self._direct_stores.get((stmt.var, sh.column))
+            if sh.wrap or sinfo.col_map[sh.column].ty != I32_TY or store is None or store[1]:
+                return None
         return short
+
+    def _emit_row_shifts(
+        self,
+        short: "Shortcut",
+        var: str,
+        table: str,
+        sinfo: Any,
+        load_row: Callable[[str, str], str],
+        first: str,
+        many: str,
+    ) -> None:
+        """`e.x += k` over a chunk, wrapping and remembering any overflow.
+
+        `continue` when there was none; else the chunk is put back as it was and
+        its rows run as written, which traps on the first row that overflows.
+        """
+        row = self._fresh_tmp("zi")
+        tm = _mangle_ident(table)
+        self._emit_line("{")
+        self._indent += 1
+        cond = short.condition
+        limit = keep = ""
+        if cond is not None:
+            limit, keep = self._fresh_tmp("lim"), self._fresh_tmp("keep")
+            c_ty = self._c_val_type(sinfo.col_map[cond.column].ty)
+            self._emit_line(f"const {c_ty} {limit} = ({c_ty})({self._emit_expr(cond.value)});")
+        steps: List[str] = []
+        for sh in short.shifts:
+            if sh.source is None:
+                k = self._fresh_tmp("k")
+                self._emit_line(f"const uint32_t {k} = (uint32_t)({self._emit_expr(sh.value)});")
+                steps.append(k)
+            else:
+                steps.append("")
+        over = self._fresh_tmp("over")
+        self._emit_line(f"uint32_t {over} = 0u;")
+
+        def _walk_chunk(undo: bool) -> None:
+            self._emit_line(f"for (uint32_t {row} = {first}; {row} < {first} + {many}; ++{row}) {{")
+            self._indent += 1
+            if cond is not None:
+                self._emit_line(
+                    f"const uint32_t {keep} = 0u - (uint32_t)({load_row(cond.column, row)} {cond.op} {limit});"
+                )
+            for sh, step in zip(short.shifts, steps):
+                cid = self._table_col_ids[(table, sinfo.name, sh.column)]
+                ptr = self._direct_stores[(var, sh.column)][0]
+                old, add, new = self._fresh_tmp("old"), self._fresh_tmp("add"), self._fresh_tmp("new")
+                term = f"(uint32_t){load_row(sh.source, row)}" if sh.source else step
+                if cond is not None:
+                    term = f"{term} & {keep}"
+                plus = sh.minus == undo
+                self._emit_line(f"const uint32_t {old} = (uint32_t)zc_tbl_{tm}_load_col_{cid}({ptr}, {row});")
+                self._emit_line(f"const uint32_t {add} = {term};")
+                self._emit_line(f"const uint32_t {new} = {old} {'+' if plus else '-'} {add};")
+                if not undo:
+                    # the sign bit says the true result left i32
+                    test = f"({new} ^ {old}) & ({new} ^ {add})" if plus else f"({old} ^ {add}) & ({old} ^ {new})"
+                    self._emit_line(f"{over} |= {test};")
+                self._emit_line(f"zc_tbl_{tm}_store_col_{cid}({ptr}, {row}, (int32_t){new});")
+            self._indent -= 1
+            self._emit_line("}")
+
+        _walk_chunk(False)
+        self._emit_line(f"if (ZC_RT_LIKELY(({over} >> 31) == 0u)) {{ continue; }}")
+        _walk_chunk(True)
+        self._indent -= 1
+        self._emit_line("}")
 
     def _emit_row_sums(
         self, short: "Shortcut", sinfo: Any, load_row: Callable[[str, str], str], first: str, many: str

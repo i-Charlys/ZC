@@ -137,6 +137,12 @@ les lectures ; `e.x += 1` en tableau simple coute 0,29 en `i32` (teste) et 0,14 
 | `e.x += 1` | 0,004 | 0,006 | 0,005 | 0,29 |
 | `e.x = e.x +% 1500000000` | 0,15 | 0,13 | 0,14 | 0,14 |
 
+Dans une phase, reglages par defaut : 1 M lignes, 2000 tours de `e.age += 1; e.hp += 2`,
+3 ms en blocs contre 1505 ms en tableaux simples.
+
+Une colonne ne demande les grandes pages qu'apres 2 Mi lignes : 8 colonnes de capacite
+100 M avec 1000 lignes chacune prennent 0,4 Mo au lieu de 16.
+
 ## Face au C simple
 
 Memes boucles, 2^20 lignes, valeurs 0..199, ms par passe (gcc 13.3 et clang 18 en `-O3`,
@@ -183,11 +189,31 @@ filtre garde la moitie des lignes, au hasard. « verifie » : le C teste aussi l
 | `u32` comptage | 0,19 | 0,19 | 0,65 | 0,25 | 0,50 |
 | `u32` filtree | 0,36 | 0,82 | 0,84 | 0,43 | 0,60 |
 
-Dans une phase, reglages par defaut : 1 M lignes, 2000 tours de `e.age += 1; e.hp += 2`,
-3 ms en blocs contre 1505 ms en tableaux simples.
+## Ecritures sur tableaux ordinaires
 
-Une colonne ne demande les grandes pages qu'apres 2 Mi lignes : 8 colonnes de capacite
-100 M avec 1000 lignes chacune prennent 0,4 Mo au lieu de 16.
+Le `+ - *` verifie des `i32` passe par le drapeau de debordement du processeur (avant :
+elargissement en 64 bits et deux comparaisons). Et une boucle faite de `e.x += t` ou
+`e.x -= t` sur des colonnes `i32`, `t` etant une constante, un local ou une colonne que la
+boucle n'ecrit pas, avec ou sans `if colonne op valeur`, ecrit 1024 lignes d'un coup en
+notant tout debordement ; s'il y en a un, elle remet le paquet comme avant et le refait
+ligne par ligne, qui s'arrete a la meme ligne avec le meme message.
+
+`python3 ecritures_tables.py all --no-block-columns` (2^20 lignes, ms par passe, memes
+compilateurs).
+
+| boucle `i32` | ZC avant | ZC | gcc | gcc verifie | clang | clang verifie |
+|---|---|---|---|---|---|---|
+| `x += k` | 0,44 | 0,18 | 0,15 | 0,31 | 0,14 | 0,29 |
+| `if v > 127 { x += a }` | 0,83 | 0,44 | 0,82 | 0,80 | 0,47 | 0,60 |
+| `if a > 7 { x -= 1 }` | 0,55 | 0,30 | 0,43 | 0,47 | 0,41 | 0,50 |
+| `x *= k` | 0,39 | 0,30 | 0,17 | 0,31 | 0,17 | 0,30 |
+| `x = a * b + c` | 0,72 | 0,60 | 0,58 | 0,66 | 0,58 | 0,66 |
+| `x += b * c` | 0,65 | 0,55 | 0,43 | 0,60 | 0,43 | 0,63 |
+
+En `i64`, les six boucles sont deja au niveau du C verifie, le plus souvent aussi du C sans
+test (la memoire limite) : rien a gagner par paquet. `x *= k`, `a * b + c` et `x += b * c`
+restent une par une : un test par paquet avant d'ecrire, essaye en C, y gagnait 20 % au mieux
+et seulement pour des valeurs sous 2^15.
 
 ## Deja vu ailleurs
 ZC avait deja `ZcFor64Array` (`zc_ultra_mem.h`) : base + ecarts en bits par blocs de 64,

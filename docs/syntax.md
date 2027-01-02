@@ -730,6 +730,9 @@ widens by itself. Nothing changes in the program, only its memory and speed.
   else row by row, so the program stops on the same row.
 * The same sums over plain columns are checked once for 1024 rows, and the C compiler
   vectorizes them; blocks of 8 bytes a row are summed that way too.
+* On plain `i32` columns, `e.x += t` and `e.x -= t` (`t` a constant, a local or a column
+  the loop does not write, perhaps under an `if`) also go 1024 rows at a time: a chunk that
+  overflows is put back and run row by row, so it stops where it did.
 * One case is still slower in blocks than on a plain array: a filtered sum over values
   spread beyond 2^32 (about 25% in our measurements).
 * `--dump-columns` says what was chosen and why. `--no-block-columns` turns it off, as

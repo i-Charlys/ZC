@@ -1823,27 +1823,51 @@ static inline int64_t zc_rt_i64_neg_chk(int64_t a) {
 }
 
 static inline int32_t zc_rt_i32_add_chk(int32_t a, int32_t b) {
+    int32_t out;
+#if defined(__GNUC__) || defined(__clang__)
+    /* the CPU's own overflow flag, not a widening and two compares */
+    bool over = __builtin_add_overflow(a, b, &out);
+#else
     int64_t s = (int64_t)a + (int64_t)b;
-    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+    bool over = s < INT32_MIN || s > INT32_MAX;
+    out = (int32_t)s;
+#endif
+    if (ZC_RT_UNLIKELY(over)) {
         zc_rt_trap("signed i32 overflow in +", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
-    return (int32_t)s;
+    return out;
 }
 
 static inline int32_t zc_rt_i32_sub_chk(int32_t a, int32_t b) {
+    int32_t out;
+#if defined(__GNUC__) || defined(__clang__)
+    /* the CPU's own overflow flag, not a widening and two compares */
+    bool over = __builtin_sub_overflow(a, b, &out);
+#else
     int64_t s = (int64_t)a - (int64_t)b;
-    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+    bool over = s < INT32_MIN || s > INT32_MAX;
+    out = (int32_t)s;
+#endif
+    if (ZC_RT_UNLIKELY(over)) {
         zc_rt_trap("signed i32 overflow in -", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
-    return (int32_t)s;
+    return out;
 }
 
 static inline int32_t zc_rt_i32_mul_chk(int32_t a, int32_t b) {
+    int32_t out;
+#if defined(__GNUC__) || defined(__clang__)
+    /* the CPU's own overflow flag, not a widening and two compares */
+    bool over = __builtin_mul_overflow(a, b, &out);
+#else
     int64_t s = (int64_t)a * (int64_t)b;
-    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+    bool over = s < INT32_MIN || s > INT32_MAX;
+    out = (int32_t)s;
+#endif
+    if (ZC_RT_UNLIKELY(over)) {
         zc_rt_trap("signed i32 overflow in *", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
-    return (int32_t)s;
+    return out;
 }
 
 /* Unsigned `/` and `%` wrap nothing, but a zero divisor is C undefined behaviour: trap like signed.

@@ -62,8 +62,9 @@ class Accumulate:
 class Shift:
     column: str
     minus: bool
-    value: Any  # loop-invariant expression
+    value: Any  # loop-invariant expression, or with `plain` another column (`source`)
     wrap: bool
+    source: Optional[str] = None
 
 
 @dataclass(frozen=True)
@@ -75,7 +76,7 @@ class Condition:
 
 @dataclass(frozen=True)
 class Shortcut:
-    condition: Optional[Condition]  # only with sums
+    condition: Optional[Condition]  # with shifts only when `plain`
     sums: Tuple[Accumulate, ...] = ()
     shifts: Tuple[Shift, ...] = ()  # distinct columns
 
@@ -85,12 +86,17 @@ def shortcut(
     columns: Container[str],
     type_of: Callable[[Any], Any],
     fixed: Callable[[str], bool],
+    plain: bool = False,
 ) -> Optional[Shortcut]:
     """How each chunk of this loop may be settled, or None.
 
     `columns` are the columns of the row that may be read. `fixed` says a name
     is a local or a constant, not a static: one the body does not assign then
     keeps its value while the loop runs.
+
+    `plain` is for columns in ordinary arrays, where `e.x += e.y` and an update
+    under a condition can also be done a chunk at a time: no column the loop
+    writes may be read by a term or by the condition, so that it can be undone.
     """
     body = _statements(stmt.body)
     condition: Optional[Condition] = None
@@ -157,11 +163,12 @@ def shortcut(
         if column is not None:
             # A row a condition leaves alone would have to be looked at: not a shift.
             ty = type_of(st.target)
-            if condition is not None or not invariant(value, ty):
+            if (condition is not None and not plain) or any(s.column == column for s in shifts):
                 return None
-            if any(s.column == column for s in shifts):
+            source = column_of(value) if plain else None
+            if source is None and not invariant(value, ty):
                 return None
-            shifts.append(Shift(column, minus, value, wrap or ty == U32_TY))
+            shifts.append(Shift(column, minus, value, wrap or ty == U32_TY, source))
             continue
         wrap_mul = False
         parts = [value]
@@ -176,6 +183,10 @@ def shortcut(
             return None
         sums.append(Accumulate(st.target.name, minus, wrap, wrap_mul, tuple(factors)))
     if bool(sums) == bool(shifts):
+        return None
+    written = {s.column for s in shifts}
+    read = {s.source for s in shifts} | ({condition.column} if condition is not None else set())
+    if written & read:
         return None
     return Shortcut(condition, tuple(sums), tuple(shifts))
 
