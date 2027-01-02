@@ -43,6 +43,8 @@ pub fn stderr_writeln(data: const u8[]) -> u32 ! i32 {
     Ok(n + 1u32)
 }
 
+// Returns what has arrived, up to `buf.len`, without waiting to fill it. 0 is the
+// end of the input: read in a loop to take the whole of it.
 pub fn stdin_read(buf: u8[]) -> u32 ! i32 {
     rc := zc_std_stdin_read(as_mut_bytes_ptr(buf), buf.len)
     if rc < 0 {

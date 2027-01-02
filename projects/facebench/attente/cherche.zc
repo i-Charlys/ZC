@@ -1,0 +1,72 @@
+import "std/io"
+import "std/env"
+import "std/bytes"
+import "std/fmt"
+
+fn matches(const line: u8[], const word: u8[]) -> bool {
+    if word.len > line.len { return false }
+    for at in 0..line.len - word.len + 1 {
+        if line[at] == word[0] {
+            same := true
+            for k in 1..word.len {
+                if line[at + k] != word[k] {
+                    same = false
+                    stop
+                }
+            }
+            if same { return true }
+        }
+    }
+    false
+}
+
+fn hit(out: &FmtBuf, path: const u8[], no: i64, line: const u8[]) -> i32 ! i32 {
+    fmt_reset(&out)
+    _a := fmt_push_bytes(&out, path)
+    _b := fmt_push_byte(&out, ':')
+    _c := fmt_push_i64(&out, no)
+    _d := fmt_push_byte(&out, ':')
+    _e := fmt_push_bytes(&out, line)
+    _f := fmt_push_byte(&out, '\n')
+    stdout_write(out.data[0..out.len])?
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arg := [0u8; 512]
+    n := i64(arg_copy(1i32, arg)?)
+    word_buf := [0u8; 64]
+    w := i64(arg_copy(2i32, word_buf)?)
+    word := word_buf[0..w]
+    list := bytes_map(arg[0..n])?
+    out := fmt_new()
+    found := 0
+    start := 0
+    for i in 0..list.len {
+        if list[i] == '\n' {
+            path := list[start..i]
+            start = i + 1
+            text := bytes_map(path)?
+            at := 0
+            no := 1
+            for k in 0..text.len {
+                if text[k] == '\n' {
+                    if matches(text[at..k], word) {
+                        hit(&out, path, no, text[at..k])?
+                        found += 1
+                    }
+                    at = k + 1
+                    no += 1
+                }
+            }
+        }
+    }
+    fmt_reset(&out)
+    _a := fmt_push_bytes(&out, b"total ")
+    _b := fmt_push_i64(&out, found)
+    _c := fmt_push_byte(&out, '\n')
+    stdout_write(out.data[0..out.len])?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

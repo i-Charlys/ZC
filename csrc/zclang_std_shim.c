@@ -316,11 +316,40 @@ int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap) {
     if (buf == NULL) {
         return -22;
     }
+#ifdef _WIN32
     size_t n = fread(buf, 1u, (size_t)cap, stdin);
     if (n == 0u && ferror(stdin)) {
         return -5; /* -EIO */
     }
     return (int64_t)n;
+#else
+    /* Return what has arrived, as read(2) does: fread waits until `cap` bytes or
+       the end, so the last stage of a pipe answered only when its source closed.
+       Small requests are served from `held`, to keep one-byte reads cheap. */
+    static uint8_t held[65536];
+    static size_t at, end;
+    flockfile(stdin);
+    uint8_t *into = ((size_t)cap >= sizeof held) ? buf : held;
+    size_t room = ((size_t)cap >= sizeof held) ? (size_t)cap : sizeof held;
+    ssize_t got = 0;
+    if (at == end) {
+        do {
+            got = read(STDIN_FILENO, into, room);
+        } while (got < 0 && errno == EINTR);
+        if (got > 0 && into == held) {
+            at = 0;
+            end = (size_t)got;
+        }
+    }
+    if (at < end) {
+        size_t n = ((size_t)cap < end - at) ? (size_t)cap : end - at;
+        memcpy(buf, held + at, n);
+        at += n;
+        got = (ssize_t)n;
+    }
+    funlockfile(stdin);
+    return (got < 0) ? -5 : (int64_t)got; /* -EIO */
+#endif
 }
 
 /* =========================================================================

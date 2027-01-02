@@ -1,0 +1,51 @@
+import "std/io"
+import "std/env"
+import "std/fs"
+import "std/bytes"
+import "std/fmt"
+
+fn line(out: &FmtBuf, name: const u8[], lines: i64, words: i64) -> i32 ! i32 {
+    fmt_reset(&out)
+    _a := fmt_push_bytes(&out, name)
+    _b := fmt_push_byte(&out, ' ')
+    _c := fmt_push_i64(&out, lines)
+    _d := fmt_push_byte(&out, ' ')
+    _e := fmt_push_i64(&out, words)
+    _f := fmt_push_byte(&out, '\n')
+    stdout_write(out.data[0..out.len])?
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arg := [0u8; 512]
+    n := i64(arg_copy(1i32, arg)?)
+    list := bytes_map(arg[0..n])?
+    out := fmt_new()
+    buf := [0u8; 65536]
+    total_lines := 0
+    total_words := 0
+    start := 0
+    for i in 0..list.len {
+        if list[i] == '\n' {
+            path := list[start..i]
+            start = i + 1
+            size := fs_read_file_into(path, buf)?
+            lines := 0
+            words := 0
+            inside := false
+            for k in 0..size {
+                space := buf[k] == ' ' || buf[k] == '\n'
+                if buf[k] == '\n' { lines += 1 }
+                if !space && !inside { words += 1 }
+                inside = !space
+            }
+            line(&out, path, lines, words)?
+            total_lines += lines
+            total_words += words
+        }
+    }
+    line(&out, b"total", total_lines, total_words)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }
