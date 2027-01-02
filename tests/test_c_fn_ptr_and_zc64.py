@@ -259,6 +259,225 @@ class TestCFunctionPointers(unittest.TestCase):
         self.assertIn("E2005", res.stdout + res.stderr)
 
 
+SWITCH_C = r"""
+enum kind { K_A, K_B, K_C = 7, K_D };
+static int helper(int *n) { return (*n)++; }
+int plain(int x)
+{
+	switch (x) {
+	case 1: return 10;
+	case 2:
+	case 3: return 20;
+	case -4: return 30;
+	default: return 40;
+	}
+}
+int breaks(int x)
+{
+	int r = 1;
+	switch (x & 7) {
+	case 0: r = 5; break;
+	case 1: { r = 6; r *= 3; break; }
+	case 2: break;
+	case 3:
+		if (x > 20)
+			r = 100;
+		break;
+	}
+	return r;
+}
+int empty_arm_keeps_default_away(int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1: break;
+	default: r = 9; break;
+	case 2: r = 2; break;
+	}
+	return r;
+}
+int falls(int x)
+{
+	int r = 0;
+	switch (x % 6) {
+	case 0: r += 1;
+	case 1: r += 2;
+	case 2: r += 4; break;
+	case 3: r += 8;
+		__attribute__((__fallthrough__));
+	default: r += 16;
+	case 4: r += 32;
+	}
+	return r;
+}
+int early_break(int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1:
+		if (x) { r = 3; break; }
+		r = 4;
+		break;
+	case 2: r = 5;
+	case 3:
+		for (r = 0; r < 10; r++)
+			if (r == x)
+				break;
+		break;
+	default:
+		r = -1;
+	}
+	return r * 2;
+}
+int loop_continue(int n)
+{
+	int i, r = 0;
+	for (i = 0; i < n; i++) {
+		switch (i % 5) {
+		case 0: continue;
+		case 1: r += 1; break;
+		case 2: r += 2;
+		case 3: if (r & 1) continue; r += 100; break;
+		default: r ^= 5;
+		}
+		r = r * 3 + 1;
+	}
+	return r;
+}
+int loop_continue_chain(int n)
+{
+	int r = 0;
+	while (n-- > 0) {
+		switch (n & 3) {
+		case 0: continue;
+		case 1: r += n; break;
+		default: r -= 1; break;
+		}
+		r += 2;
+	}
+	do {
+		switch (r & 3) {
+		case 3: r += 1; continue;
+		default: r += 2;
+		}
+	} while (r & 3);
+	return r;
+}
+int nested(int a, int b)
+{
+	int r = 0;
+	switch (a & 3) {
+	case 0:
+		switch (b & 3) {
+		case 0: r = 1; break;
+		case 1: r = 2;
+		case 2: r += 3; break;
+		default: return -7;
+		}
+		r += 100;
+		break;
+	case 1:
+		switch (b) { case 5: r = 5; break; default: r = 6; }
+	case 2:
+		r += 200;
+	}
+	return r;
+}
+int side_effect(int x)
+{
+	int n = x, r = 0;
+	switch (helper(&n) & 3) {
+	case 0: r = 1; break;
+	case 1: r = 2; break;
+	default: r = 3;
+	}
+	return r * 100 + n;
+}
+int types(unsigned char c, long v, unsigned int u)
+{
+	int r = 0;
+	switch (c) {
+	case 'a' ... 'f': r = 1; break;
+	case 200: r = 2; break;
+	case 0 ... 9: r = 3; break;
+	}
+	switch (v) {
+	case -1L: r += 10; break;
+	case 0x100000000L: r += 20; break;
+	case 100 ... 100000: r += 30; break;
+	}
+	switch (u) {
+	case 0xffffffffu: r += 100; break;
+	case -2: r += 200; break;
+	case 3u: r += 300; break;
+	}
+	return r;
+}
+int enums(enum kind k)
+{
+	switch (k) {
+	case K_A: return 1;
+	case K_B: return 2;
+	case K_C: return 3;
+	case K_D: return 4;
+	}
+	return 0;
+}
+static void store(int *p, int x)
+{
+	switch (x) {
+	case 0: *p += 1;
+	case 1: *p += 2; return;
+	case 2: return;
+	}
+	*p += 50;
+}
+int through_pointer(int x) { int v = 0; store(&v, x); return v; }
+int preamble(int x)
+{
+	switch (x) {
+		int t;
+	case 1: t = 4; return t;
+	default: return 2;
+	}
+}
+int only_default(int x) { switch (x) { default: x += 1; } return x; }
+int nothing(int x) { switch (x) { case 1: break; } return x; }
+int last_statement(int x)
+{
+	switch (x) {
+	case 0: return 1;
+	case 1:
+	default:
+		return x;
+	}
+}
+"""
+
+SWITCH_MAIN_C = r"""
+#include <stdio.h>
+int plain(int), breaks(int), empty_arm_keeps_default_away(int), falls(int), early_break(int);
+int loop_continue(int), loop_continue_chain(int), nested(int, int), side_effect(int);
+int types(unsigned char, long, unsigned int), enums(int), through_pointer(int), preamble(int);
+int only_default(int), nothing(int), last_statement(int);
+int main(void)
+{
+	long vs[] = { -2, -1, 0, 1, 100, 500, 100000, 100001, 0x100000000L };
+	unsigned us[] = { 0, 3, 0xffffffffu, 0xfffffffeu, 7 };
+	for (int x = -6; x < 40; x++) {
+		printf("%d: %d %d %d %d %d %d %d %d", x, plain(x), breaks(x), empty_arm_keeps_default_away(x),
+		       falls(x), early_break(x), loop_continue(x), loop_continue_chain(x), side_effect(x));
+		printf(" %d %d %d %d %d %d", enums(x), through_pointer(x), preamble(x), only_default(x), nothing(x), last_statement(x));
+		for (int b = 0; b < 8; b++)
+			printf(" %d", nested(x, b));
+		printf("\n");
+	}
+	for (int c = 0; c < 256; c++)
+		printf("%d ", types(c, vs[c % 9], us[c % 5]));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -602,14 +821,17 @@ class TestNative64Zc(unittest.TestCase):
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_translation_behaves_like_the_original(self) -> None:
-        zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
+        self._same_output(
+            LIB_C, LIB_C.replace("typedef unsigned long size_t;", "#include <stddef.h>"), MAIN_C)
+
+    def _same_output(self, source: str, original: str, main: str) -> None:
+        zc = translate_unit(parse_c_source(source), source=source)
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
             res = _compile_zc(zc, work)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            (work / "orig.c").write_text(LIB_C.replace(
-                "typedef unsigned long size_t;", "#include <stddef.h>"), encoding="utf-8")
-            (work / "main.c").write_text(MAIN_C, encoding="utf-8")
+            (work / "orig.c").write_text(original, encoding="utf-8")
+            (work / "main.c").write_text(main, encoding="utf-8")
             out = []
             for lib in ("orig.c", "m.c"):
                 exe = work / lib.replace(".c", "")
@@ -622,6 +844,43 @@ class TestNative64Zc(unittest.TestCase):
                 out.append(subprocess.run([str(exe)], capture_output=True, text=True,
                                           timeout=60, check=True).stdout)
         self.assertEqual(out[0], out[1])
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_switch_behaves_like_the_original(self) -> None:
+        self._same_output(SWITCH_C, SWITCH_C, SWITCH_MAIN_C)
+
+    def test_switch_without_fallthrough_is_an_if_chain(self) -> None:
+        source = "int f(int x) { switch (x) { case 1: return 2; case 3: break; default: return 4; } return 5; }\n"
+        zc = translate_unit(parse_c_source(source), source=source)
+        self.assertIn("} else if x == 3i32 {", zc)
+        self.assertNotIn("for _ in", zc)
+
+    def test_switch_forms_without_a_translation_are_refused(self) -> None:
+        sources = (
+            "int f(int x) { switch (x) { case 0: if (x) { case 1: return 2; } return 3; } return 4; }",
+            "int f(int x) { switch (x) { x = 2; case 0: return x; } return 4; }",
+            "int v; int f(int x) { switch (x) { case 0: ; int v = 1; return v; case 1: return v; } return 4; }",
+        )
+        for source in sources:
+            with self.assertRaises(ZC64Error, msg=source):
+                translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
+        source = (
+            'pub extern "C" fn f(x: i32) -> i32 {\n'
+            "    if x == 1i32 { return 10i32 } else if x == 2i32 { return 20i32 } else { return 40i32 }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(source, work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            build = subprocess.run(
+                [CC, "-std=gnu11", "-c", f"-I{REPO_ROOT / 'csrc'}", "-o", str(work / "m.o"), str(work / "m.c")],
+                capture_output=True, text=True, timeout=120,
+            )
+        self.assertEqual(build.returncode, 0, build.stderr)
 
     def test_lifted_c_loop_of_unknown_length_does_not_stop_short(self) -> None:
         zc = str(Path(__file__).resolve().parents[1] / "bin" / "zc")

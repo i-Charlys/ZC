@@ -25,7 +25,7 @@ from zclang.c_lift_ast import (
     CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
     CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
-    CSizeof, CStmtExpr, CStrLit, CTernary, CType,
+    CSizeof, CStmtExpr, CStrLit, CSwitch, CTernary, CType,
     CUnaryOp, CVarDecl, CWhile,
 )
 
@@ -234,6 +234,72 @@ def _ends_in_endless_loop(st) -> bool:
     return False
 
 
+def _own_jumps(node, kind):
+    """The `break`s (or `continue`s) in `node` that leave the construct around it."""
+    if isinstance(node, (tuple, list)):
+        for item in node:
+            yield from _own_jumps(item, kind)
+        return
+    if not isinstance(node, (CExpr, CStmt)):
+        return
+    if isinstance(node, kind):
+        yield node
+    if isinstance(node, (CFor, CWhile, CDoWhile)) or kind is CBreak and isinstance(node, CSwitch):
+        return
+    for f in fields(node):
+        yield from _own_jumps(getattr(node, f.name), kind)
+
+
+def _without_last_break(stmts):
+    """The arm without the `break` it ends on, which ends it anyway."""
+    if not stmts:
+        return ()
+    last = stmts[-1]
+    if isinstance(last, CBreak):
+        return stmts[:-1]
+    if isinstance(last, CBlock):
+        return stmts[:-1] + (replace(last, stmts=_without_last_break(last.stmts)),)
+    return stmts
+
+
+def _arms(st: CSwitch) -> List[Tuple[list, bool, tuple, bool]]:
+    """`(case values, is default, statements, runs into the next arm)` for each arm."""
+    arms, values, default = [], [], False
+    for case in st.cases:
+        if case.is_default:
+            default = True
+        else:
+            values.append(case.value)
+        if case.falls_through and all(isinstance(x, CEmptyStmt) for x in case.stmts):
+            continue  # a label stacked on the next one, `fallthrough;` included
+        arms.append((values, default, tuple(case.stmts), case.falls_through))
+        values, default = [], False
+    if values or default:
+        arms.append((values, default, (), False))
+    return arms
+
+
+def _is_if_chain(arms) -> bool:
+    """True if no arm reaches the next and `break` only ever ends an arm."""
+    return not any(falls for *_, falls in arms[:-1]) and not any(
+        any(_own_jumps(_without_last_break(stmts), CBreak)) for _, _, stmts, _ in arms
+    )
+
+
+def _ends_in_open_switch(st) -> bool:
+    """True if the last statement is a switch ZC cannot see returning on every path."""
+    if isinstance(st, CBlock):
+        return bool(st.stmts) and _ends_in_open_switch(st.stmts[-1])
+    if not isinstance(st, CSwitch):
+        return False
+    arms = _arms(st)
+    return not (
+        _is_if_chain(arms)
+        and any(default for _, default, _, _ in arms)
+        and all(stmts and isinstance(stmts[-1], CReturn) for _, _, stmts, _ in arms)
+    )
+
+
 # Pointer work and asm; everything else the translator writes is checked code.
 _RAW_ONLY = r"\b(?:raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_ptr|asm|asm_volatile|null)\b|\bas \*|\bas const \*"
 
@@ -294,6 +360,8 @@ class _Fn:
         self.pre: List[str] = []
         self.out: List[str] = []
         self.depth = 0
+        # What `break` leaves, innermost last: `["loop", label used]` or `["switch", label]`.
+        self.exits: List[list] = []
 
     def emit(self, line: str) -> None:
         self.out.append("    " * self.depth + line)
@@ -1073,6 +1141,8 @@ class _Fn:
         if has_continue and late:
             flag = self.tr.fresh("_again")
             self.emit(f"{flag} := false")
+        header = len(self.out)
+        exit_ = ["loop", None]
         self.emit(f"for _ in {FOREVER} {{")
         self.depth += 1
         if flag:
@@ -1089,7 +1159,11 @@ class _Fn:
         if cond is not None and test_first:
             self.stop_unless(cond)
         self.depth -= 1
+        self.exits.append(exit_)
         self.block(body)
+        self.exits.pop()
+        if exit_[1]:
+            self.out[header] = self.out[header].replace("for ", f"{exit_[1]}: for ", 1)
         self.depth += 1
         if not flag:
             if step is not None:
@@ -1106,6 +1180,99 @@ class _Fn:
         self.emit(f"if !({c}) {{")
         self.emit("    stop")
         self.emit("}")
+
+    def switch(self, st: CSwitch) -> None:
+        if st.nested_cases:
+            raise ZC64Error(f"`case` label inside a nested statement in `{self.fn.name}` is not supported yet")
+        outer = dict(self.scope)
+        for sub in st.body.stmts if st.body else ():
+            # Before the first label only a declaration means anything: nothing runs there.
+            if isinstance(sub, CVarDecl) and sub.init is None:
+                self.declare(sub)
+            elif not isinstance(sub, CEmptyStmt):
+                raise ZC64Error(f"statement before the first `case` in `{self.fn.name}` is not supported")
+        arms = _arms(st)
+        declared: Set[str] = set()
+        for _, _, stmts, _ in arms:
+            if declared and any(isinstance(n, CIdent) and n.name in declared for n in _walk(stmts)):
+                raise ZC64Error(f"variable shared between `case` arms in `{self.fn.name}` is not supported yet")
+            declared |= {x.name for x in stmts if isinstance(x, CVarDecl)}
+        s, t, lit = self.expr(st.expr)
+        if not t.is_int and t.base != "bool" or t.ptr:
+            raise ZC64Error(f"`switch` on `{t.zc()}` in `{self.fn.name}` is not supported")
+        kind = _promote(t)
+        subject = self.cast(s, t, kind, lit)
+        self.flush()
+        if not (re.fullmatch(r"\w+", subject) and subject in self.scope):
+            name = self.tr.fresh("_sw")
+            self.emit(f"{name} := {subject}")
+            subject = name
+        tests = [" || ".join(self.case_test(subject, v, kind) for v in values) for values, *_ in arms]
+        if _is_if_chain(arms):
+            self.switch_as_if(arms, tests)
+        else:
+            self.switch_with_fallthrough(arms, tests)
+        self.scope = outer
+
+    def case_test(self, subject: str, value: CExpr, kind: Ty) -> str:
+        if isinstance(value, CBinOp) and value.op == "...":
+            low, high = self.value(value.left, kind), self.value(value.right, kind)
+            return f"({subject} >= {low} && {subject} <= {high})"
+        return f"{subject} == {self.value(value, kind)}"
+
+    def switch_as_if(self, arms, tests: List[str]) -> None:
+        default = next((stmts for _, is_default, stmts, _ in arms if is_default), None)
+        default = _without_last_break(default or ())
+        head = "if"
+        for (_, is_default, stmts, _), test in zip(arms, tests):
+            stmts = _without_last_break(stmts)
+            # An empty arm matters only if it keeps its values away from `default`.
+            if is_default or not stmts and not default:
+                continue
+            self.emit(f"{head} {test} {{")
+            self.block(CBlock(stmts=stmts))
+            head = "} else if"
+        if default:
+            self.emit("if true {" if head == "if" else "} else {")
+            self.block(CBlock(stmts=default))
+        elif head == "if":
+            return
+        self.emit("}")
+
+    def switch_with_fallthrough(self, arms, tests: List[str]) -> None:
+        """Number the arms and run each one from the first that matched, in order."""
+        start, label = self.tr.fresh("_from"), self.tr.fresh("_switch")
+        other = next((i for i, arm in enumerate(arms) if arm[1]), len(arms))
+        chain = [f"if {test} {{ {i}i32 }}" for i, (test, arm) in enumerate(zip(tests, arms)) if not arm[1]]
+        self.emit(f"{start} := {' else '.join(chain + [f'{{ {other}i32 }}'])}" if chain else f"{start} := {other}i32")
+        self.emit(f"{label}: for _ in 0..1 {{")
+        self.depth += 1
+        self.exits.append(["switch", label])
+        for i, (_, _, stmts, _) in enumerate(arms):
+            if i == len(arms) - 1:
+                stmts = _without_last_break(stmts)
+            if stmts:
+                self.emit(f"if {start} <= {i}i32 {{")
+                self.block(CBlock(stmts=stmts))
+                self.emit("}")
+        self.exits.pop()
+        self.depth -= 1
+        self.emit("}")
+
+    def leave(self, st: CStmt) -> str:
+        """ZC for a C `break` or `continue` where it stands."""
+        if isinstance(st, CBreak):
+            kind, label = self.exits[-1]
+            return f"stop {label}" if kind == "switch" else "stop"
+        inside_switch = False
+        for exit_ in reversed(self.exits):
+            if exit_[0] == "loop":
+                if not inside_switch:
+                    return "next"
+                exit_[1] = exit_[1] or self.tr.fresh("_loop")
+                return f"next {exit_[1]}"
+            inside_switch = True
+        raise ZC64Error(f"`continue` outside a loop in `{self.fn.name}`")
 
     def stmt(self, st: CStmt) -> None:
         if isinstance(st, CEmptyStmt):
@@ -1129,10 +1296,10 @@ class _Fn:
                 v = self.value(st.value, self.ret)
                 self.flush()
                 self.emit(f"return {v}")
-        elif isinstance(st, CBreak):
-            self.emit("stop")
-        elif isinstance(st, CContinue):
-            self.emit("next")
+        elif isinstance(st, (CBreak, CContinue)):
+            self.emit(self.leave(st))
+        elif isinstance(st, CSwitch):
+            self.switch(st)
         elif isinstance(st, CIf):
             self.if_chain(st, "if")
         elif isinstance(st, CAsmStmt):
@@ -1272,8 +1439,8 @@ class _Fn:
         opening = len(self.out)
         self.emit("raw {")
         self.block(fn.body)
-        if ret and _ends_in_endless_loop(fn.body):
-            # ZC wants a value here; C only leaves that loop by returning from it.
+        if ret and (_ends_in_endless_loop(fn.body) or _ends_in_open_switch(fn.body)):
+            # ZC wants a value here; C only gets past that loop or switch by returning.
             self.depth += 1
             self.emit(f"return {self.cast('0', INT, self.ret, 0)}")
             self.depth -= 1
