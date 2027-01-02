@@ -24356,6 +24356,11 @@ class _C11Codegen:
                     self._direct_cols[(stmt.var, col)] = ptr
             self._col_bounded_idx |= bounded
             sums = self._testable_sums(stmt, fe, plan, stores) if plan is not None else []
+            # `+=` and `-=` a chunk at a time in one pass is the faster of the two where it applies.
+            if sums and start is None and not self._block_cols_used(stmt, fe):
+                chunks = self._row_chunks(stmt, sinfo)
+                if chunks is not None and chunks.shifts:
+                    sums = []
             if sums:
                 self._emit_by_packets(stmt, fe, tbl_tmp, sums, start, entry)
             else:
