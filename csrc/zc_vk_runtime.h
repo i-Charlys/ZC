@@ -288,8 +288,19 @@ static inline long zc_vk_env(const char *name, long otherwise) {
     return v < 0 ? 0 : v;
 }
 
+/* ZC_VK_TRACE=1 prints as it goes. =late holds the lines until the program
+ * ends: a reader at the other end of a pipe takes a core at each line, which
+ * changes what is being watched. */
 static inline int zc_vk_trace(void) {
     const char *e = getenv("ZC_VK_TRACE");
+    if (e != NULL && e[0] == 'l') {
+        static char held[1 << 20];
+        static int set;
+        if (__atomic_exchange_n(&set, 1, __ATOMIC_ACQ_REL) == 0) {
+            (void)setvbuf(stderr, held, _IOFBF, sizeof(held));
+        }
+        return 1;
+    }
     return e != NULL && e[0] == '1';
 }
 
@@ -1679,11 +1690,13 @@ static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi, int han
     zc_vk_rows_open(&rows, lo, hi, l->fn, l->ctx, zc_vk_cost(l->k));
     ZcVkColdStart cold = {l, lo, hi, hi, hand_over};
     const uint32_t nthreads = hi - lo > rows.bite ? zc_vk_threads() : 1u;
-    const char *team = getenv("ZC_VK_TEAM"); /* kept: start no thread while the driver starts */
-    if (team != NULL && team[0] == 'k') {
-        zc_vk_team_kept(&rows, nthreads, zc_vk_cold_lead, &cold);
-    } else {
+    /* Kept threads: starting new ones while the driver starts made calls on an
+     * i7-12700K take up to 31 ms, against 13. */
+    const char *team = getenv("ZC_VK_TEAM");
+    if (team != NULL && team[0] == 'n') {
         zc_vk_team(&rows, nthreads, zc_vk_cold_lead, &cold);
+    } else {
+        zc_vk_team_kept(&rows, nthreads, zc_vk_cold_lead, &cold);
     }
     if (zc_vk_trace()) {
         fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)cold.first,
