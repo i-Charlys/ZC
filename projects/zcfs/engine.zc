@@ -58,7 +58,7 @@ const MIN_BLOCK := 16384u64
 const MAX_BLOCK := 262144u64
 const LINE_LIMIT := 33554432u64 // 32 MiB
 const OUT_LIMIT := 67637248u64 // 2 * LINE_LIMIT + 4096 and some
-const EARLY := 33554432u64
+const EARLY := 8388608u64
 const WORKERS := 4u64
 const PRINT_P := 2305843009213693951u64
 
@@ -765,9 +765,9 @@ fn apply(m: u8[], rule: u64, n: u64) -> u64 {
     size
 }
 
-// Compute the answer for block `b` of input `i` and keep it. False when the input
-// no longer holds the bytes the block was named after.
-fn compute(m: u8[], rule: u64, i: u64, b: u64) -> bool {
+// Bring block `b` of input `i` to IO. False when the input no longer holds the
+// bytes the block was named after.
+fn block_text(m: u8[], i: u64, b: u64) -> bool {
     a := input_at(i)
     block := BLOCKS + i * BLOCKS_STRIDE + b * 64u64
     off := g64(m, block)
@@ -780,8 +780,14 @@ fn compute(m: u8[], rule: u64, i: u64, b: u64) -> bool {
     _ := close(fd)
     check: u8[32] := [..0]
     _ := SHA256(as_ptr(m[IO..IO + n]), n, as_ptr(check))
-    if got != n or memcmp(as_ptr(check), as_ptr(m[block + 16u64..block + 48u64]), 32u64) != 0 => return false
-    keep(m, rule, block + 16u64, apply(m, rule, n))
+    got == n and memcmp(as_ptr(check), as_ptr(m[block + 16u64..block + 48u64]), 32u64) == 0
+}
+
+// Compute the answer of one rule for a block and keep it.
+fn compute(m: u8[], rule: u64, i: u64, b: u64) -> bool {
+    if not block_text(m, i, b) => return false
+    block := BLOCKS + i * BLOCKS_STRIDE + b * 64u64
+    keep(m, rule, block + 16u64, apply(m, rule, g64(m, block + 8u64)))
 }
 
 // Put OUT[0..size] in the cache under `rule` and the hash at `hash_at`: written
@@ -928,10 +934,27 @@ fn reap(m: u8[], keep: u64) {
     }
 }
 
+// Every rule of `worth` on every new block. A block is read and hashed once for
+// all of them.
+fn work_ahead(m: u8[], i: u64, from: u64, count: u64, worth: u64) {
+    for b in from..count {
+        block := BLOCKS + i * BLOCKS_STRIDE + b * 64u64
+        there := false
+        for rule in 0u64..col_rule() + 1u64 {
+            if (worth & (1u64 << rule)) == 0u64 or cached_size(m, rule, i, b) != NONE => next
+            if not there {
+                if not block_text(m, i, b) => stop
+                there = true
+            }
+            _ := keep(m, rule, block + 16u64, apply(m, rule, g64(m, block + 8u64)))
+        }
+    }
+}
+
 // Do the rules' work on what has arrived, before anyone asks. The first new
 // block is answered here, to learn how much the rule keeps; the rest in a
 // process of its own, while the writing goes on.
-fn ahead(m: u8[], i: u64) {
+fn ahead(m: u8[], i: u64, last: bool) {
     if refresh(m, i) != 0u32 => return
     a := input_at(i)
     from := g64(m, a + I_FRESH)
@@ -957,15 +980,16 @@ fn ahead(m: u8[], i: u64) {
     reap(m, WORKERS - 1u64)
     pid := fork()
     if pid == 0 {
-        for rule in 0u64..col_rule() + 1u64 {
-            if (worth & (1u64 << rule)) == 0u64 => next
-            for b in from..count {
-                if cached_size(m, rule, i, b) == NONE {
-                    _ := compute(m, rule, i, b)
-                }
-            }
-        }
-        if g64(m, a + I_JSON) != 0u64 => prepare_groups(m, i)
+        work_ahead(m, i, from, count, worth)
+        // The walk reads every block of the file. So only when these ones call for
+        // it, and while writing goes on only once in 32 MiB. The last one then stops
+        // in mid-line and will be cut again.
+        // shortcut: still quadratic when records cross blocks; keep the walk's state
+        // if files of many GiB of those matter
+        base := BLOCKS + i * BLOCKS_STRIDE
+        due := last or g64(m, base + from * 64u64) / (4u64 * EARLY) != g64(m, base + (count - 1u64) * 64u64) / (4u64 * EARLY)
+        whole := if last { count } else { count - 1u64 }
+        if due and g64(m, a + I_JSON) != 0u64 and crosses(m, i, from, whole) => prepare_groups(m, i)
         _exit(0)
     }
     if pid > 0 => a64(m, G + G_LIVE, 1u64)
@@ -1723,6 +1747,15 @@ fn group_end(m: u8[], i: u64, b: u64, walk: u64) -> u64 {
     }
     s64(m, walk + 8u64, depth)
     last
+}
+
+// Whether a record opens, closes or runs through one of the blocks from..count.
+fn crosses(m: u8[], i: u64, from: u64, count: u64) -> bool {
+    for b in from..count {
+        if not load_block(m, i, b) => return true
+        if g64(m, OUT + 8u64) != 0u64 or (read_u32_le(m, OUT + 4u64) & 1u32) == 0u32 => return true
+    }
+    false
 }
 
 // Make the columns of the groups too, so that a question does not have to.
@@ -2624,14 +2657,14 @@ fn serve(m: u8[], fuse: i32, n: u64) {
         lo := g64(m, a + I_DIRTY_LO)
         seen := if g64(m, a + I_KNOWN) == 1u64 { g64(m, a + I_SIZE) } else { 0u64 }
         reply(m, fuse, unique, 0u32, 8u64)
-        if lo >= seen and g64(m, a + I_DIRTY_HI) >= lo + EARLY => ahead(m, i)
+        if lo >= seen and g64(m, a + I_DIRTY_HI) >= lo + EARLY => ahead(m, i, false)
     } else if op == 18u32 { // RELEASE
         if is_input {
             _ := close(i32(g64(m, body)))
         }
         reply(m, fuse, unique, 0u32, 0u64)
         // written: get the answers ready
-        if is_input and g64(m, input_at(i) + I_DIRTY_LO) != NONE => ahead(m, i)
+        if is_input and g64(m, input_at(i) + I_DIRTY_LO) != NONE => ahead(m, i, true)
     } else if op == 27u32 { // OPENDIR
         zero(m, out, 16u64)
         reply(m, fuse, unique, 0u32, 16u64)

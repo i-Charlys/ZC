@@ -109,24 +109,28 @@ in memory, one run each:
 |---|---:|---:|
 | full pass in C, one thread | 500 ms | 1 GiB |
 | full pass in ZC, one thread | 880 ms | 1 GiB |
-| first question, asked right after the copy | 350 ms | 0 |
+| first question, asked right after the copy | 270 ms | 0 |
 | first question, columns already made | 170 ms | 0 |
 | the same question again | under 1 ms | 0 |
 | after one digit changed, or a line appended | 260 to 300 ms | 0 |
 | `rows:id=…`, one record | 170 ms | 20 KB |
 
-The price is paid while writing: 3.0 to 3.9 s through the mount against 0.25 to
+The price is paid while writing: 3.5 to 3.7 s through the mount against 0.25 to
 0.6 s for a plain copy, and 400 MB of columns for this file. The columns are made
-32 MiB at a time (8 MiB took 3.3 to 5.1 s); a question asked the instant the copy
-ends waits 0.6 s for the last of them instead of 0.35 s. Of the write time, about
-0.8 s is FUSE itself and 2.5 s cutting, hashing and marking in the daemon's one
-thread. The bytes are still
-read once, from memory, by the process that makes the columns. A file that
+8 MiB at a time, by a process that reads each block once for all the rules, and a
+question asked the instant the copy ends waits for the last of them only. Of the
+write time, about 0.8 s is FUSE itself. The rest is the daemon's one thread and
+the processes making columns sharing the four cores: a copy with no fingerprints
+and no marks at all took as long, so they were not spread over more threads. The
+bytes are still read once, from memory, by the process that makes the columns. A file that
 arrives behind the mount's back is read when first asked. `./check_json.py`
 compares every answer with a full pass while it changes the files.
 
 ## Limits
 
+- JSON whose records run across blocks for more than 32 MiB is refused ("File too
+  large"). Indented JSON made of the same few lines over and over can be cut so
+  that every block ends inside a record, and then a file over 32 MiB is refused.
 - A file changed in the store, not through the mount, is computed in full at the
   first `stat` or read of a view: `stat` needs the size.
 - Those rules run on everything written, read or not.
