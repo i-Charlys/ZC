@@ -17,8 +17,8 @@
 
 csource "zc_flow.c"
 
-pub const FLOW_CHANGED: i32 := -116i32   // -ESTALE: modified or replaced while read
-pub const FLOW_SHORTER: i32 := -61i32    // -ENODATA: shorter than when opened
+pub const FLOW_CHANGED: i32 := -116i32 // -ESTALE: modified or replaced while read
+pub const FLOW_SHORTER: i32 := -61i32 // -ENODATA: shorter than when opened
 
 pub opaque Flow
 

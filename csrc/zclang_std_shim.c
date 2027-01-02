@@ -147,6 +147,7 @@ int64_t zc_std_mmap_write(void *h, uint64_t offset, const uint8_t *src, int64_t 
 int32_t zc_std_mmap_sync(void *h);
 void zc_std_mmap_close(void *h);
 const uint8_t *zc_std_mmap_static(const uint8_t *path, int64_t path_len, int64_t *out_len, int32_t *out_err);
+int64_t zc_std_read_file_into(const uint8_t *path, int64_t path_len, uint8_t *dst, int64_t cap);
 void *zc_std_vvec_open(uint64_t reserve_bytes, uint64_t commit_gran, int32_t *out_err);
 bool zc_std_vvec_is_valid(void *h);
 int32_t zc_std_vvec_push_u64(void *h, uint64_t v);
@@ -2177,6 +2178,62 @@ static void zc_mmap_release_slot(int idx) {
     if (do_close) {
         (void)zc_mmap_close(&to_close);
     }
+}
+
+/* The whole of a regular, non-empty file into `dst`: its length, or -errno (-ERANGE when it
+ * does not fit). read() rather than a mapping: for small files the mapping costs more. */
+int64_t zc_std_read_file_into(const uint8_t *path, int64_t path_len, uint8_t *dst, int64_t cap) {
+    char path_buf[1024];
+    int32_t rc = zc_std_copy_cpath(path, path_len, path_buf);
+    if (rc != 0) {
+        return rc;
+    }
+#ifdef _WIN32
+    ZcMappedFile mf;
+    rc = (int32_t)zc_mmap_open_ro(&mf, path_buf);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t len = (int64_t)mf.len <= cap ? (int64_t)mf.len : -ERANGE;
+    if (len > 0) {
+        memcpy(dst, mf.base, (size_t)len);
+    }
+    (void)zc_mmap_close(&mf);
+    return len;
+#else
+    int fd;
+    do {
+        fd = open(path_buf, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return zc_dp_neg_errno(ENOENT);
+    }
+    struct stat st;
+    int64_t got = 0;
+    if (fstat(fd, &st) != 0) {
+        got = zc_dp_neg_errno(EIO);
+    } else if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        got = -EINVAL;
+    } else if ((int64_t)st.st_size > cap) {
+        got = -ERANGE;
+    } else {
+        while (got < (int64_t)st.st_size) {
+            ssize_t n = read(fd, dst + got, (size_t)((int64_t)st.st_size - got));
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n < 0) {
+                got = zc_dp_neg_errno(EIO);
+            }
+            if (n <= 0) {
+                break; /* shrunk since fstat: what is there */
+            }
+            got += n;
+        }
+    }
+    (void)close(fd);
+    return got;
+#endif
 }
 
 /* Maps `path` read-only until the process ends, so a view of it never dangles. */

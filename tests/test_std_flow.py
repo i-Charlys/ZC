@@ -11,7 +11,8 @@ import tempfile
 ROOT = pathlib.Path(__file__).resolve().parents[1]
 ZC_BIN = [sys.executable, str(ROOT / "bin" / "zc")]
 
-PROGRAM = r"""import "std/flow"
+PROGRAM = r"""import "std/bytes"
+import "std/flow"
 import "std/fs"
 import "std/io"
 import "std/span"
@@ -34,6 +35,13 @@ fn sweep(path: cstr, room: u64, out: u64[], victim: const u8[], spoil: const u8[
                     out[2] = out[2] *% 1099511628211u64 +% u64(buf[i])
                     out[3] += u64(buf[i])
                 }
+                at := 0
+                while at < n {
+                    found := bytes_search(buf[at..n], b"aiguille")
+                    if found < 0 => stop
+                    out[4] += 1u64
+                    at += found + 8
+                }
             },
             Err(e) => {
                 err = e
@@ -49,7 +57,7 @@ fn sweep(path: cstr, room: u64, out: u64[], victim: const u8[], spoil: const u8[
 
 #[caps(fs, ffi, stdout, env)]
 fn main() -> i32 {
-    out := [0u64; 4]
+    out := [0u64; 5]
     code := match sweep(PATH, ROOM, out, VICTIM, SPOIL) {
         Ok(_) => 0i32,
         Err(e) => e,
@@ -59,6 +67,7 @@ fn main() -> i32 {
     print_i64(c"hash", i64(out[2] >> 1u64))
     print_i64(c"code", i64(code))
     print_i64(c"added", i64(out[3]))
+    print_i64(c"words", i64(out[4]))
     0
 }
 """
@@ -104,6 +113,16 @@ def test_std_flow() -> None:
         for room in (65536, 3 << 20):
             got = build(d, "one", room)
             assert tuple(map(int, got[:3])) == expected(data) and got[3] == "0", (room, got)
+
+        # a word laid across every place a buffer could end: lines are never cut, so all are found
+        text = bytearray(b"abcdefghij klmnopqrstuvwxyz aiguill aiguill\n" * 200_000)
+        edges = [65536, 1 << 20, 2 << 20, 3 << 20, 4 << 20]
+        for edge in edges:
+            text[edge - 4:edge + 4] = b"aiguille"
+        (d / "cut").write_bytes(text)
+        for room in (65536, 3 << 20):
+            got = build(d, "cut", room)
+            assert (got[3], int(got[5])) == ("0", len(edges)), (room, got)
 
         # a folder: name order, small and large files, a newline added where one is missing
         (d / "many").mkdir()

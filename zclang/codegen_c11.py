@@ -88,6 +88,7 @@ from zclang.block_columns import MAX_LOOP_COLS, choose as choose_block_columns, 
 from zclang.block_loops import Accumulate, Shortcut, shortcut as block_shortcut
 from zclang.column_plan import plan_loop as plan_columns, sole_writer_is_setter, takes_diffs
 from zclang.errors import SourceSpan, ZcError
+from zclang.skip_loops import Skip, match_skip
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
     FbipArmDecision,
@@ -1022,6 +1023,7 @@ class _C11Codegen:
         self._hoisted_arrays: Dict[str, _HoistedArrayInfo] = {}
         self._hoisted_soa_fields: Dict[Tuple[str, str], _HoistedArrayInfo] = {}
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
+        self._skip_ifs: Dict[int, Tuple[str, Skip, str]] = {}  # `if` of a loop that jumps to one byte
         self._dynamic_hoist_depth: int = 0
         self._bounded_counter_steps: Set[int] = set()
         self._fn_borrowed_names: Set[str] = set()
@@ -12671,6 +12673,10 @@ class _C11Codegen:
         self._emit_line(f"{idx_c_ty} {start_tmp} = {s_val};")
         self._emit_line(f"{idx_c_ty} {end_tmp} = {e_val};")
 
+        skip = match_skip(stmt) if eff_idx_ty == I64_TY else None
+        if skip is not None:
+            self._skip_ifs[id(skip.branch)] = (stmt.var, skip, end_tmp)
+
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
 
@@ -16510,9 +16516,45 @@ class _C11Codegen:
             self._record_var_mutation(h_soa.var_c_name)
         return True
 
+    def _emit_skip_to_byte(self, var: str, skip: Skip, end_tmp: str) -> None:
+        """Moves the loop variable to the next iteration where `s[k] == X` can hold
+        (see `zclang.skip_loops`). Nothing in between has any effect."""
+        k = self._lookup_var(var)
+        data = self._lookup_var(skip.slice_name)
+        if (
+            k is None
+            or data is None
+            or data.is_pointer_param
+            or not isinstance(data.ty, SliceTy)  # shortcut: slices only, fixed arrays when a program needs them
+            or data.ty.elem != U8_TY
+            or self.tc.type_of(skip.value) != U8_TY
+        ):
+            return
+        lim = self._fresh_tmp("lim")
+        hit = self._fresh_tmp("hit")
+        self._emit_line(f"int64_t {lim} = (int64_t){data.c_name}.len < {end_tmp} ? (int64_t){data.c_name}.len : {end_tmp};")
+        self._emit_line(f"if ({k.c_name} >= 0 && {k.c_name} < {lim}) {{")
+        self._indent += 1
+        saved = self._guard_state.copy()
+        value = self._emit_expr(skip.value)
+        self._guard_state = saved  # what this read checked holds only inside the block
+        self._emit_line(
+            f"const uint8_t *{hit} = (const uint8_t *)memchr({data.c_name}.data + {k.c_name}, "
+            f"{value}, (size_t)({lim} - {k.c_name}));"
+        )
+        # not found: the last iteration runs and finds nothing, or `s[len]` panics as written
+        self._emit_line(
+            f"{k.c_name} = {hit} ? (int64_t)({hit} - (const uint8_t *){data.c_name}.data) "
+            f": {lim} - ({lim} == {end_tmp});"
+        )
+        self._indent -= 1
+        self._emit_line("}")
+
     def _emit_if_expr(
         self, expr: IfExpr, *, fbip_reuse: Optional[Tuple[str, str]] = None
     ) -> str:
+        if id(expr) in self._skip_ifs:
+            self._emit_skip_to_byte(*self._skip_ifs[id(expr)])
         ty = self.tc.type_of(expr)
         is_unit = is_unit_or_void(ty)
         if is_unit and self._try_emit_branchless_soa_if(expr):
