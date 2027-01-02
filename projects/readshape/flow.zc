@@ -1,5 +1,5 @@
-// The sum of "v" over the folder "data", read by std/flow: by name, or ("any") in the
-// order the disk holds the files. The time counts everything from the opening.
+// The sum of "v" over the folder "data", read by std/flow: by name, or ("any") by
+// inode number. The time counts everything from the opening.
 import "std/env"
 import "std/flow"
 import "std/io"

@@ -1,10 +1,11 @@
 // std/flow.zc — a file or a folder read with several requests in flight (Linux).
 //
 //   f := flow_open(path)?        a file, or the files of a folder, in name order
-//   f := flow_open_any(path)?    the files of a folder, whole, in whatever order is quickest:
-//                                only for a result that does not depend on which comes first
+//   f := flow_open_any(path)?    the files of a folder, whole, by inode number, often the order
+//                                the disk holds them: only for a result that does not depend
+//                                on which comes first
 //   n := flow_read(f, buf)?      the next whole lines, as many as `buf` holds; 0 at the end
-//   flow_requests(f)             requests in flight now (measured, 1 to 64)
+//   flow_requests(f)             requests in flight now (set by what is read: 32 for a folder, fewer for one file)
 //   flow_close(f)
 //
 // The bytes come in the order a single read() pass gives them, so a loop need not prove

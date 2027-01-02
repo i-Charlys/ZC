@@ -2,7 +2,6 @@
 gives, and a file that fails, shrinks or changes under it is an error, never data."""
 from __future__ import annotations
 
-import os
 import pathlib
 import random
 import subprocess
@@ -124,8 +123,7 @@ def test_std_flow() -> None:
         got = build(d, "many", 1 << 20)
         assert tuple(map(int, got[:3])) == expected(b"".join(want)) and got[3] == "0", got
 
-        # in the order the disk holds them: other order, same files, same lines
-        os.sync()  # a file not yet on the disk has no place
+        # by inode number: maybe another order, the same files, the same lines
         got = build(d, "many", 1 << 20, opening="flow_open_any")
         joined = b"".join(want)
         assert (int(got[0]), int(got[1]), got[3], int(got[4])) == (len(joined), joined.count(b"\n"), "0", sum(joined)), got
@@ -133,10 +131,9 @@ def test_std_flow() -> None:
         # changed and shortened while being read: an error. The files are larger than the
         # 128 MiB read ahead, so their end has not been read when they are spoilt.
         big = b"y" * 999 + b"\n"
-        for spoil, codes in (("new", {"-116", "-61"}),):
-            (d / "big").write_bytes(big * 200_000)
-            got = build(d, "big", 65536, "big", spoil)
-            assert got[3] in codes, got
+        (d / "big").write_bytes(big * 200_000)
+        got = build(d, "big", 65536, "big", "new")
+        assert got[3] in {"-116", "-61"}, got
         (d / "more").mkdir()
         for i in range(200):
             (d / "more" / f"f{i:03d}").write_bytes(big * 1000)

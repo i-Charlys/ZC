@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """flow.py [DIR]: 32 768 small files (1 GiB) made in a shuffled order under DIR (default:
-here), read by std/flow by name and by place on the disk, 7 times each, nothing of them
+here), read by std/flow by name and by inode number, 7 times each, nothing of them
 in memory. Linux. Writes only in a folder of its own, removed at the end; no sudo."""
 import os, random, shutil, statistics, subprocess, sys, tempfile
 
@@ -36,6 +36,6 @@ try:
             answers.add((out[3], out[5]))
     assert len(answers) == 1, answers
     for how, t in times.items():
-        print(f"{'by name' if how == 'name' else 'by place':9s} median {statistics.median(t)} ms ({min(t)}-{max(t)})")
+        print(f"{'by name' if how == 'name' else 'by inode':9s} median {statistics.median(t)} ms ({min(t)}-{max(t)})")
 finally:
     shutil.rmtree(work, ignore_errors=True)

@@ -53,8 +53,8 @@ virtual disk; not yet tried with this option on a real NVMe or a hard disk.
 ## From a ZC program: `std/flow`
 
 Same machine, same computation (`kernel.zc`), nothing of the file in memory,
-median of 7 runs. "ordinary" is a plain `for` over what is handed out; "spread"
-has a `par reduce` inside it.
+median of 7 runs, before the number of requests was fixed (see below). "ordinary"
+is a plain `for` over what is handed out; "spread" has a `par reduce` inside it.
 
 | | 2 GiB file | 32 800 files, 1 GiB |
 |---|---:|---:|
@@ -64,21 +64,34 @@ has a `par reduce` inside it.
 | `flow_read`, spread | 631 ms | 627 ms |
 | best of the C benchmark above (around memory) | 506 ms | 370 ms |
 
-The C figures are not reached. The bytes are copied once more into the
-program's buffer, and that copy and the computation follow each other on one
-thread. With the file already in memory `par reduce` over `bytes_map` (275 ms)
+The C figures are not reached. The C benchmark computes in the thread that read
+each piece; `std/flow` hands the bytes to the program's thread. With the file already in memory `par reduce` over `bytes_map` (275 ms)
 stays well ahead of `std/flow` (733 ms).
 
-### Many small files, by their place on the disk: `flow_open_any`
+### Many small files, by inode number: `flow_open_any`
 
 For a result that does not depend on which file comes first (a sum, a count),
-`flow_open_any` reads a folder's files in the order the disk holds them. It asks
-FIEMAP once per file, on ext4 and XFS only; elsewhere the positions are not places
-and name order stays. Each file is still checked at each read, so a file moved or
-changed meanwhile cannot give a wrong sum; at worst the order is no longer the best.
+`flow_open_any` hands out a folder's files by inode number, which the listing
+already gave. Files made in a shuffled order of their names, on XFS (an image in a
+file): taken by name, the next file is further on the disk half the time, 400 MB
+away on average; taken by inode, 99 % of the time, 7 MB away. On ext4: 50 % and
+45 GB by name, 77 % and 540 MB by inode.
 
-`./flow.py` (32 768 files, 1 GiB, written in a shuffled order, 7 runs) on a virtual
-ext4 disk: 644 ms by name, 640 ms by place. No gain there. Asking the positions cost
-57 ms (the times include it; the files' inodes were already in memory). On a real
-XFS SSD the C benchmark gained from this order (358 ms against 433 at 32 requests);
-`flow.py` has not been run there yet.
+On the virtual disk used here it changes nothing (`./flow.py`, 32 768 files,
+1 GiB: 581 ms by inode, 589 ms by name). Asking FIEMAP for each file's real place,
+tried first, cost 45 to 57 ms at the opening and won less than that. If a real disk
+shows nothing either, this function should go.
+
+### How many requests at once
+
+The number was searched for while reading, doubling and halving, and ended anywhere
+from 2 to 64 from one run to the next. Fixed, on 32 800 small files: 4 requests
+842 ms, 16 582 ms, 32 563 ms, 64 766 ms; on one 2 GiB file read from the disk: 4
+656 ms, 8 692 ms, 16 767 ms, 32 881 ms. Now: 32 for a folder, 8 for one file from
+the disk, 4 for one already in memory, halved only if the bytes come much slower
+twice in a row. Before and after, medians of 9: small files 671 to 589 ms, the big
+file 766 to 709 ms.
+
+Handing the program the lines where they were read, without the copy into its own
+buffer, was tried and removed: 538 ms against 537. The bytes have to go from the
+core that read them to the core that computes, copied or not.

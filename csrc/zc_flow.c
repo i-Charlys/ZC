@@ -2,17 +2,15 @@
  * zc_flow.c — a file or a folder read with several requests in flight, handed over in
  * order, whole lines at a time, behind std/flow. Zero heap.
  *
- * Reader threads fill a ring of slots ahead of the program; the program takes the bytes
- * in the order they have in the file (names in order for a folder), so any loop gives the
- * answer a single read() pass would give. How many readers work is measured on the way:
- * more while it makes the bytes come faster, fewer when it does not (a hard disk).
+ * Reader threads open, read and close ahead of the program, into a ring of slots; the
+ * program takes the bytes in the order they have in the file (names in order for a
+ * folder), so any loop gives the answer a single read() pass would give.
  * A file that is not, at each read, the one that was opened (inode, size, mtime, ctime)
  * is an error, never data.
  *
  * A program that does not care which file comes first may ask for the files of a folder
- * in the order the disk holds them (ext4 and XFS; elsewhere the positions the system
- * gives are not places, and name order stays). The order is a guess made once at open:
- * what is read and checked does not depend on it.
+ * by inode number: often the order they were made in, and so the order the disk holds
+ * them, at no cost to find out. What is read and checked does not depend on it.
  *
  * shortcut: Linux only (getdents64). Add macOS when something needs it.
  */
@@ -24,22 +22,20 @@
 #endif
 #include <errno.h>
 #include <fcntl.h>
-#include <linux/fiemap.h>
-#include <linux/fs.h>
 #include <pthread.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/ioctl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <sys/syscall.h>
-#include <sys/vfs.h>
 #include <time.h>
 #include <unistd.h>
 
-#define SLOTS 64u                /* also the most readers */
+#define SLOTS 64u                /* how far ahead */
+#define READERS 32u              /* at once, for a folder: small files are mostly waiting */
+#define PIECES 8u                /* at once, for one file from the disk: each is 2 MiB */
 #define SLOT (2u << 20)          /* bytes one reader brings at a time */
 #define PAGE 4096u
 #define STRIDE (SLOT + PAGE)     /* a slot: room for the added newlines, and aligned */
@@ -52,7 +48,6 @@
 typedef struct {
     uint64_t ino, size, msec, mnsec, csec, cnsec;
     uint32_t name;
-    uint64_t place; /* where its first block is, for a folder read in disk order */
 } File;
 
 typedef struct {
@@ -82,8 +77,8 @@ typedef struct {
     uint32_t pos, carried;
     /* how many readers pay off */
     uint64_t window_bytes, window_units;
-    double window_start, waited, rate;
-    int step;
+    double window_start, waited, best;
+    uint32_t losses;
     size_t map;
 } Flow;
 
@@ -195,21 +190,24 @@ static void staff(Flow *w) { /* with the lock held */
     pthread_cond_broadcast(&w->room);
 }
 
-/* Every few units: if the program had to wait, go on changing the number of readers the
- * way that made bytes come faster, else turn back. A program that is the slow side leaves
- * it alone. */
+/* Every few units in which the program had to wait: if the bytes came much slower than
+ * they have, twice in a row, work with half the readers. Nothing less than that moves
+ * it; a program that is the slow side leaves it alone.
+ * shortcut: never goes back up, and not tried on a hard disk. */
 static void measure(Flow *w) {
     if (++w->window_units < 2 * w->target + 8)
         return;
     double now = seconds(), span = now - w->window_start;
     if (w->waited > span / 5) {
         double rate = w->window_bytes / (span + 1e-9);
-        if (rate < w->rate * 1.05)
-            w->step = -w->step;
-        w->rate = rate;
-        uint32_t t = w->step > 0 ? w->target * 2 : w->target / 2;
-        w->target = t < 1 ? 1 : t > SLOTS ? SLOTS : t;
-        staff(w);
+        w->losses = rate < w->best * 0.6 ? w->losses + 1 : 0;
+        if (rate > w->best)
+            w->best = rate;
+        if (w->losses >= 2 && w->target > 4) {
+            w->target /= 2;
+            w->losses = 0;
+            w->best = rate;
+        }
     }
     w->window_units = 0;
     w->window_bytes = 0;
@@ -228,7 +226,7 @@ static int32_t add_file(Flow *w, const char *name, const struct stat *s) {
     memcpy(w->names + w->names_len, name, n);
     w->files[w->nfiles++] = (File){(uint64_t)s->st_ino, (uint64_t)s->st_size, (uint64_t)s->st_mtim.tv_sec,
                                    (uint64_t)s->st_mtim.tv_nsec, (uint64_t)s->st_ctim.tv_sec,
-                                   (uint64_t)s->st_ctim.tv_nsec, w->names_len, UINT64_MAX};
+                                   (uint64_t)s->st_ctim.tv_nsec, w->names_len};
     w->names_len += (uint32_t)n;
     return 0;
 }
@@ -296,35 +294,11 @@ static bool absent(const char *path, uint64_t size) {
     return seen && there < seen / 2;
 }
 
-static int by_place(const void *a, const void *b, void *names) {
+static int by_inode(const void *a, const void *b, void *names) {
     const File *x = a, *y = b;
-    if (x->place != y->place)
-        return x->place < y->place ? -1 : 1;
+    if (x->ino != y->ino)
+        return x->ino < y->ino ? -1 : 1;
     return by_name(a, b, names);
-}
-
-/* Files whose place the system does not say (empty, not yet on the disk) go last. */
-static void sort_by_place(Flow *w) {
-    struct statfs fs;
-    if (fstatfs(w->dir, &fs) || ((unsigned long)fs.f_type != 0xEF53ul /* ext4 */ && (unsigned long)fs.f_type != 0x58465342ul /* XFS */))
-        return;
-    for (uint32_t i = 0; i < w->nfiles; i++) {
-        union {
-            struct fiemap map;
-            char room[sizeof(struct fiemap) + sizeof(struct fiemap_extent)];
-        } u;
-        int fd = openat(w->dir, w->names + w->files[i].name, O_RDONLY | O_CLOEXEC);
-        if (fd < 0)
-            continue; /* the read will say why */
-        memset(&u, 0, sizeof u);
-        u.map.fm_length = ~(uint64_t)0;
-        u.map.fm_extent_count = 1;
-        if (!ioctl(fd, FS_IOC_FIEMAP, &u.map) && u.map.fm_mapped_extents &&
-            !(u.map.fm_extents[0].fe_flags & (FIEMAP_EXTENT_UNKNOWN | FIEMAP_EXTENT_DELALLOC | FIEMAP_EXTENT_DATA_INLINE)))
-            w->files[i].place = u.map.fm_extents[0].fe_physical;
-        close(fd);
-    }
-    qsort_r(w->files, w->nfiles, sizeof *w->files, by_place, w->names);
 }
 
 static void plan(Flow *w) {
@@ -402,7 +376,7 @@ Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err) {
         w->dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
         rc = w->dir < 0 ? -errno : list(w);
         if (!rc && any_order)
-            sort_by_place(w);
+            qsort_r(w->files, w->nfiles, sizeof *w->files, by_inode, w->names);
     } else {
         rc = add_file(w, path, &s);
     }
@@ -423,8 +397,7 @@ Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err) {
     }
     plan(w);
     w->direct = !w->folder && s.st_size > (off_t)(8 * SLOT) && absent(path, (uint64_t)s.st_size);
-    w->target = w->direct ? 16 : 4;
-    w->step = 1;
+    w->target = w->folder ? READERS : w->direct ? PIECES : 4;
     w->window_start = seconds();
     pthread_mutex_lock(&w->lock);
     staff(w);
