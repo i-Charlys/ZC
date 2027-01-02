@@ -821,11 +821,14 @@ class _Fn:
                 ty = replace(pointer_to(var.ty), const=not var.mutable)
                 return (f"({s} as {ty.zc()})" if var.ty.is_address else s), ty, None
         if isinstance(e, CMember):
-            ptr, field_ty, count = self.field_ptr(e)
+            ptr, field_ty, count, const = self.field_ptr(e)
+            pt = pointer_to(field_ty)
             if field_ty.is_address:
-                # The field is stored as u64: say what it points at.
-                return f"({ptr} as {pointer_to(field_ty).zc()})", pointer_to(field_ty), None
-            return ptr, pointer_to(field_ty), None
+                # The field is stored as u64: say what it points at. ZC has no
+                # spelling for "only the outer pointer is const", so go through u64.
+                ptr = f"({ptr} as u64)" if const else ptr
+                return f"({ptr} as {pt.zc()})", pt, None
+            return ptr, replace(pt, const=const or pt.const), None
         if isinstance(e, CIndex):
             s, t = self.element(e.base, e.index)
             return s, t, None
@@ -871,7 +874,7 @@ class _Fn:
             s, pty = self.element(t.base, t.index)
             ptr = s
         elif isinstance(t, CMember):
-            ptr, field_ty, count = self.field_ptr(t)
+            ptr, field_ty, count, _ = self.field_ptr(t)
             if count is not None:
                 raise ZC64Error(f"assigning a whole array member is not supported (in `{self.fn.name}`)")
             if field_ty.is_address:
@@ -915,8 +918,8 @@ class _Fn:
               and self.scope[e.base.name].base == "struct" and not self.scope[e.base.name].ptr):
             s, t = f"as_ptr({_ident(e.base.name)})", Ty("struct", 1, False, self.scope[e.base.name].name)
         elif isinstance(e.base, CMember):
-            s, inner, _ = self.field_ptr(e.base)
-            t = Ty(inner.base, inner.ptr + 1, inner.const, inner.name)
+            s, inner, _, const = self.field_ptr(e.base)
+            t = Ty(inner.base, inner.ptr + 1, inner.const or const and not inner.ptr, inner.name)
         elif isinstance(e.base, CUnaryOp) and e.base.op == "*":
             s, t, _ = self.expr(e.base.operand)
         elif isinstance(e.base, CIndex):
@@ -927,8 +930,9 @@ class _Fn:
             raise ZC64Error(f"member access on something that is not a struct pointer in `{self.fn.name}`")
         return s, t.name, t.const
 
-    def field_ptr(self, e: CMember) -> Tuple[str, Ty, Optional[int]]:
-        """(ZC pointer to the member, its type, element count if it is an array)."""
+    def field_ptr(self, e: CMember) -> Tuple[str, Ty, Optional[int], bool]:
+        """(ZC pointer to the member, its type, element count if it is an array,
+        whether the struct it is in is const, and so that pointer too)."""
         base, struct_name, const = self.member_base(e)
         agg = self.tr.aggregate(struct_name)
         member = agg.members.get(e.field)
@@ -943,7 +947,7 @@ class _Fn:
         if not _PLAIN_NAME_RE.fullmatch(base):
             base = f"({base})"  # no temporary: the access may sit behind `&&` or `||`
         if e.field in agg.named:
-            return f"as_ptr({base}.{_ident(e.field)})", ty, count
+            return f"as_ptr({base}.{_ident(e.field)})", ty, count, const
         # Not spelled out in the declaration (array, aggregate, overlap): by offset.
         qual = "const " if const else ""
         if ty.base == "struct" and not ty.ptr:
@@ -954,14 +958,15 @@ class _Fn:
         bytes_ = f"({base} as {qual}*u8)"
         if member.offset:
             bytes_ = f"ptr_add({bytes_}, {member.offset}u64)"
-        return f"({bytes_} as {qual}*{core})", ty, count
+        return f"({bytes_} as {qual}*{core})", ty, count, const
 
     def member_value(self, e: CMember) -> Tuple[str, Ty, Optional[int]]:
-        ptr, ty, count = self.field_ptr(e)
+        ptr, ty, count, const = self.field_ptr(e)
         if count is not None:  # an array used as a value is a pointer to its first element
             if ty.is_address:
+                ptr = f"({ptr} as u64)" if const else ptr
                 return f"({ptr} as *{ty.zc()})", Ty(ty.base, ty.ptr + 1, ty.const, ty.name), None
-            return ptr, Ty(ty.base, 1, ty.const, ty.name), None
+            return ptr, Ty(ty.base, 1, const or ty.const, ty.name), None
         read = f"{'volatile' if ty.volatile and not ty.ptr else 'raw'}_read({ptr})"
         if ty.is_address:
             return f"({read} as {ty.zc()})", ty, None
@@ -1538,11 +1543,16 @@ class _Fn:
                 assigned.add(node.base.name)
             if isinstance(node, CAsmStmt):
                 assigned |= {e.name for _, _, e in node.outputs or () if isinstance(e, CIdent)}
-        params = []
+        params, copies = [], []
         for p in fn.params:
             ty = self.tr.by_value(self.tr.ty(p.type))
             self.scope[p.name] = ty
-            params.append(f"{'mut ' if p.name in assigned else ''}{_ident(p.name)}: {ty.zc()}")
+            name, mut = _ident(p.name), p.name in assigned
+            if mut and ty.base == "struct" and not ty.ptr:
+                # On a struct, ZC's `mut` passes a reference: C passes a copy.
+                copies.append(f"{name}: {ty.zc()} := {name}_arg")
+                name, mut = f"{name}_arg", False
+            params.append(f"{'mut ' if mut else ''}{name}: {ty.zc()}")
         ret = "" if self.ret.base == "void" and not self.ret.ptr else f" -> {self.ret.zc()}"
         vis = 'pub extern "C" ' if self.tr.emits_symbol(fn) else ""
         if self.tr.is_weak(fn):
@@ -1553,6 +1563,10 @@ class _Fn:
         self.depth += 1
         opening = len(self.out)
         self.emit("raw {")
+        self.depth += 1
+        for line in copies:
+            self.emit(line)
+        self.depth -= 1
         self.block(fn.body)
         if ret and not _surely_returns(fn.body):
             # ZC wants a value here. C never reaches it, or nothing reads it.
