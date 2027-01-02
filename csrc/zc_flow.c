@@ -98,7 +98,7 @@ typedef struct {
     uint32_t next, done;  /* units handed to readers, and consumed */
     uint32_t pos, carried;
     /* how many readers pay off */
-    uint64_t window_bytes, window_units;
+    uint64_t window_bytes;
     double window_start, waited, best;
     uint32_t losses, probe; /* probe: where the search for more readers is, see measure */
     double before;          /* the rate with half as many */
@@ -180,9 +180,13 @@ static int32_t fill(const Flow *w, const Unit *u, uint8_t *out, uint32_t *got) {
     for (uint32_t i = u->first; i < u->first + u->files; i++) {
         const File *f = &w->files[i];
         uint32_t len = u->files > 1 ? (uint32_t)f->size : u->len;
-        int32_t rc = take(w, f, u->off, out + at, len);
+        /* around memory, a file is read at the next page and moved back against the one before */
+        uint32_t to = w->direct ? (at + PAGE - 1) & ~(PAGE - 1) : at;
+        int32_t rc = take(w, f, u->off, out + to, len);
         if (rc)
             return rc;
+        if (to != at)
+            memmove(out + at, out + to, len);
         at += len;
         /* In a folder the next file starts a new line. */
         if (u->off + len == f->size && len && out[at - 1] != '\n')
@@ -292,8 +296,8 @@ static void staff(Flow *w) { /* with the lock held */
  * shortcut: neither is tried on a hard disk. */
 static void measure(Flow *w) { /* with the lock held */
     bool probing = w->folder && w->probe != UINT32_MAX;
-    /* as many bytes whatever the size of a piece; shorter while searching, to settle early */
-    if (++w->window_units < (probing ? 3 * w->target : (2 * w->target + 8) * (SLOT / w->slot)))
+    /* a window is an amount of bytes, shorter while searching, to settle early */
+    if (w->window_bytes < (probing ? (uint64_t)w->target * 3 * GROUP : (uint64_t)(2 * w->target + 8) * SLOT))
         return;
     double now = seconds(), span = now - w->window_start;
     double cpu = seconds_on(CLOCK_PROCESS_CPUTIME_ID), ran = cpu - w->cpu_start;
@@ -329,7 +333,6 @@ static void measure(Flow *w) { /* with the lock held */
             }
         }
     }
-    w->window_units = 0;
     w->window_bytes = 0;
     w->waited = 0;
     w->window_start = now;
@@ -385,33 +388,49 @@ static int32_t list(Flow *w) {
     return 0;
 }
 
-/* Whether to go around memory: a file mostly not in it is faster read straight from the
- * disk, one mostly in it is taken from there. */
-static bool absent(const char *path, uint64_t size) {
+/* Adds how many pages of this file were looked at, over a spread of it, and how many of
+ * them are in memory. */
+static void look(int dir, const char *name, uint64_t size, uint64_t *seen, uint64_t *there) {
     unsigned char in[4096];
     long page = sysconf(_SC_PAGESIZE);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = openat(dir, name, O_RDONLY | O_CLOEXEC);
     if (fd < 0)
-        return false;
+        return;
     uint8_t *map = size ? mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
-    uint64_t pages = (size + page - 1) / page, seen = 0, there = 0;
-    /* a spread of windows of the file */
+    uint64_t pages = (size + page - 1) / page;
     for (uint64_t at = 0; map != MAP_FAILED && at < pages; at += pages / 16 + sizeof in) {
         uint64_t n = pages - at < sizeof in ? pages - at : sizeof in;
         if (mincore(map + at * page, n * page, in))
             break;
         for (uint64_t i = 0; i < n; i++)
-            there += in[i] & 1;
-        seen += n;
+            *there += in[i] & 1;
+        *seen += n;
     }
     if (map != MAP_FAILED)
         munmap(map, size);
     close(fd);
-    int probe = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT); /* some file systems refuse it */
+}
+
+/* Whether to go around memory: a file, or the files of a folder, mostly not in it are
+ * faster read straight from the disk; mostly in it, they are taken from there. A folder is
+ * judged on 32 of its files. */
+static bool absent(const Flow *w) {
+    uint64_t seen = 0, there = 0, total = 0;
+    for (uint32_t i = 0; i < w->nfiles; i++)
+        total += w->files[i].size;
+    if (total <= 8 * SLOT)
+        return false;
+    uint32_t step = w->nfiles / 32 + 1;
+    for (uint32_t i = step / 2; i < w->nfiles; i += step)
+        look(w->dir, w->names + w->files[i].name, w->files[i].size, &seen, &there);
+    if (!seen || there >= seen / 2)
+        return false;
+    /* some file systems refuse it */
+    int probe = openat(w->dir, w->names + w->files[0].name, O_RDONLY | O_CLOEXEC | O_DIRECT);
     if (probe < 0)
         return false;
     close(probe);
-    return seen && there < seen / 2;
+    return true;
 }
 
 static int by_inode(const void *a, const void *b, void *names) {
@@ -524,7 +543,7 @@ Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err) {
         w->spare[i] = (uint16_t)(SLOTS - 1 - i);
     w->spares = SLOTS;
     plan(w, SLOT);
-    w->direct = !w->folder && s.st_size > (off_t)(8 * SLOT) && absent(path, (uint64_t)s.st_size);
+    w->direct = absent(w);
     w->target = w->folder ? READERS : w->direct ? PIECES : 4;
     w->window_start = seconds();
     w->cpu_start = seconds_on(CLOCK_PROCESS_CPUTIME_ID);
