@@ -22372,11 +22372,15 @@ class _C11Codegen:
             tm = _mangle_ident(t)
             slots.append(f"    {{ &zc_tbl_{tm}, zc_tbl_{tm}_snap_bufs[0], sizeof(zc_tbl_{tm}_snap_bufs[0]) }},")
         views = [_mangle_ident(v) for v in sorted(self.tc.incremental_views)]
+        # The next program is searched for these bytes. They are reached through a volatile
+        # pointer: a compiler that knows them turns the comparison into immediates, and
+        # then the binary holds no such string.
         out = ['#include "zc_reload_impl.h"', "",
                f'static const char zc_reload_marker[] = "ZCRELOAD1:{signature}";',
+               "static const char *volatile zc_reload_marker_at = zc_reload_marker;",
                "static const zc_reload_slot zc_reload_slots[] = {", *slots, "};",
                "int32_t zc_reload(const char *path) {",
-               f"    return zc_reload_exec(path, zc_reload_marker, sizeof(zc_reload_marker), zc_reload_slots, {len(names)}u);",
+               f"    return zc_reload_exec(path, zc_reload_marker_at, sizeof(zc_reload_marker), zc_reload_slots, {len(names)}u);",
                "}",
                "bool zc_reloaded(void) {",
                f"    if (zc_reload_load(zc_reload_slots, {len(names)}u) == 0) {{ return false; }}",
