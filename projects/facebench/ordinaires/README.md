@@ -94,3 +94,22 @@ Le tableau et la liste ci-dessus sont ceux de la première mesure. Depuis :
   les utilise à la place de son tri par fusion. ZC passe devant C, mais reste
   à environ 2 fois Rust : le comparateur est appelé par un pointeur de fonction
   au lieu d'être recopié dans le tri.
+
+### Petits blocs, à procédé égal
+
+`allocs_grand` varie beaucoup d'un passage à l'autre sur cette VM : les chiffres
+ci-dessous sont des médianes de 15, mesurées un autre jour de charge que le
+premier tableau.
+
+| version | petit | grand |
+|---|---|---|
+| C gcc, liste de blocs libres par pointeurs | 107 | 346 |
+| C gcc, la même par indices, comme ZC doit l'écrire | 113 | 383 |
+| ZC gcc | 124 | 459 |
+| C clang, indices | 139 | 463 |
+| ZC clang | 160 | 548 |
+
+Contre le même code en C, ZC perd 10 à 20 %. Enlever à la main les contrôles de
+bornes du C généré rend environ la moitié de l'écart en grand avec clang (504).
+Les indices viennent des données, le compilateur ne peut pas les prouver, donc
+les contrôles restent. Pas de correction pour l'instant.
