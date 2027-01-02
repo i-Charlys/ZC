@@ -904,18 +904,29 @@ int main(void)
 }
 """
 
-ELSE_IF_EFFECT_C = r"""
-int comma(int a) { int n = 0; if (a == 0) n = 1; else if ((n++, a > 2)) n += 5; return 10 * a + n; }
-int post(int a) { int n = 0; if (a == 0) n = 1; else if (n++ == a) n += 5; else if (n++ > 0) n += 100; return 10 * a + n; }
+SHORT_CIRCUIT_C = r"""
+static int bump(int *n, int v) { (*n)++; return v; }
+int both(int a, int b) { int n = 0; int r = a && (n = n + b) > 0; return 100 * r + n; }
+int either_(int a, int b) { int n = 0; if (a || n++ == b) n += 10; return n; }
+int chain(int a) { int i = 0, n = 0; while (i < 10 && (n += ++i) < a) ; return 1000 * i + n; }
+int elif_(int a) { int n = 0; if (a == 0) n = 1; else if (a > 1 && n++ == 0) n += 5; else n = 9; return n; }
+int pick(int a) { int i = 3, j = 7; int r = a ? i++ : j--; return 100 * r + 10 * i + j; }
+const char *either_end(const char *p, const char *q, int n) { return n ? p++ : ++q; }
+int statement(int a) { int n = 0; a > 2 && n++; a > 4 || (n += 10); a ? n++ : (n += 100); return n; }
+int calls(int a, int b) { int n = 0; int r = bump(&n, a) && bump(&n, b) && bump(&n, 1); return 10 * r + n; }
 """
 
-ELSE_IF_EFFECT_MAIN_C = r"""
+SHORT_CIRCUIT_MAIN_C = r"""
 #include <stdio.h>
-int comma(int), post(int);
+int both(int, int), either_(int, int), chain(int), elif_(int), pick(int), statement(int), calls(int, int);
+const char *either_end(const char *, const char *, int);
 int main(void)
 {
-	for (int a = 0; a < 5; a++)
-		printf("%d %d\n", comma(a), post(a));
+	static const char s[] = "abcdefgh";
+	for (int a = 0; a < 8; a++)
+		for (int b = 0; b < 3; b++)
+			printf("%d %d %d %d %d %d %d %c\n", both(a, b), either_(a, b), chain(a * 9), elif_(a),
+			       pick(a), statement(a), calls(a, b), *either_end(s + a % 4, s + 4, b));
 	return 0;
 }
 """
@@ -1455,8 +1466,8 @@ class TestNative64Zc(unittest.TestCase):
         self.assertIn("fn record(a0: const *i8, ...) -> i32", zc)
 
     @unittest.skipUnless(CC, "no C compiler")
-    def test_else_if_condition_runs_its_side_effect_once(self) -> None:
-        self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+    def test_side_effects_under_short_circuit_happen_only_when_reached(self) -> None:
+        self._same_output(SHORT_CIRCUIT_C, SHORT_CIRCUIT_C, SHORT_CIRCUIT_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_condition_runs_its_side_effect_once(self) -> None:
