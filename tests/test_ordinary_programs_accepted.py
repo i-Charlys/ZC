@@ -177,6 +177,36 @@ def test_ordinary_programs_accepted():
             assert "recursion too deep for the stack" in run.stderr, (run.returncode, run.stderr)
 
 
+
+
+def test_element_is_not_copied_only_when_nothing_can_change_it():
+    program = """struct Row { a: i64, b: i64 }
+fn first(const rows: Row[], other: Row[]) -> i64 {
+    r := rows[0]
+    WRITE
+    r.a
+}
+fn main() -> i64 {
+    rows := [Row { a: 1, b: 2 }; 2]
+    if first(rows[0..2], rows[0..2]) != 1 { return 1 }
+    0
+}
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        work = Path(tmp)
+        for write, borrowed in (("", True), ("other[0].a = 7", False), ("mine := rows[1]\n    mine.a = r.b", False)):
+            source = program.replace("WRITE", write)
+            (work / "p.zc").write_text(source)
+            built = subprocess.run(
+                [sys.executable, "-B", "-m", "zclang", str(work / "p.zc"), "--emit-c", str(work / "p.c")],
+                cwd=ROOT, capture_output=True, text=True,
+            )
+            assert built.returncode == 0, built.stderr
+            assert ("*zc_ref_" in (work / "p.c").read_text()) == borrowed, write
+
+
 if __name__ == "__main__":
     test_ordinary_programs_accepted()
     print("ok test_ordinary_programs_accepted")
+    test_element_is_not_copied_only_when_nothing_can_change_it()
+    print("ok test_element_is_not_copied_only_when_nothing_can_change_it")

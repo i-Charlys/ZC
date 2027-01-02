@@ -7235,6 +7235,59 @@ class _C11Codegen:
                     self._emit_line(f"(void)({v});")
             return
 
+    def _element_can_be_borrowed(self, stmt: LetStmt, ty: Any, mult: Mult) -> bool:
+        """`x := S[i]`, a struct read from a slice parameter, in a function that
+        writes only into its own arrays and scalars and calls nothing: the
+        element cannot change while `x` is in scope, so no copy is needed."""
+        if not isinstance(ty, StructTy) or mult != Mult.MANY:
+            return False
+        init = stmt.init
+        if not isinstance(init, IndexExpr) or not isinstance(init.target, IdentExpr):
+            return False
+        fn = self._cur_fn
+        source = self._lookup_var(init.target.name)
+        if fn is None or fn.body is None or source is None or not isinstance(source.ty, SliceTy):
+            return False
+        info = self.tc.structs.get(ty.name)
+        if info is None or info.layout == "soa" or c_size_estimate(ty, self.tc.enums, self.tc.structs) <= 8:
+            return False
+        if init.target.name not in {p.name for p in fn.params}:
+            return False
+        return self._writes_only_its_own(fn, init.target.name)
+
+    def _writes_only_its_own(self, fn: FnDef, source: str) -> bool:
+        own: Dict[str, Any] = {}
+        nodes = list(_walk_nodes(fn.body))
+        for node in nodes:
+            if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+                bound = node.bind.name
+                if bound == source:
+                    return False
+                ty = self.tc.bind_types.get(id(node.bind))
+                plain = isinstance(ty, FixedArrayTy) or ty == BOOL_TY or (ty is not None and is_int_type(ty))
+                own[bound] = ty if plain and own.get(bound, ty) == ty else None
+        for node in nodes:
+            if isinstance(node, AssignStmt):
+                root = node.target
+                while isinstance(root, IndexExpr):
+                    if not isinstance(self.tc.type_of(root.target), FixedArrayTy):
+                        return False
+                    root = root.target
+                if not isinstance(root, IdentExpr) or own.get(root.name) is None:
+                    return False
+            elif isinstance(node, CallExpr):
+                ct = self.tc.call_targets.get(id(node))
+                if ct is None or ct.kind != "builtin" or ct.name not in ("min", "max", "abs", "len", "i64", "u64"):
+                    return False
+            elif isinstance(node, UnaryExpr) and node.op in ("&", "&mut"):
+                return False
+            elif type(node).__name__ in (
+                "RawBlockExpr", "ParForStmt", "ForEachStmt", "ParallelExpr", "ParReduceExpr",
+                "ClosureExpr", "DeferStmt", "RegionExpr", "StateTransitionExpr",
+            ):
+                return False
+        return True
+
     def _emit_let_stmt(self, stmt: LetStmt) -> None:
         is_uninit_decl = stmt.init is None or stmt.is_uninit or isinstance(stmt.init, UninitExpr)
         if is_uninit_decl:
@@ -7313,6 +7366,27 @@ class _C11Codegen:
                     _VarBinding(
                         zc_name=stmt.bind.name, c_name=c_name, ty=ty, mult=mult,
                         storage=dec, is_mut=stmt.bind.is_mut,
+                    )
+                )
+                return
+
+            if self._element_can_be_borrowed(stmt, ty, mult):
+                # Point at the element: nothing in this function can change it,
+                # and gcc reads only the fields each path uses.
+                value = self._emit_expr(stmt.init)
+                ref = self._fresh_tmp("ref")
+                ref_ty = f"const {self._c_val_type(ty)} *"
+                # The read just emitted, checks and all, ends with the copy out.
+                copy = re.fullmatch(rf"\s*memcpy\(&{value}, (.+), sizeof\([^()]+\)\);", self._stmts[-1]) if value.isidentifier() else None
+                if copy and self._stmts[-2].strip() == f"{self._c_val_type(ty)} {value};":
+                    del self._stmts[-2:]
+                    self._emit_line(f"{ref_ty}{ref} = ({ref_ty})({copy.group(1)});")
+                else:
+                    self._emit_line(f"{ref_ty}{ref} = &({value});")
+                self._bind_var(
+                    _VarBinding(
+                        zc_name=stmt.bind.name, c_name=f"(*{ref})", ty=ty, mult=mult,
+                        storage=dec, is_mut=False,
                     )
                 )
                 return
