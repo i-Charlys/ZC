@@ -751,9 +751,11 @@ int main(void) {
         }
     }
 
-    /* A call long enough to pay for the device by itself (here 500 ms on the
-     * CPU): the device joins within the first call. Called once, a loop with a
-     * faster device gains; with a slower or a wrong one it loses little. */
+    /* Where asked (long_cpu_ns), a call long enough to pay for the device by
+     * itself (here 500 ms on the CPU) takes it in at once. Called once, a loop
+     * with a faster device gains; with a slower or a wrong one it loses little.
+     * Only a sixteenth of the rows is checked then, so this is off by default:
+     * a device wrong on the other rows alone would go unseen. */
     {
         static const struct {
             const char *name;
@@ -775,6 +777,7 @@ int main(void) {
             uint64_t cpu = model_ps(&sc, 0, 0u);
             Run r;
             run_init(&r, &sc);
+            r.split.long_cpu_ns = UINT64_C(200000000);
             r.sim->wrong_from = ONCE[i].wrong_from;
             r.sim->wrong_to = 100000;
             r.sim->fail = ONCE[i].fail;
@@ -790,12 +793,63 @@ int main(void) {
         }
     }
 
+    /* By default a first long call leaves the device alone, whatever rows it
+     * would get wrong. */
+    {
+        Scenario sc = {"long call, default", 1, {100000}, {5000000}, {1600000}, {0}, {2000}, 100000000};
+        Run r;
+        run_init(&r, &sc);
+        r.sim->wrong_from = 30000;
+        r.sim->wrong_to = 30001;
+        run_wave(&r); /* checks every row */
+        assert(r.sim->submits == 0u);
+        free(r.sim);
+    }
+
+    /* A device that starts computing other bits once in use, on rows of later
+     * inputs: a check now and then finds it, and the checks cost under 1 %. */
+    {
+        static const uint64_t BAD[3][2] = {{99999, 100000}, {50000, 50001}, {0, 1}};
+        Run r;
+        run_init(&r, &SCENARIOS[3]);
+        settle(&r, 100);
+        uint64_t total = 0u;
+        uint64_t checks = r.group[0].rechecks;
+        for (int t = 0; t < 4000; ++t) {
+            total += run_wave(&r);
+        }
+        checks = (uint8_t)(r.group[0].rechecks - checks);
+        printf("rechecks: %llu in 4000 calls, %llu us each, %llu us in all\n", (unsigned long long)checks,
+               (unsigned long long)(r.group[0].check_ps / 1000000u), (unsigned long long)(total / 1000000u));
+        assert(r.work[0].device_rows != 0u && checks >= 8u);
+        assert(checks * r.group[0].check_ps <= total / 90u);
+        free(r.sim);
+        for (size_t i = 0u; i < 3u; ++i) { /* one row, wherever it is */
+            run_init(&r, &SCENARIOS[3]);
+            settle(&r, 100);
+            r.sim->wrong_from = BAD[i][0];
+            r.sim->wrong_to = BAD[i][1];
+            int calls = 0;
+            while (r.group[0].banned == 0u && calls < 4000) {
+                memset(r.sim->kernel[0].out, 0, sizeof(r.sim->kernel[0].out));
+                r.work[0] = (ZcSplitWork){.group = &r.group[0], .rows = SCENARIOS[3].rows[0]};
+                zc_split_wave(&r.split, r.work, 1u);
+                ++calls;
+            }
+            printf("one row wrong from then on: found after %d calls\n", calls);
+            assert(r.group[0].banned == 1u);
+            settle(&r, 5); /* and every row is right again */
+            free(r.sim);
+        }
+    }
+
     /* Three long calls then short ones: the rows not yet checked are, before
      * the rule on whole calls uses the device. */
     {
         Scenario sc = {"long calls", 1, {100000}, {5000000}, {1600000}, {0}, {2000}, 100000000};
         Run r;
         run_init(&r, &sc);
+        r.split.long_cpu_ns = UINT64_C(200000000);
         for (int t = 0; t < 3; ++t) {
             assert(run_wave(&r) < model_ps(&sc, 0, 0u) / 2u);
         }

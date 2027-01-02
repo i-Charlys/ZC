@@ -2072,6 +2072,8 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
                              zc_vk_dev_patience};
     const ZcSplit split = {.device = &device,
                            .align = l->k->local,
+                           /* off unless asked: such a call is checked on few of its rows */
+                           .long_cpu_ns = (uint64_t)zc_vk_env("ZC_VK_LONG", 0) * 1000000u,
                            /* a lowered floor asks to see the device used, as before */
                            .min_cpu_ns = getenv("ZC_VK_MIN") != NULL ? 1u : 0u};
     ZcSplitWork work = {.group = &l->k->split[size < 47 ? size : 47],
