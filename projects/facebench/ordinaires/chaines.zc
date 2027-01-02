@@ -23,11 +23,9 @@ fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, repeat: i6
     text_p := arena_carve_ptr(arena, u64(n * 20), 64u64)?
     src_p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Str)), 64u64)?
     work_p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Str)), 64u64)?
-    tmp_p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Str)), 64u64)?
     text: u8[] := raw { raw_slice(text_p, n * 20) }
     src: Str[] := raw { raw_slice(src_p, n) }
     work: Str[] := raw { raw_slice(work_p, n) }
-    tmp: Str[] := raw { raw_slice(tmp_p, n) }
     size := 0
     for i in 0..n {
         len := i64(5u64 + next(&rng) % 16u64)
