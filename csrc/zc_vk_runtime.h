@@ -1985,6 +1985,9 @@ static inline bool zc_vk_dev_collect(void *ctx, uint64_t ticket, uint64_t *trans
 static inline uint64_t zc_vk_dev_try_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
     ZcVkDevice *d = (ZcVkDevice *)ctx;
     const uint64_t ticket = zc_vk_dev_send(ctx, group, first, count, 0); /* compared once, when all is done */
+    if (ticket == 0 && zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: trial send refused: the device is still busy, or cannot take these rows\n");
+    }
     if (ticket != 0) {
         d->job.trial = 1;
         d->job.same = 1;
@@ -2007,10 +2010,18 @@ static inline bool zc_vk_dev_try_collect(void *ctx, uint64_t ticket, bool *same)
     d->open = 0;
 #ifdef ZC_VK_AVAILABLE
     if (!zc_vk_look()) { /* not worth waiting for: let it end on its own */
+        if (zc_vk_trace()) {
+            fprintf(stderr, "zc-vk: trial left running: not done %llu us after the send\n",
+                    (unsigned long long)((zc_vk_now() - d->job.sent_ns) / 1000u));
+        }
         zc_vk_abandon();
         return false;
     }
     zc_vk_learn_time(&d->job);
+    if (zc_vk_trace()) {
+        fprintf(stderr, "zc-vk: trial done %llu us after the send\n",
+                (unsigned long long)((__atomic_load_n(&zc_vk.seen_ns, __ATOMIC_ACQUIRE) - d->job.sent_ns) / 1000u));
+    }
 #endif
     if (zc_vk_end(&d->job) != 0) {
         return false;
@@ -2121,6 +2132,10 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
                 (long long)(hi - first), (unsigned long long)work.device_rows,
                 (unsigned long long)((zc_vk_now() - t0) / 1000u), split.heavy ? ", heavy rows" : "");
         /* what it has learned, in picoseconds: why the device is or is not used */
+        if (g->checked != 0xFFFFu) { /* the checks before any result is used */
+            fprintf(stderr, ", rows checked %04x, waiting %u calls, next tries ask %u/1000 of a call%s", g->checked,
+                    g->hold, zc_split_need(&split, g), g->open != 0u ? ", series open" : "");
+        }
         fprintf(stderr, " (whole calls per row: cpu %llu, device %llu, both %llu, kept %s%s)\n",
                 (unsigned long long)g->way_row_ps[ZC_SPLIT_CPU], (unsigned long long)g->way_row_ps[ZC_SPLIT_DEVICE],
                 (unsigned long long)g->way_row_ps[ZC_SPLIT_BOTH],

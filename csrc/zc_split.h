@@ -175,6 +175,7 @@ typedef struct ZcSplitGroup {
     uint8_t calls;     /* calls looked at for their length, up to 3 */
     uint16_t checked;  /* sixteenths of each quarter of the rows where the device's bits matched */
     uint8_t rechecks;  /* checks since all rows matched, which pick the next rows */
+    uint8_t late;      /* checks in a row not done in time, the wakes apart */
     uint64_t since_ps; /* calls using the device since the last check */
     uint64_t check_ps; /* what that check took beyond the kept way */
     uint8_t tried;     /* ways that have had their trial, as bits */
@@ -815,8 +816,15 @@ static inline void zc_split_verify(const ZcSplit *s, ZcSplitGroup *g, uint64_t f
     }
     if (result == 1) {
         g->checked |= (uint16_t)(0xFu << at);
+        g->late = 0u;
     } else if (result == 0 && !wake) {
-        zc_split_later(g);
+        /* One late run says little: a device that has rested can still be slow
+         * on the run after the one that woke it (an i7's card on a loop of
+         * 6 ms). Backing off then would only let it go back to sleep. */
+        g->late += g->late < 2u ? 1u : 0u;
+        if (g->late >= 2u) {
+            zc_split_later(g);
+        }
     }
     zc_split_account(g, cpu_ps, zc_split_ps(t0, zc_split_now(s)));
 }

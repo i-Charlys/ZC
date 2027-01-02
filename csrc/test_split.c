@@ -51,6 +51,9 @@ struct Sim {
     uint64_t ramp;       /* percent added per step of a device that cooled down */
     uint64_t ramp_left;
     uint64_t last_ps;    /* when the device last finished */
+    /* after 20 ms idle, this many runs each take wake_ps more to finish */
+    uint64_t wake_ps;
+    uint32_t wake_runs, wake_left;
     bool naps;           /* a CPU left idle by the device starts slowly again */
     uint64_t cpu_rows_done, cpu_rows_at_send;
     uint32_t nap_left;
@@ -135,6 +138,13 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
     }
     if (trying && s->drag) {
         run = run * 14u / 10u;
+    }
+    if (s->wake_ps != 0u) {
+        if (s->now_ps > s->rest_from_ps + UINT64_C(20000000000)) {
+            s->wake_left = s->wake_runs;
+        }
+        run += s->wake_left != 0u ? s->wake_ps : 0u;
+        s->wake_left -= s->wake_left != 0u ? 1u : 0u;
     }
     if (s->sags_after != 0u && s->submits >= s->sags_after) {
         run *= 40u;
@@ -782,6 +792,33 @@ int main(void) {
             }
             free(r.sim);
         }
+    }
+
+    /* A card still slow on the run after the one that woke it (an i7's card on a
+     * loop of 6 ms: sends of 1024 rows and no measure in 1000 calls). One late
+     * check must not send it back to sleep for eight calls. */
+    {
+        Scenario sc = {"slow to wake twice", 1, {16384}, {342000}, {80000}, {0}, {0}, 100000000};
+        uint64_t cpu = model_ps(&sc, 0, 0u);
+        Run r;
+        run_init(&r, &sc);
+        r.split.budget_permille = 0u;
+        r.sim->wake_ps = UINT64_C(14000000000); /* 14 ms, over twice the call */
+        r.sim->wake_runs = 2u;
+        uint64_t sum = 0u;
+        int first_use = -1;
+        for (int t = 0; t < 1000; ++t) {
+            uint64_t call = run_wave(&r);
+            if (first_use < 0 && r.work[0].device_rows != 0u) {
+                first_use = t + 1;
+            }
+            sum += call;
+        }
+        printf("%-26s of the CPU alone: 1000 calls %llu %%; device from call %d\n", sc.name,
+               (unsigned long long)(sum / (cpu / 100u * 1000u)), first_use);
+        assert(first_use > 0 && first_use <= 100);
+        assert(sum < cpu * 1000u - cpu * 100u);
+        free(r.sim);
     }
 
     /* Where asked (long_cpu_ns), a call long enough to pay for the device by
