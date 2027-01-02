@@ -6,6 +6,21 @@
  * zero-heap-allocation inline adapters.
  */
 
+/* Outside the include guard on purpose. With a precompiled header gcc does not keep the state
+ * of `#pragma GCC diagnostic`, so the second include, from the program itself, sets it again. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* A hoisted loop runs unchecked only after its interval test. GCC reads that body even when
+ * the test is always false, warns about iterations that never run, and `-Werror` rejects a
+ * program that would have stopped on its own check. */
+#  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
+ * 32 byte write past an array on a path that the index check has already stopped. */
+#  pragma GCC diagnostic ignored "-Wstringop-overflow"
+/* And for a subscript: in the unchecked copy of a loop over a fixed array, GCC takes an index
+ * range the interval test in front of it excludes, and reports it as out of bounds. */
+#  pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
+
 #ifndef ZCLANG_RT_H
 #define ZCLANG_RT_H
 
@@ -18,13 +33,6 @@
       (__GNUC__ == 14 && __GNUC_MINOR__ < 2)
 #    pragma GCC optimize ("no-ipa-modref")
 #  endif
-/* A hoisted loop runs unchecked only after its interval test. GCC reads that body even when
- * the test is always false, warns about iterations that never run, and `-Werror` rejects a
- * program that would have stopped on its own check. */
-#  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
-/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
- * 32 byte write past an array on a path that the index check has already stopped. */
-#  pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
 #if !defined(_WIN32)
