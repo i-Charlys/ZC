@@ -12,13 +12,20 @@ fn run(any: bool, out: u64[]) -> u32 ! i32 {
     assert(span_widen(mem, 8388608u64), "buffer")
     buf := span_bytes(mem)
     f := if any { flow_open_any("data")? } else { flow_open("data")? }
+    sum := 0u64
+    lines := 0u64
     for _k in 0..1000000 {
         n := flow_read(f, buf)?
         if n == 0i64 => stop
-        zc_kernel(buf[0..n], out)
+        one := [0u64; 2]
+        zc_kernel(buf[0..n], one)
+        sum = sum +% one[0]
+        lines += one[1]
     }
     flow_close(f)
     span_close(mem)
+    out[0] = sum
+    out[1] = lines
     Ok(0u32)
 }
 

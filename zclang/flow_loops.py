@@ -156,6 +156,13 @@ def _analyse(fn: A.FnDef, loop: A.ForStmt, rest, f: str, buf: str, n: str) -> Li
         if root.name not in accs:
             accs.append(root.name)
     if not accs:
+        # totals filled by a function are the usual case: say what to write instead
+        outside = set(_declared(fn.body)) - inner | {p.name for p in fn.params}
+        given = [x for c in _nodes(rest) if isinstance(c, A.CallExpr) for a in c.args for x in _names(a)
+                 if x in outside and x not in (buf, n)]
+        if given:
+            raise _Refused(f"it hands `{given[0]}` to a function, which the compiler does not see as adding: "
+                           "add into a `u64` of this function (`total = total +% ...`)")
         raise _Refused("it adds nothing up")
     if len(accs) > 8:
         raise _Refused("more than 8 totals")
