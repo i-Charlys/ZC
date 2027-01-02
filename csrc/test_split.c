@@ -40,7 +40,10 @@ struct Sim {
     uint64_t back_rows;
     bool trying;        /* the run in flight is a trial */
     bool drag;          /* a trial slows the CPU by 1.3 and the device by 1.4 */
-    bool wrong;         /* the device computes other bits */
+    bool wrong;         /* the device computes other bits ... */
+    uint64_t wrong_from, wrong_to; /* ... or only on these rows */
+    uint64_t tried;     /* rows of the trials compared, each counted once */
+    uint8_t seen[CAP];  /* which rows those were */
     uint64_t real_rows;
     uint64_t dropped; /* trials that outlived their call */
     uint64_t busy_ps; /* a trial given up keeps the device until then */
@@ -200,10 +203,14 @@ static void dev_finish(Sim *s, uint64_t ticket) {
     }
     s->rest_from_ps = s->ready_ps;
     s->now_ps += s->count * s->kernel[s->group].back_ps;
-    if (s->cold_back_ps != 0u && s->count > s->back_rows) {
+    if (s->cold_back_ps != 0u && s->count > s->back_rows + s->back_rows / 8u) {
         s->now_ps += s->cold_back_ps;
         s->back_rows = s->count;
     }
+}
+
+static uint32_t bad(const Sim *s, uint64_t row) {
+    return s->wrong || (row >= s->wrong_from && row < s->wrong_to) ? 1u : 0u;
 }
 
 static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint64_t *compute_ns) {
@@ -214,7 +221,7 @@ static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint6
         return false;
     }
     for (uint64_t i = s->first; i < s->first + s->count; ++i) {
-        s->kernel[s->group].out[i] += value(s->group, i) + (s->wrong ? 1u : 0u);
+        s->kernel[s->group].out[i] += value(s->group, i) + bad(s, i);
     }
     s->real_rows += s->count;
     if (s->naps && s->cpu_rows_done == s->cpu_rows_at_send) {
@@ -241,9 +248,11 @@ static bool dev_try_collect(void *ctx, uint64_t ticket, bool *same) {
     }
     *same = true;
     for (uint64_t i = s->first; i < s->first + s->count; ++i) {
-        if (s->kernel[s->group].out[i] != value(s->group, i) + (s->wrong ? 1u : 0u)) {
+        if (s->kernel[s->group].out[i] != value(s->group, i) + bad(s, i)) {
             *same = false;
         }
+        s->tried += s->seen[i] == 0u;
+        s->seen[i] = 1u;
     }
     return true;
 }
@@ -368,7 +377,7 @@ int main(void) {
         const Scenario *sc = &SCENARIOS[i];
         Run r;
         run_init(&r, sc);
-        settle(&r, 70); /* past the first retry of the losing ways */
+        settle(&r, 80); /* past the first retry of the losing ways */
         uint64_t got = 0u; /* the cut moves a little around the balance point */
         for (int t = 0; t < 32; ++t) {
             got += run_wave(&r);
@@ -528,6 +537,28 @@ int main(void) {
         free(r.sim);
     }
 
+    /* A device wrong on some rows only, the last ones or a few in the middle:
+     * the checks cover every row before any of its results is used. */
+    {
+        static const uint64_t BAD[3][2] = {{99900, 100000}, {30100, 30200}, {0, 100}};
+        for (size_t i = 0u; i < 3u; ++i) {
+            Run r;
+            run_init(&r, &SCENARIOS[0]);
+            r.sim->wrong_from = BAD[i][0];
+            r.sim->wrong_to = BAD[i][1];
+            settle(&r, 300); /* run_wave checks every row */
+            assert(r.sim->real_rows == 0u && r.group[0].banned == 1u);
+            free(r.sim);
+        }
+        Run r;
+        run_init(&r, &SCENARIOS[0]);
+        while (r.sim->real_rows == 0u) {
+            run_wave(&r);
+        }
+        assert(r.sim->tried == SCENARIOS[0].rows[0]);
+        free(r.sim);
+    }
+
     /* Two traces from an M1, heavy kernels called 12 times: the card wins, its
      * sends vary by milliseconds, and small CPU slices run on one thread. Every
      * run must end on the card, and no call may cost much more than the CPU. */
@@ -553,9 +584,9 @@ int main(void) {
                     uint64_t before = r.sim->submits;
                     uint64_t x = run_wave(&r);
                     worst = x > worst ? x : worst;
-                    /* two small runs or one large one */
-                    assert(r.sim->submits - before <= 2u);
-                    if (i == 0u && t >= 3) { /* four times faster: two CPU calls, the check, the card */
+                    /* one run, or the four of a check */
+                    assert(r.sim->submits - before <= 4u);
+                    if (i == 0u && t >= 6) { /* four times faster: two CPU calls, four checks, the card */
                         assert(r.work[0].device_rows >= sc->rows[0] / 2u);
                     }
                 }
@@ -589,7 +620,8 @@ int main(void) {
     }
 
     /* A card barely faster than the CPU, whose first large copy back takes
-     * four calls' worth (i7 and Arc A380). It is paid once, and what follows
+     * four calls' worth (i7 and Arc A380). It is paid twice here, once for the
+     * checks' size and once for the whole loop's, and what follows
      * stays within the margin of the trials. */
     {
         static const Scenario LATE = {"barely faster, slow copy", 1, {16384}, {342000}, {270000}, {20000}, {15000},
@@ -609,7 +641,7 @@ int main(void) {
         printf("%-26s CPU %llu, 12 calls %llu, then %llu per call\n", LATE.name,
                (unsigned long long)(cpu / 1000000u), (unsigned long long)(twelve / 1000000u),
                (unsigned long long)(later / 1024u / 1000000u));
-        assert(twelve <= 12u * cpu + r.sim->cold_back_ps + cpu * 2u);
+        assert(twelve <= 12u * cpu + r.sim->cold_back_ps * 2u + cpu * 2u);
         assert(later / 1024u < cpu); /* and the card is still found */
         free(r.sim);
     }
@@ -726,14 +758,16 @@ int main(void) {
         static const struct {
             const char *name;
             uint64_t dev_ps, allowed_permille; /* of the CPU's time */
-            bool wrong, fail;
+            uint64_t wrong_from;               /* 100000 = none */
+            bool fail;
         } ONCE[] = {
-            {"one long call, card 3x", 1600000, 450, false, false},
-            {"one long call, card as fast", 5000000, 700, false, false},
-            {"one long call, card 10x slow", 50000000, 1150, false, false},
-            {"one long call, card 40x slow", 200000000, 1250, false, false},
-            {"one long call, wrong bits", 1600000, 1100, true, false},
-            {"one long call, card fails", 1600000, 1200, false, true},
+            {"one long call, card 3x", 1600000, 450, 100000, false},
+            {"one long call, card as fast", 5000000, 700, 100000, false},
+            {"one long call, card 10x slow", 50000000, 1150, 100000, false},
+            {"one long call, card 40x slow", 200000000, 1250, 100000, false},
+            {"one long call, wrong bits", 1600000, 1100, 0, false},
+            {"one long call, last rows wrong", 1600000, 1100, 99900, false},
+            {"one long call, card fails", 1600000, 1200, 100000, true},
         };
         for (size_t i = 0u; i < sizeof(ONCE) / sizeof(ONCE[0]); ++i) {
             Scenario sc = {ONCE[i].name, 1, {100000}, {5000000}, {0}, {0}, {2000}, 100000000};
@@ -741,18 +775,35 @@ int main(void) {
             uint64_t cpu = model_ps(&sc, 0, 0u);
             Run r;
             run_init(&r, &sc);
-            r.sim->wrong = ONCE[i].wrong;
+            r.sim->wrong_from = ONCE[i].wrong_from;
+            r.sim->wrong_to = 100000;
             r.sim->fail = ONCE[i].fail;
             uint64_t took = run_wave(&r); /* checks every row */
             printf("%-30s CPU %llu, took %llu, card %llu rows\n", sc.name, (unsigned long long)(cpu / 1000000u),
                    (unsigned long long)(took / 1000000u), (unsigned long long)r.work[0].device_rows);
             assert(took <= cpu / 1000u * ONCE[i].allowed_permille);
-            assert(r.group[0].banned == (ONCE[i].wrong ? 1u : 0u));
-            if (ONCE[i].wrong) {
+            assert(r.group[0].banned == (ONCE[i].wrong_from < 100000u ? 1u : 0u));
+            if (ONCE[i].wrong_from < 100000u) {
                 assert(r.sim->real_rows == 0u);
             }
             free(r.sim);
         }
+    }
+
+    /* Three long calls then short ones: the rows not yet checked are, before
+     * the rule on whole calls uses the device. */
+    {
+        Scenario sc = {"long calls", 1, {100000}, {5000000}, {1600000}, {0}, {2000}, 100000000};
+        Run r;
+        run_init(&r, &sc);
+        for (int t = 0; t < 3; ++t) {
+            assert(run_wave(&r) < model_ps(&sc, 0, 0u) / 2u);
+        }
+        uint64_t tried = r.sim->tried;
+        assert(tried < sc.rows[0] / 4u && r.group[0].checked != 0xFFFFu);
+        settle(&r, 20);
+        assert(r.group[0].checked == 0xFFFFu && r.sim->tried > tried && r.work[0].device_rows != 0u);
+        free(r.sim);
     }
 
     /* Without trials the probes are real rows, measured with the CPU idle. */

@@ -21,11 +21,12 @@
  * small probes did not say what a whole call costs on a device that had rested.
  *
  *   1. Two calls on the CPU.
- *   2. The device redoes a quarter of the rows beside a CPU call, into a buffer
- *      that is compared and thrown away. A device whose bits differ is never
- *      used for that kernel again. The caller waits three times the CPU's time
- *      at most; a device that takes longer is checked again later, less and
- *      less often.
+ *   2. Four checks: beside a CPU call the device redoes a sixteenth of the rows
+ *      in each of their quarters, into a buffer that is compared and thrown
+ *      away, other ones each time, until it has run them all. Only then are its
+ *      results used. A device whose bits differ is never used for that kernel
+ *      again. The caller waits for a check twice the CPU's time at most; a
+ *      device that takes longer is checked again later, less and less often.
  *   3. The device runs whole calls alone, then with the CPU (each side's share
  *      from the two times). The calls of a trial follow each other, five at
  *      most, and the last one counts: a device left idle starts slowly (an i7's
@@ -40,9 +41,9 @@
  * So a loop of short calls made three times or fewer never leaves the CPU. One
  * of the first three calls that is long on the CPU (200 ms) pays for the device
  * by itself: the CPU starts, what a sixteenth of the rows took says how long the
- * call is, the device's bits are checked on as many rows, then it takes a
- * quarter of what is left from the back, again and again, while the CPU works
- * from the front, until they meet. A way that lost
+ * call is, the device redoes a 64th of the rows in each of their quarters beside
+ * the CPU, then it takes a quarter of what is left from the back, again and
+ * again, while the CPU works from the front, until they meet. A way that lost
  * is tried again later, less and less often, and only while what the trials
  * took beyond the kept way is under a twentieth of all the calls.
  *
@@ -61,6 +62,13 @@
  *
  * Requirement on kernels: rows are independent, and the CPU and the device
  * compute the same bits. The result then does not depend on the cut.
+ *
+ * What the checks of a group alone guarantee, and what not: they compare the
+ * device with the CPU on the rows they ran, with the inputs of those calls. Rows
+ * are counted as shares of a call, so a later, longer call has rows never run.
+ * Later inputs are not compared. A long call among the first three uses the
+ * device after a check of a sixteenth of its rows: a device wrong only elsewhere
+ * returns wrong bits there. Waves of several groups check their probe rows only.
  */
 #ifndef ZC_SPLIT_H
 #define ZC_SPLIT_H
@@ -146,7 +154,7 @@ typedef struct ZcSplitGroup {
     uint64_t over_ps;  /* what the trial calls took beyond a CPU call */
     uint8_t cpu_calls; /* CPU calls timed, up to 2 */
     uint8_t calls;     /* calls looked at for their length, up to 3 */
-    uint8_t verified;  /* a whole call on the device matched the CPU's bits */
+    uint16_t checked;  /* sixteenths of each quarter of the rows where the device's bits matched */
     uint8_t tried;     /* ways that have had their trial, as bits */
     uint8_t in_trial;  /* calls the trial under way has had */
     uint8_t bad;       /* calls in a row clearly slower than the time kept ... */
@@ -673,37 +681,74 @@ static inline uint64_t zc_split_cpu_call(const ZcSplit *s, ZcSplitGroup *g, uint
     return ps / n != 0u ? ps / n : 1u;
 }
 
-/* The first time, the device redoes the first `k` rows beside the CPU, which
- * runs all n: that checks its bits, and a device that has not done them when the
- * caller has waited three times what n rows take the CPU is left alone for a
- * while. The wait allows for a device that has rested (an i7's card: 11 ms more
- * on a loop of 5). Its time is not used otherwise: beside the CPU a device can be
- * much slower than alone (an M1: 35 to 41 ms for 23.5). Returns whether the
- * device passed. */
-static inline bool zc_split_verify(const ZcSplit *s, ZcSplitGroup *g, uint64_t first, uint64_t n, uint64_t k,
+/* The rows of a loop of n are checked by 64ths, whole workgroups of them; the
+ * last one takes the rest. */
+static inline uint64_t zc_split_mark(const ZcSplit *s, uint64_t n, uint32_t p) {
+    uint64_t align = s->align != 0u ? s->align : 256u;
+    return p >= 64u ? n : n / 64u * p / align * align;
+}
+
+/* The device redoes [first, first + count) beside the CPU, which runs
+ * [from, from + rows), a range holding them: the two are compared bit for bit
+ * and the device's are dropped. The caller then waits for it no longer than
+ * `*wait` ns, which the wait is taken from. 1 = the same, 0 = unknown (refused,
+ * or not done in that time), -1 = different, and the device is not used
+ * again. */
+static inline int zc_split_compare(const ZcSplit *s, ZcSplitGroup *g, uint64_t first, uint64_t count, uint64_t from,
+                                   uint64_t rows, uint64_t *wait) {
+    uint64_t ticket = s->device->try_submit(s->device->ctx, g->device_group, first, count);
+    g->cpu(g->cpu_ctx, from, rows);
+    if (ticket == 0u) {
+        return 0;
+    }
+    uint64_t since = zc_split_now(s);
+    while (!s->device->done(s->device->ctx, ticket) && zc_split_now(s) - since < *wait) {
+    }
+    uint64_t waited = zc_split_now(s) - since;
+    *wait -= waited < *wait ? waited : *wait;
+    bool done = s->device->done(s->device->ctx, ticket);
+    bool same = true;
+    bool ok = s->device->try_collect(s->device->ctx, ticket, &same);
+    if (ok && !same) {
+        g->banned = 1u;
+        return -1;
+    }
+    return ok && done ? 1 : 0;
+}
+
+/* A check of a short call: the CPU runs every row, the device one sixteenth in
+ * each quarter of them, another one each time: after four checks it has matched
+ * on all rows, and only then are its results used. The end of each quarter goes
+ * first, where a loop's last rows are. A device that keeps the caller waiting,
+ * in all, twice what the n rows take the CPU is left alone for a while. The wait allows for a device that has rested (an i7's card:
+ * 11 ms more on a loop of 5). Its time is not used otherwise: beside the CPU a
+ * device can be much slower than alone (an M1: 35 to 41 ms for 23.5). */
+static inline void zc_split_verify(const ZcSplit *s, ZcSplitGroup *g, uint64_t first, uint64_t n,
                                    uint64_t cpu_ps) {
+    uint32_t at = 12u;
+    while (at != 0u && ((g->checked >> at) & 0xFu) == 0xFu) {
+        at -= 4u;
+    }
     uint64_t t0 = zc_split_now(s);
-    uint64_t ticket = s->device->try_submit(s->device->ctx, g->device_group, first, k);
-    g->cpu(g->cpu_ctx, first, n);
-    if (ticket != 0u) {
-        uint64_t limit = zc_split_add(t0, zc_split_mul(cpu_ps / 1000u, 3u));
-        while (!s->device->done(s->device->ctx, ticket) && zc_split_now(s) < limit) {
-        }
-        bool done = s->device->done(s->device->ctx, ticket);
-        bool same = true;
-        bool ok = s->device->try_collect(s->device->ctx, ticket, &same);
-        if (ok && !same) {
-            g->banned = 1u;
-        } else if (ok && done) {
-            g->verified = 1u;
+    uint64_t wait = zc_split_mul(cpu_ps / 1000u, 2u);
+    int result = 1;
+    for (uint32_t q = 0u; q < 64u; q += 16u) {
+        uint64_t from = zc_split_mark(s, n, q), to = zc_split_mark(s, n, q + 16u);
+        uint64_t lo = zc_split_mark(s, n, q + at), hi = zc_split_mark(s, n, q + at + 4u);
+        if (result == 1) {
+            result = zc_split_compare(s, g, first + lo, hi - lo, first + from, to - from, &wait);
         } else {
-            zc_split_later(g);
+            g->cpu(g->cpu_ctx, first + from, to - from);
         }
+    }
+    if (result == 1) {
+        g->checked |= (uint16_t)(0xFu << at);
+    } else if (result == 0) {
+        zc_split_later(g);
     }
     uint64_t ps = zc_split_ps(t0, zc_split_now(s));
     g->spent_ps = zc_split_add(g->spent_ps, ps);
     g->over_ps = zc_split_add(g->over_ps, ps > cpu_ps ? ps - cpu_ps : 0u);
-    return g->verified != 0u;
 }
 
 /* `k` rows rounded down to whole device workgroups, one at least. */
@@ -717,12 +762,11 @@ static inline uint64_t zc_split_rows(const ZcSplit *s, uint64_t k) {
  * while the CPU works from the front. A run that takes twice what the CPU would
  * is raced by the caller's device and is the last. Returns the rows sent. */
 static inline uint64_t zc_split_meet(const ZcSplit *s, ZcSplitGroup *g, uint64_t base, uint64_t front,
-                                     uint64_t back, uint64_t row_ps) {
+                                     uint64_t back, uint64_t row_ps, bool *stop) {
     uint64_t align = s->align != 0u ? s->align : 256u;
     uint64_t ticket = 0u, sent_ns = 0u, allowed_ns = 0u, start = 0u, count = 0u, rows = 0u;
-    bool stop = false;
     while (front < back || ticket != 0u) {
-        if (ticket == 0u && !stop && back - front >= 8u * align) {
+        if (ticket == 0u && !*stop && back - front >= 8u * align) {
             start = base + (back - (back - front) / 4u - base) / align * align;
             count = back - start;
             allowed_ns = zc_split_mul(zc_split_mul(count, row_ps) / 1000u, 2u);
@@ -744,10 +788,10 @@ static inline uint64_t zc_split_meet(const ZcSplit *s, ZcSplitGroup *g, uint64_t
             bool waited;
             if (!zc_split_trip(s, g, ticket, sent_ns, &go, &ret, &waited)) {
                 g->cpu(g->cpu_ctx, start, count); /* it failed: the CPU does them */
-                stop = true;
+                *stop = true;
             } else {
                 rows += count;
-                stop = zc_split_ps(sent_ns, zc_split_now(s)) / 1000u > allowed_ns;
+                *stop = zc_split_ps(sent_ns, zc_split_now(s)) / 1000u > allowed_ns;
             }
             ticket = 0u;
         }
@@ -757,9 +801,10 @@ static inline uint64_t zc_split_meet(const ZcSplit *s, ZcSplitGroup *g, uint64_t
 
 /* One of the first three calls of a kernel, if it is long enough to pay for the
  * device by itself: the CPU starts, and what a sixteenth of the rows took says
- * how long the call is. Then the device joins, its bits checked first on as
- * many rows beside the CPU. Returns false for a call that is left to the rule
- * on whole calls, true for one already done. */
+ * how long the call is. Then the device joins, but first redoes one 64th in
+ * each quarter of the rows beside the CPU (other ones at each such call); the
+ * CPU and the device share the rest. Returns false for a call that is left to
+ * the rule on whole calls, true for one already done. */
 static inline bool zc_split_long(const ZcSplit *s, ZcSplitWork *w) {
     ZcSplitGroup *g = w->group;
     uint64_t first = w->first, n = w->rows;
@@ -768,13 +813,12 @@ static inline bool zc_split_long(const ZcSplit *s, ZcSplitWork *w) {
     }
     ++g->calls;
     uint64_t long_ns = s->long_cpu_ns != 0u ? s->long_cpu_ns : UINT64_C(200000000);
-    uint64_t part = zc_split_rows(s, n / 16u);
     uint64_t row_ps = g->cpu_row_ps, done = 0u;
     uint64_t t0 = zc_split_now(s);
     if (row_ps == 0u) {
-        g->cpu(g->cpu_ctx, first, part);
-        done = part;
-        row_ps = zc_split_ps(t0, zc_split_now(s)) / part;
+        done = zc_split_rows(s, n / 16u);
+        g->cpu(g->cpu_ctx, first, done);
+        row_ps = zc_split_ps(t0, zc_split_now(s)) / done;
         row_ps = row_ps != 0u ? row_ps : 1u;
     }
     if (zc_split_mul(row_ps, n) / 1000u < long_ns) {
@@ -790,14 +834,40 @@ static inline bool zc_split_long(const ZcSplit *s, ZcSplitWork *w) {
         return true;
     }
     g->cpu_row_ps = row_ps;
-    if (g->verified == 0u) {
-        (void)zc_split_verify(s, g, first + done, part, part, zc_split_mul(part, row_ps));
-        done += part;
+
+    uint32_t at = 15u; /* the 64th of each quarter to check */
+    while (at != 0u && ((g->checked >> at) & 1u) != 0u) {
+        --at;
     }
-    if (g->verified != 0u) {
-        w->device_rows = zc_split_meet(s, g, first, first + done, first + n, row_ps);
-    } else {
-        g->cpu(g->cpu_ctx, first + done, n - done);
+    uint64_t lo[4], hi[4];
+    uint32_t stripes = 0u; /* checked, and so already run */
+    int result = 1;
+    for (uint32_t q = 0u; q < 64u && result == 1 && g->checked != 0xFFFFu; q += 16u) {
+        uint64_t a = zc_split_mark(s, n, q + at), b = zc_split_mark(s, n, q + at + 1u);
+        a = a > done ? a : done;
+        if (a < b) {
+            uint64_t wait = zc_split_mul(b - a, row_ps) / 1000u * 2u;
+            result = zc_split_compare(s, g, first + a, b - a, first + a, b - a, &wait);
+            lo[stripes] = a;
+            hi[stripes] = b;
+            ++stripes;
+        }
+    }
+    if (result == 1 && g->checked != 0xFFFFu) {
+        g->checked |= (uint16_t)(1u << at);
+    }
+    bool stop = result != 1; /* the device does not join: the CPU does the rest */
+    uint64_t from = done;
+    for (uint32_t i = 0u; i <= stripes; ++i) {
+        uint64_t to = i < stripes ? lo[i] : n;
+        if (to > from) {
+            if (result == 1) {
+                w->device_rows += zc_split_meet(s, g, first, first + from, first + to, row_ps, &stop);
+            } else {
+                g->cpu(g->cpu_ctx, first + from, to - from);
+            }
+        }
+        from = i < stripes ? hi[i] : to;
     }
     return true;
 }
@@ -898,12 +968,11 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
         zc_split_cpu_call(s, g, w->first, n, true);
         return;
     }
-    if (g->verified == 0u) {
+    if (g->checked != 0xFFFFu) {
         if (s->device->try_submit == NULL || s->device->try_collect == NULL) {
-            g->verified = 1u; /* nothing to check it with */
+            g->checked = 0xFFFFu; /* nothing to check it with */
         } else if (g->hold == 0u && (g->hold_gap == 0u || g->over_ps <= g->spent_ps / 20u)) {
-            uint64_t k = zc_split_rows(s, n / 4u);
-            (void)zc_split_verify(s, g, w->first, n, k, zc_split_mul(n, g->way_row_ps[ZC_SPLIT_CPU]));
+            zc_split_verify(s, g, w->first, n, zc_split_mul(n, g->way_row_ps[ZC_SPLIT_CPU]));
             return;
         } else {
             g->hold -= g->hold != 0u ? 1u : 0u;
