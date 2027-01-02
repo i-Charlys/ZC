@@ -1727,7 +1727,7 @@ class _Fn:
             self.emit("}")
             return
         if isinstance(other, CIf):
-            mark, saved = len(self.out), self.pre
+            mark, saved = len(self.out), list(self.pre)
             self.if_chain(other, "} else if")
             # A side effect in the nested condition cannot sit between `}` and `else`.
             if not self.out[mark].lstrip().startswith("} else if"):

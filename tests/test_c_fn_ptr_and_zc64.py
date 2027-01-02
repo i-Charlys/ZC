@@ -904,6 +904,38 @@ int main(void)
 }
 """
 
+ELSE_IF_EFFECT_C = r"""
+int comma(int a) { int n = 0; if (a == 0) n = 1; else if ((n++, a > 2)) n += 5; return 10 * a + n; }
+int post(int a) { int n = 0; if (a == 0) n = 1; else if (n++ == a) n += 5; else if (n++ > 0) n += 100; return 10 * a + n; }
+"""
+
+ELSE_IF_EFFECT_MAIN_C = r"""
+#include <stdio.h>
+int comma(int), post(int);
+int main(void)
+{
+	for (int a = 0; a < 5; a++)
+		printf("%d %d\n", comma(a), post(a));
+	return 0;
+}
+"""
+
+ELSE_IF_EFFECT_C = r"""
+int comma(int a) { int n = 0; if (a == 0) n = 1; else if ((n++, a > 2)) n += 5; return 10 * a + n; }
+int post(int a) { int n = 0; if (a == 0) n = 1; else if (n++ == a) n += 5; else if (n++ > 0) n += 100; return 10 * a + n; }
+"""
+
+ELSE_IF_EFFECT_MAIN_C = r"""
+#include <stdio.h>
+int comma(int), post(int);
+int main(void)
+{
+	for (int a = 0; a < 5; a++)
+		printf("%d %d\n", comma(a), post(a));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1394,6 +1426,14 @@ class TestNative64Zc(unittest.TestCase):
         self._same_output(VARIADIC_C, VARIADIC_C, VARIADIC_MAIN_C)
         zc = translate_unit(parse_c_source(VARIADIC_C), source=VARIADIC_C)
         self.assertIn("fn record(a0: const *i8, ...) -> i32", zc)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_else_if_condition_runs_its_side_effect_once(self) -> None:
+        self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_else_if_condition_runs_its_side_effect_once(self) -> None:
+        self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_auto_type_and_unaligned_loads(self) -> None:
