@@ -23,3 +23,59 @@ Règles :
 - C en `gcc` et `clang` `-O3 -march=native`, Rust `opt-level=3
   target-cpu=native`, avec et sans contrôle de débordement, ZC `--march native`
   avec `--cc gcc` et `--cc clang`. Médiane de 5 passages alternés.
+
+## Résultats
+
+VM Xeon AVX-512 à 4 cœurs, gcc 13.3, clang 18.1, rustc 1.100.1. Temps en ms,
+médiane de 5. Pour les relancer : `ZC=../../../bin/zc ./run.sh`.
+
+| programme | C gcc | C clang | Rust | Rust vérifié | ZC gcc | ZC clang |
+|---|---|---|---|---|---|---|
+| mots_petit | 188 | 191 | 218 | 218 | 304 | 277 |
+| mots_grand | 931 | 858 | 1929 | 1979 | 1180 | 1110 |
+| chaines_petit | 209 | 204 | 54 | 54 | 191 | 199 |
+| chaines_grand | 1036 | 981 | 355 | 352 | 1146 | 1233 |
+| ncorps_petit | 343 | 342 | 443 | 442 | 358 | 341 |
+| ncorps_grand | 108 | 108 | 109 | 109 | 109 | 108 |
+| graphe_petit | 113 | 106 | 122 | 122 | 130 | 134 |
+| graphe_grand | 1092 | 1022 | 1178 | 1235 | 1294 | 1457 |
+| file_petit | 468 | 460 | 235 | 219 | 507 | 532 |
+| file_grand | 1314 | 1230 | 1614 | 1609 | 1425 | 1446 |
+| allocs_petit | 157 | 196 | 212 | 208 | 122 | 154 |
+| allocs_grand | 805 | 866 | 961 | 944 | 366 | 467 |
+
+`allocs` ne compare pas la même chose : ZC n'a pas de tas, ses blocs viennent
+d'un tableau avec une liste des blocs libérés. Le même procédé écrit en C prend
+106 ms (gcc) ou 130 (clang) en petit, 256 ou 295 en grand. C'est donc une perte
+pour ZC, pas une victoire.
+
+## Toutes les pertes
+
+Meilleur ZC contre le meilleur des autres, de la plus grosse à la plus petite.
+
+| programme | écart | contre | cause |
+|---|---|---|---|
+| chaines_petit | 3,5 fois | Rust | pas de tri de chaînes dans la bibliothèque ZC : tri par fusion écrit à la main |
+| chaines_grand | 3,3 fois | Rust | pareil (ZC reste à 1,17 fois C) |
+| file_petit | 2,3 fois | Rust | pas de file de priorité dans la bibliothèque ; celle de Rust a un meilleur retrait que le tas de manuel |
+| mots_petit | 1,47 fois | C | même code qu'en C, cause pas encore cherchée |
+| allocs_grand | 1,43 fois | C avec le même procédé | cause pas encore cherchée |
+| mots_grand | 1,29 fois | C | même code qu'en C |
+| graphe_grand | 1,27 fois | C | même code qu'en C ; ZC avec clang est plus lent encore (1457) |
+| graphe_petit | 1,23 fois | C | pareil |
+| file_grand | 1,16 fois | C | même code qu'en C |
+| allocs_petit | 1,15 fois | C avec le même procédé | |
+
+## Ce que ZC a refusé ou raté
+
+- `while` refusé (E5001) dès que le compilateur ne voit pas la variable qui
+  progresse : cinq programmes sur six ont dû passer à `for ... { if ... break }`.
+- `push` et `pop` sont des noms réservés.
+- Pas de `sqrt` : il faut déclarer celui de C.
+- Pas de table de hachage, de file de priorité ni de tri de chaînes dans la
+  bibliothèque.
+- Passer une fonction nommée en argument fait planter le compilateur
+  (`AssertionError: unresolved var`).
+- En `f64`, `--cc gcc` et `--cc clang` ne donnent pas le même résultat :
+  clang fusionne multiplication et addition, gcc non. La réponse `ncorps_petit`
+  diffère pour cette raison (Rust ne fusionne pas non plus, C si).

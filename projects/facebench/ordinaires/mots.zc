@@ -1,0 +1,101 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+import "std/string"
+
+struct Slot {
+    at: i64
+    len: u32
+    n: u32
+}
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn count_words(const text: u8[], table: Slot[], repeat: i64) -> i64 {
+    cap := table.len
+    answer := 0
+    for _k in 0..repeat {
+        for s in 0..table.len { table[s] = Slot { at: 0, len: 0u32, n: 0u32 } }
+        distinct := 0
+        i := 0
+        // `while i < text.len` with a `continue` is refused (E5001)
+        for _item in 0..text.len {
+            if i >= text.len { break }
+            if text[i] == ' ' {
+                i += 1
+                continue
+            }
+            start := i
+            h := 14695981039346656037u64
+            while i < text.len && text[i] != ' ' {
+                h = (h ^ u64(text[i])) *% 1099511628211u64
+                i += 1
+            }
+            len := i - start
+            s := i64(h & u64(cap - 1))
+            // an open probe loop is refused (E5001): it is bounded by the table size
+            for _probe in 0..cap {
+                if table[s].n == 0u32 { break }
+                if i64(table[s].len) == len && str_eq(text[table[s].at..table[s].at + len], text[start..i]) { break }
+                s = (s + 1) & (cap - 1)
+            }
+            if table[s].n == 0u32 {
+                table[s].at = start
+                table[s].len = u32(len)
+                distinct += 1
+            }
+            table[s].n += 1u32
+        }
+        answer = distinct
+        for s in 0..table.len {
+            answer += i64(table[s].n) * i64(table[s].n) * i64(table[s].len)
+        }
+    }
+    answer
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, words: i64, vocab: i64, repeat: i64) -> i32 ! i32 {
+    voc_p := arena_carve_ptr(arena, u64(vocab * 16), 64u64)?
+    text_p := arena_carve_ptr(arena, u64(words * 16), 64u64)?
+    len_p := arena_carve_ptr(arena, u64(vocab * 4), 64u64)?
+    cap := 1 << 21
+    tab_p := arena_carve_ptr(arena, u64(cap) * u64(sizeof(Slot)), 64u64)?
+    voc: u8[] := raw { raw_slice(voc_p, vocab * 16) }
+    text: u8[] := raw { raw_slice(text_p, words * 16) }
+    vlen: i32[] := raw { raw_slice(len_p, vocab) }
+    table: Slot[] := raw { raw_slice(tab_p, cap) }
+    for i in 0..vocab {
+        vlen[i] = i32(3u64 + next(&rng) % 10u64)
+        for j in 0..i64(vlen[i]) { voc[i * 16 + j] = 'a' + u8(next(&rng) % 26u64) }
+    }
+    size := 0
+    for _i in 0..words {
+        w := i64(next(&rng) % u64(vocab))
+        for j in 0..i64(vlen[w]) { text[size + j] = voc[w * 16 + j] }
+        size += i64(vlen[w])
+        text[size] = ' '
+        size += 1
+    }
+    t := now_ns()
+    answer := count_words(text[0..size], table, repeat)
+    report(name, msname, t, answer)
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 30u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"mots_petit", c"mots_petit_ms", 1000000, 1000, 10)?
+    _b := one(arena, &rng, c"mots_grand", c"mots_grand_ms", 20000000, 500000, 1)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }
