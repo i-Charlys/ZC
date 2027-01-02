@@ -803,7 +803,8 @@ def detect_c_compiler(preference: str = "auto") -> str:
                 message="requested CompCert compiler `ccomp` not found in PATH",
             )
         return path
-    for cand in ("clang", "gcc", "cc", "clang-cl", "cl"):
+    first = ("gcc", "clang") if sys.platform == "win32" else ("clang", "gcc")
+    for cand in (*first, "cc", "clang-cl", "cl"):
         path = shutil.which(cand)
         if path is not None:
             return path
@@ -905,7 +906,9 @@ def resolve_cc_kind_and_prefix(
     if resolve_in_path:
         # clang gives the faster binary on most programs. Sanitizer builds stay on gcc,
         # which ships their runtimes; a clang package often installs without them.
-        order = ("clang", "gcc", "cc") if sanitize == "none" else ("gcc", "clang", "cc")
+        # The usual Clang on Windows targets MSVC, not MinGW: gcc stays first there.
+        gcc_first = sanitize != "none" or sys.platform == "win32"
+        order = ("gcc", "clang", "cc") if gcc_first else ("clang", "gcc", "cc")
         for cand in order:
             auto_bin = shutil.which(cand)
             if auto_bin is not None:

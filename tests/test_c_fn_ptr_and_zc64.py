@@ -904,6 +904,61 @@ int main(void)
 }
 """
 
+ELSE_IF_EFFECT_C = r"""
+int comma(int a) { int n = 0; if (a == 0) n = 1; else if ((n++, a > 2)) n += 5; return 10 * a + n; }
+int post(int a) { int n = 0; if (a == 0) n = 1; else if (n++ == a) n += 5; else if (n++ > 0) n += 100; return 10 * a + n; }
+"""
+
+ELSE_IF_EFFECT_MAIN_C = r"""
+#include <stdio.h>
+int comma(int), post(int);
+int main(void)
+{
+	for (int a = 0; a < 5; a++)
+		printf("%d %d\n", comma(a), post(a));
+	return 0;
+}
+"""
+
+ELSE_IF_EFFECT_C = r"""
+int comma(int a) { int n = 0; if (a == 0) n = 1; else if ((n++, a > 2)) n += 5; return 10 * a + n; }
+int post(int a) { int n = 0; if (a == 0) n = 1; else if (n++ == a) n += 5; else if (n++ > 0) n += 100; return 10 * a + n; }
+"""
+
+ELSE_IF_EFFECT_MAIN_C = r"""
+#include <stdio.h>
+int comma(int), post(int);
+int main(void)
+{
+	for (int a = 0; a < 5; a++)
+		printf("%d %d\n", comma(a), post(a));
+	return 0;
+}
+"""
+
+ASSIGN_VALUE_C = r"""
+char *copy(char *d, const char *s) { while ((*d++ = *s++) != 0) ; return --d; }
+int fill(int *a, int n) { int i = 0, sum = 0; while (i < n) sum += (a[i++] = 3); return 100 * sum + i; }
+struct cur { int *p; int v; };
+int through(struct cur *c, int *out) { int r = (c->p++)[0] + (*out++ = c->v++) + *(c->p); return 1000 * r + c->v; }
+"""
+
+ASSIGN_VALUE_MAIN_C = r"""
+#include <stdio.h>
+struct cur { int *p; int v; };
+char *copy(char *, const char *);
+int fill(int *, int), through(struct cur *, int *);
+int main(void)
+{
+	char buf[32];
+	int a[8] = { 0 }, data[4] = { 5, 6, 7, 8 }, out[2] = { 0 };
+	struct cur c = { data, 9 };
+	char *end = copy(buf, "translated");
+	printf("%s %d %d %d %d %d\n", buf, (int)(end - buf), fill(a, 8), through(&c, out), out[0], (int)(c.p - data));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1394,6 +1449,18 @@ class TestNative64Zc(unittest.TestCase):
         self._same_output(VARIADIC_C, VARIADIC_C, VARIADIC_MAIN_C)
         zc = translate_unit(parse_c_source(VARIADIC_C), source=VARIADIC_C)
         self.assertIn("fn record(a0: const *i8, ...) -> i32", zc)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_else_if_condition_runs_its_side_effect_once(self) -> None:
+        self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_else_if_condition_runs_its_side_effect_once(self) -> None:
+        self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_value_of_an_assignment_moves_its_pointer_once(self) -> None:
+        self._same_output(ASSIGN_VALUE_C, ASSIGN_VALUE_C, ASSIGN_VALUE_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_auto_type_and_unaligned_loads(self) -> None:

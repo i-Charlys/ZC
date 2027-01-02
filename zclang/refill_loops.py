@@ -49,8 +49,10 @@ _MIN_ROUNDS = 64
 _ENTRY_BOUND = 1 << 31
 _MAX = (1 << 63) - 1
 
-PREAMBLE = """#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && defined(__OPTIMIZE__) && \\
-    !defined(ZC_NO_LANES) && !defined(ZC_RT_FORCE_SCALAR_SIMD)
+PREAMBLE = """/* MinGW GCC does not align the stack for 32 and 64 byte vectors (GCC bug 54412). */
+#if (defined(__GNUC__) || defined(__clang__)) && defined(__x86_64__) && defined(__OPTIMIZE__) && \\
+    !defined(ZC_NO_LANES) && !defined(ZC_RT_FORCE_SCALAR_SIMD) && \\
+    !(defined(_WIN32) && !defined(__clang__))
 #if defined(__AVX512F__)
 #define ZC_REFILL_W 8
 #define ZC_REFILL_TARGET
