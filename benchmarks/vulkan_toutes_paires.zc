@@ -1,0 +1,38 @@
+import "std/io"
+import "std/time"
+
+// Pour chaque point, la somme des carrés des écarts à tous les autres :
+// 16384 x 16384 = 268 millions de paires par appel, 200 appels.
+// Voir docs/vulkan_mesures.md.
+fn kernel(out: u32[], x: const u32[], n: u32) {
+    par(gpu) for i in 0u32..n {
+        xi := x[i]
+        acc := 0u32
+        for j in 0u32..n {
+            d := xi -% x[j]
+            acc = acc +% d *% d
+        }
+        out[i] = acc
+    }
+}
+
+fn main() -> i32 {
+    x: u32[16384] := [..0]
+    out: u32[16384] := [..0]
+    for i in 0..16384u32 {
+        x[i] = i *% 7919u32
+    }
+    for r in 0..200u32 {
+        x[0] = r
+        t0 := now_ns()
+        kernel(out[0..16384], x[0..16384], 16384u32)
+        t1 := now_ns()
+        print_i64("ns", i64(t1 - t0))
+    }
+    h := 2166136261u32
+    for i in 0..16384u32 {
+        h = (h ^ out[i]) *% 16777619u32
+    }
+    print_i64("hash", i64(h))
+    0
+}
