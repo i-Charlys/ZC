@@ -130,6 +130,10 @@ typedef struct ZcColDesc {
     uint32_t elem_align;
 } ZcColDesc;
 
+/* Offset of a column in its arena: a cache line, so that no vector load of an
+ * aligned arena straddles two. */
+#define ZC_TABLE_COL_ALIGN ((size_t)64u)
+
 typedef struct ZcStatePartition {
     uint32_t count;
     uint32_t cap;
@@ -137,6 +141,7 @@ typedef struct ZcStatePartition {
     size_t   col_data_off[ZC_TABLE_MAX_COLS];
     size_t   dirty_bits_off[ZC_TABLE_MAX_COLS];
     uint32_t dirty_count[ZC_TABLE_MAX_COLS];
+    uint32_t marked[ZC_TABLE_MAX_COLS]; /* rows `0..marked` are known dirty */
 } ZcStatePartition;
 
 typedef struct ZcStateTable {
@@ -373,8 +378,8 @@ static inline size_t zc_table_required_bytes(
         off = zc_table_align_up(off, 4u) + (size_t)max_rows * sizeof(uint32_t);
         for (c = 0u; c < num_cols; ++c) {
             size_t al = (cols[c].elem_align >= 1u) ? (size_t)cols[c].elem_align : 1u;
-            if (al < 8u) {
-                al = 8u;
+            if (al < ZC_TABLE_COL_ALIGN) {
+                al = ZC_TABLE_COL_ALIGN;
             }
             off = zc_table_align_up(off, al) + (size_t)max_rows * (size_t)cols[c].elem_size;
         }
@@ -472,8 +477,8 @@ static inline int zc_table_init(
 
         for (c = 0u; c < num_cols; ++c) {
             size_t al = (cols[c].elem_align >= 1u) ? (size_t)cols[c].elem_align : 1u;
-            if (al < 8u) {
-                al = 8u;
+            if (al < ZC_TABLE_COL_ALIGN) {
+                al = ZC_TABLE_COL_ALIGN;
             }
             off = zc_table_align_up(off, al);
             p->col_data_off[c] = off;
@@ -536,8 +541,12 @@ static inline void zc_table_mark_dirty_range(
     if (n != 0u) {
         tbl->content_id = 0u;
     }
+    /* A loop run again and again marks the same rows: look only past them. */
+    if (tbl->states[state].marked[col] >= n) {
+        return;
+    }
     words = zc_table_dirty_bits_ptr(tbl, state, col);
-    for (w = 0u; w < (n + 63u) / 64u; ++w) {
+    for (w = tbl->states[state].marked[col] / 64u; w < (n + 63u) / 64u; ++w) {
         uint64_t want = (w < n / 64u) ? UINT64_MAX : (UINT64_C(1) << (n & 63u)) - UINT64_C(1);
         uint64_t fresh = want & ~words[w];
         words[w] |= want;
@@ -546,6 +555,7 @@ static inline void zc_table_mark_dirty_range(
         }
     }
     tbl->states[state].dirty_count[col] += added;
+    tbl->states[state].marked[col] = n;
 }
 
 static inline void zc_table_unmark_dirty(
@@ -567,6 +577,9 @@ static inline void zc_table_unmark_dirty(
     words    = zc_table_dirty_bits_ptr(tbl, state, col);
     if ((words[word_idx] & bit) != 0u) {
         words[word_idx] &= ~bit;
+        if (tbl->states[state].marked[col] > dense_idx) {
+            tbl->states[state].marked[col] = dense_idx;
+        }
         if (tbl->states[state].dirty_count[col] > 0u) {
             tbl->states[state].dirty_count[col]--;
         }
@@ -588,6 +601,7 @@ static inline void zc_table_clear_dirty_col(
         (size_t)tbl->dirty_words * sizeof(uint64_t)
     );
     tbl->states[state].dirty_count[col] = 0u;
+    tbl->states[state].marked[col] = 0u;
     tbl->dirty_epoch++;
 }
 
@@ -606,6 +620,7 @@ static inline void zc_table_clear_all_dirty(ZcStateTable *tbl) {
                 (size_t)tbl->dirty_words * sizeof(uint64_t)
             );
             tbl->states[s].dirty_count[c] = 0u;
+            tbl->states[s].marked[c] = 0u;
         }
     }
     tbl->dirty_epoch++;
@@ -762,6 +777,18 @@ static inline uint32_t zc_table_next_gen(uint32_t g) {
     return (ng == 0u) ? 1u : ng;
 }
 
+/* A cell of the usual sizes is one store; `memset` of an unknown size is a call. */
+static inline void zc_table_zero_cell(uint8_t *cell, size_t esz) {
+    uint64_t zero = UINT64_C(0);
+    switch (esz) {
+        case 1u: *cell = 0u; break;
+        case 2u: memcpy(cell, &zero, 2u); break;
+        case 4u: memcpy(cell, &zero, 4u); break;
+        case 8u: memcpy(cell, &zero, 8u); break;
+        default: memset(cell, 0, esz); break;
+    }
+}
+
 static inline int zc_table_spawn(
     ZcStateTable *tbl,
     uint32_t state,
@@ -798,7 +825,7 @@ static inline int zc_table_spawn(
 
     for (c = 0u; c < tbl->num_cols; ++c) {
         size_t esz = (size_t)tbl->cols[c].elem_size;
-        memset(zc_table_col_bytes_ptr(tbl, state, c) + (size_t)didx * esz, 0, esz);
+        zc_table_zero_cell(zc_table_col_bytes_ptr(tbl, state, c) + (size_t)didx * esz, esz);
         zc_table_mark_dirty(tbl, state, c, didx);
     }
 
@@ -1317,6 +1344,7 @@ static inline int zc_table_restore(
         tbl->states[s].count = snap->state_counts[s];
         for (c = 0u; c < tbl->num_cols; ++c) {
             tbl->states[s].dirty_count[c] = snap->state_dirty_counts[s][c];
+            tbl->states[s].marked[c] = 0u;
         }
     }
     return ZC_TABLE_OK;
@@ -1361,6 +1389,7 @@ static inline int zc_table_fork(
         dst_tbl->states[s].count = src_tbl->states[s].count;
         for (c = 0u; c < src_tbl->num_cols; ++c) {
             dst_tbl->states[s].dirty_count[c] = src_tbl->states[s].dirty_count[c];
+            dst_tbl->states[s].marked[c] = src_tbl->states[s].marked[c];
         }
     }
     return ZC_TABLE_OK;
