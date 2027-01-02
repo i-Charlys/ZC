@@ -436,6 +436,7 @@ static inline void zc_vk_team(ZcVkRows *rows, uint32_t n, void (*lead)(ZcVkRows 
     pthread_t threads[ZC_PAR_MAX_THREADS];
     ZcVkHand hands[ZC_PAR_MAX_THREADS];
     uint32_t started = 0;
+    const uint64_t from = zc_vk_trace() ? zc_vk_now() : 0u;
     while (started + 1 < n && started + 1 < ZC_PAR_MAX_THREADS) {
         hands[started].rows = rows;
         hands[started].id = started + 1;
@@ -443,6 +444,11 @@ static inline void zc_vk_team(ZcVkRows *rows, uint32_t n, void (*lead)(ZcVkRows 
             break;
         }
         started += 1;
+    }
+    /* A start this slow holds back the whole run: worth a line. */
+    if (from != 0u && zc_vk_now() - from > UINT64_C(2000000)) {
+        fprintf(stderr, "zc-vk: starting %u cpu threads took %llu us\n", started,
+                (unsigned long long)((zc_vk_now() - from) / 1000u));
     }
     if (lead != NULL) {
         lead(rows, arg);
@@ -456,17 +462,29 @@ static inline void zc_vk_team(ZcVkRows *rows, uint32_t n, void (*lead)(ZcVkRows 
 #endif /* ZC_VK_AVAILABLE */
 
 #ifdef ZC_VK_AVAILABLE
+typedef struct {
+    ZcVkRows *rows;
+    void (*lead)(ZcVkRows *rows, void *arg);
+    void *arg;
+} ZcVkKept;
+
 static inline void zc_vk_kept_part(int64_t lo, int64_t hi, uint32_t worker, void *ctx) {
     (void)worker;
+    const ZcVkKept *t = (const ZcVkKept *)ctx;
     for (int64_t id = lo; id < hi; ++id) {
-        zc_vk_hand((ZcVkRows *)ctx, (uint32_t)id);
+        if (id == 0 && t->lead != NULL) {
+            t->lead(t->rows, t->arg);
+        }
+        zc_vk_hand(t->rows, (uint32_t)id);
     }
 }
 
-/* The queue on the shared pool's threads, which stay from one call to the next. */
-static inline void zc_vk_team_kept(ZcVkRows *rows, uint32_t n) {
-    n = zc_vk_hands(rows, n, 0);
-    zc_par_for_range(0, (int64_t)n, 1, n, zc_vk_kept_part, rows);
+/* The queue on the shared pool's threads, which stay from one call to the next;
+ * `lead` as for zc_vk_team. */
+static inline void zc_vk_team_kept(ZcVkRows *rows, uint32_t n, void (*lead)(ZcVkRows *rows, void *arg), void *arg) {
+    n = zc_vk_hands(rows, n, lead != NULL);
+    ZcVkKept t = {rows, lead, arg};
+    zc_par_for_range(0, (int64_t)n, 1, n, zc_vk_kept_part, &t);
     pthread_mutex_destroy(&rows->lock);
 }
 
@@ -540,7 +558,7 @@ static inline void zc_vk_cpu_run(int64_t lo, int64_t hi, ZcParRangeFn fn, void *
         const int kept = zc_vk_pick_team(pick, hi - lo, &timed);
         const uint64_t from = timed ? zc_vk_now() : 0u;
         if (kept) {
-            zc_vk_team_kept(&rows, nthreads);
+            zc_vk_team_kept(&rows, nthreads, NULL, NULL);
         } else {
             zc_vk_team(&rows, nthreads, NULL, NULL);
         }
@@ -1660,7 +1678,13 @@ static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi, int han
     ZcVkRows rows;
     zc_vk_rows_open(&rows, lo, hi, l->fn, l->ctx, zc_vk_cost(l->k));
     ZcVkColdStart cold = {l, lo, hi, hi, hand_over};
-    zc_vk_team(&rows, hi - lo > rows.bite ? zc_vk_threads() : 1u, zc_vk_cold_lead, &cold);
+    const uint32_t nthreads = hi - lo > rows.bite ? zc_vk_threads() : 1u;
+    const char *team = getenv("ZC_VK_TEAM"); /* kept: start no thread while the driver starts */
+    if (team != NULL && team[0] == 'k') {
+        zc_vk_team_kept(&rows, nthreads, zc_vk_cold_lead, &cold);
+    } else {
+        zc_vk_team(&rows, nthreads, zc_vk_cold_lead, &cold);
+    }
     if (zc_vk_trace()) {
         fprintf(stderr, "zc-vk: cpu [%lld,%lld) (%s)\n", (long long)lo, (long long)cold.first,
                 zc_vk_warm(l->k) == -1 ? "no usable Vulkan device" : "the device is being set up");
