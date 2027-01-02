@@ -314,6 +314,9 @@ fn main() -> i64 {
 """
 
 
+UBSAN = "none" if sys.platform == "win32" else "ubsan"  # MinGW ships no libubsan
+
+
 def run(src: str, td: Path, tag: str, **kw) -> tuple[str, str]:
     out = td / tag
     rc, c_code, _, _ = compile_source(src, filename=str(td / f"{tag}.zc"), out_bin=str(out), **kw)
@@ -336,7 +339,7 @@ def main() -> int:
         td = Path(d)
         for round_body, takes_diffs in ((PLAIN_ROUND, False), (DIFF_ROUND, True)):
             src = program(round_body)
-            for tag, kw in (("o3", {"opt": "O3"}), ("ubsan", {"opt": "O1", "sanitize": "ubsan"})):
+            for tag, kw in (("o3", {"opt": "O3"}), ("ubsan", {"opt": "O1", "sanitize": UBSAN})):
                 out, c_code = run(src, td, f"{tag}{int(takes_diffs)}", **kw)
                 same_tables(out)
             # A is written in place, B through the setters.
@@ -347,12 +350,12 @@ def main() -> int:
             assert "zc_table_mark_dirty_range(zc_coltbl_" in c_code
 
         # 300 rows of 30201, and 4 of them 60108 more.
-        for tag, kw in (("i3", {"opt": "O3"}), ("iubsan", {"opt": "O1", "sanitize": "ubsan"})):
+        for tag, kw in (("i3", {"opt": "O3"}), ("iubsan", {"opt": "O1", "sanitize": UBSAN})):
             out, _ = run(INSIDE, td, tag, **kw)
             assert out.split()[-1] == "9300732", out
 
         src = CALLS.replace("{U}", "U").replace("{V}", "V")
-        for tag, kw in (("c3", {"opt": "O3"}), ("cubsan", {"opt": "O1", "sanitize": "ubsan"})):
+        for tag, kw in (("c3", {"opt": "O3"}), ("cubsan", {"opt": "O1", "sanitize": UBSAN})):
             out, c_code = run(src, td, tag, **kw)
             same_tables(" ".join(w for line in out.splitlines() if not line.startswith("note") for w in line.split()))
         assert "zc_tbl_U_store_col_2(zc_out_" in c_code

@@ -63,6 +63,22 @@ extern "C" {
 #define ZC_TABLE_ERR_INVALID_HANDLE  (-3)
 #define ZC_TABLE_ERR_BOUNDS          (-4)
 #define ZC_TABLE_ERR_LAYOUT_MISMATCH (-5)
+#define ZC_TABLE_ERR_WRONG_BASE      (-6)
+
+/*
+ * Which contents a table holds. A number names one state of one table: taking a
+ * snapshot or a diff gives the table one, copies keep it, and any write drops it
+ * (0). A patch leads from one number to another and applies to no other.
+ */
+static uint64_t zc_table_last_content_id ZC_TABLE_UNUSED;
+
+static inline uint64_t zc_table_new_content_id(void) {
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)
+    return __atomic_add_fetch(&zc_table_last_content_id, UINT64_C(1), __ATOMIC_RELAXED);
+#else
+    return ++zc_table_last_content_id;
+#endif
+}
 
 static inline size_t zc_table_align_up(size_t n, size_t align) {
     return (n + (align - 1u)) & ~(align - 1u);
@@ -131,6 +147,7 @@ typedef struct ZcStateTable {
     uint32_t         free_count;
     uint32_t         dirty_words;
     uint64_t         dirty_epoch;
+    uint64_t         content_id; /* 0: written since it was last named */
     ZcColDesc        cols[ZC_TABLE_MAX_COLS];
     ZcSlotMeta      *slots;
     uint32_t        *free_stack;
@@ -150,6 +167,7 @@ typedef struct ZcTableSnapshot {
     uint32_t  free_count;
     uint32_t  dirty_words;
     uint64_t  dirty_epoch;
+    uint64_t  content_id;
     uint32_t  state_counts[ZC_TABLE_MAX_STATES];
     uint32_t  state_dirty_counts[ZC_TABLE_MAX_STATES][ZC_TABLE_MAX_COLS];
     ZcColDesc cols[ZC_TABLE_MAX_COLS];
@@ -181,6 +199,8 @@ typedef struct ZcTableCellDelta {
 } ZcTableCellDelta;
 
 typedef struct ZcTablePatch {
+    uint64_t          base_id;   /* contents it was diffed from */
+    uint64_t          result_id; /* contents it leads to */
     uint32_t          max_rows;
     uint32_t          num_states;
     uint32_t          num_cols;
@@ -286,6 +306,7 @@ static inline uint8_t *zc_table_col_bytes_ptr(
     uint32_t col
 ) {
     ZC_TABLE_SETTLE_COL(tbl, state, col);
+    tbl->content_id = 0u; /* the caller may write */
     return tbl->arena_base + tbl->states[state].col_data_off[col];
 }
 
@@ -487,6 +508,7 @@ static inline void zc_table_mark_dirty(
         dense_idx >= tbl->max_rows) {
         return;
     }
+    tbl->content_id = 0u;
     word_idx = dense_idx >> 6u;
     bit      = UINT64_C(1) << (dense_idx & 63u);
     words    = zc_table_dirty_bits_ptr(tbl, state, col);
@@ -510,6 +532,9 @@ static inline void zc_table_mark_dirty_range(
 
     if (tbl == NULL || state >= tbl->num_states || col >= tbl->num_cols || n > tbl->max_rows) {
         return;
+    }
+    if (n != 0u) {
+        tbl->content_id = 0u;
     }
     words = zc_table_dirty_bits_ptr(tbl, state, col);
     for (w = 0u; w < (n + 63u) / 64u; ++w) {
@@ -792,6 +817,7 @@ static inline void zc_table_swap_remove_from_partition(
     uint32_t          last_idx = --part->count;
     uint32_t          c;
 
+    tbl->content_id = 0u;
     if (remove_idx != last_idx) {
         uint32_t *d2s        = zc_table_dense_to_slot_ptr(tbl, state);
         uint32_t  moved_slot = d2s[last_idx];
@@ -1197,6 +1223,15 @@ static inline bool zc_table_layout_matches_snap(
     return true;
 }
 
+/* The number of what `tbl` holds now, giving it one if it has none. */
+static inline uint64_t zc_table_name_contents(const ZcStateTable *tbl) {
+    ZcStateTable *named = (ZcStateTable *)(uintptr_t)tbl;
+    if (named->content_id == 0u) {
+        named->content_id = zc_table_new_content_id();
+    }
+    return named->content_id;
+}
+
 static inline int zc_table_snapshot(
     const ZcStateTable *tbl,
     ZcTableSnapshot *snap,
@@ -1222,6 +1257,7 @@ static inline int zc_table_snapshot(
     snap->free_count     = tbl->free_count;
     snap->dirty_words    = tbl->dirty_words;
     snap->dirty_epoch    = tbl->dirty_epoch;
+    snap->content_id     = zc_table_name_contents(tbl);
     snap->data           = buf;
     snap->data_bytes     = tbl->arena_bytes;
     snap->slots_off      = (size_t)((const uint8_t *)tbl->slots - tbl->arena_base);
@@ -1275,6 +1311,7 @@ static inline int zc_table_restore(
     tbl->total_live  = snap->total_live;
     tbl->free_count  = snap->free_count;
     tbl->dirty_epoch = snap->dirty_epoch;
+    tbl->content_id  = snap->content_id;
 
     for (s = 0u; s < tbl->num_states; ++s) {
         tbl->states[s].count = snap->state_counts[s];
@@ -1318,6 +1355,7 @@ static inline int zc_table_fork(
     dst_tbl->total_live  = src_tbl->total_live;
     dst_tbl->free_count  = src_tbl->free_count;
     dst_tbl->dirty_epoch = src_tbl->dirty_epoch;
+    dst_tbl->content_id  = zc_table_name_contents(src_tbl);
 
     for (s = 0u; s < src_tbl->num_states; ++s) {
         dst_tbl->states[s].count = src_tbl->states[s].count;
@@ -1452,6 +1490,8 @@ static inline int zc_table_diff(
         return ZC_TABLE_ERR_BOUNDS;
     }
 
+    out_patch->base_id          = base_snap->content_id;
+    out_patch->result_id        = zc_table_name_contents(cur_tbl);
     out_patch->num_cols         = cur_tbl->num_cols;
     out_patch->new_total_live   = cur_tbl->total_live;
     out_patch->new_free_count   = cur_tbl->free_count;
@@ -1581,7 +1621,13 @@ static inline int zc_table_apply_patch(
         patch->max_rows != tbl->max_rows) {
         return ZC_TABLE_ERR_LAYOUT_MISMATCH;
     }
+    /* A patch lists what changed: on other rows than its own it would leave some
+     * twice and lose others. Refused before anything is written. */
+    if (tbl->content_id == 0u || tbl->content_id != patch->base_id) {
+        return ZC_TABLE_ERR_WRONG_BASE;
+    }
 
+    tbl->content_id = 0u; /* half written, should the patch be bad */
     tbl->total_live = patch->new_total_live;
     tbl->free_count = patch->new_free_count;
 
@@ -1635,6 +1681,7 @@ static inline int zc_table_apply_patch(
         zc_table_mark_dirty(tbl, (uint32_t)cd->state, (uint32_t)cd->col, cd->dense_idx);
     }
 
+    tbl->content_id = patch->result_id;
     return ZC_TABLE_OK;
 }
 

@@ -222,6 +222,16 @@ static int test_mech1_ghost_core(void) {
     uint64_t gho_chain = zc_sc_ghost_chain_walk(
         g_m1_next, g_m1_table, M1_TABLE_LEN, g_m1_perm[0], M1_STEPS, init_state, 64u, &st_chain);
     uint64_t t4 = now_ns();
+    /* The helper is a real thread: on a loaded machine it can start after the walk has ended
+     * and prefetch nothing (seen on macOS runners). Give it more walks before failing. */
+    for (int again = 0; again < 200 && st_sparse.prefetches_issued == 0u; ++again) {
+        gho_sparse = zc_sc_ghost_sparse_walk(
+            g_m1_indices, M1_STEPS, g_m1_table, M1_TABLE_LEN, init_state, 64u, &st_sparse);
+    }
+    for (int again = 0; again < 200 && st_chain.prefetches_issued == 0u; ++again) {
+        gho_chain = zc_sc_ghost_chain_walk(
+            g_m1_next, g_m1_table, M1_TABLE_LEN, g_m1_perm[0], M1_STEPS, init_state, 64u, &st_chain);
+    }
     uint64_t alloc_hits = zc_test_trap_end();
 
     CHECK(ser_sparse == gho_sparse, "Ghost sparse-gather full parity mismatch");
