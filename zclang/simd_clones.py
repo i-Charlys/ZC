@@ -34,8 +34,10 @@ from zclang.typesys import parse_int_prim_name
 MIN_TRIP = 32
 
 PREAMBLE = [
+    "/* MinGW GCC does not align the stack for 32 and 64 byte vectors (GCC bug 54412). */",
     "#if defined(__x86_64__) && defined(__GNUC__) && !defined(__TINYC__) && \\",
-    "    defined(__OPTIMIZE__) && !defined(__AVX2__) && !defined(ZC_NO_SIMD_CLONES)",
+    "    defined(__OPTIMIZE__) && !defined(__AVX2__) && !defined(ZC_NO_SIMD_CLONES) && \\",
+    "    !(defined(_WIN32) && !defined(__clang__))",
     # the copy is analysed with unknown arguments: constants pushed into it
     # only add false -Werror reports from gcc
     "#ifdef __clang__",
