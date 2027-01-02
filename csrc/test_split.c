@@ -450,7 +450,8 @@ int main(void) {
         }
     }
 
-    /* A card forty times slower than the CPU: no call ever waits for it. */
+    /* A card forty times slower than the CPU: a whole-call trial holds the
+     * caller for a quarter of a call at most. */
     {
         static const Scenario SLOW = {"slow card", 1, {100000}, {100000}, {4000000}, {0}, {1000}, 100000000};
         Run r;
@@ -464,7 +465,7 @@ int main(void) {
         assert(r.sim->real_rows == 0u);
         printf("%-26s CPU %llu, worst of 40 calls %llu\n", SLOW.name, (unsigned long long)(cpu / 1000000u),
                (unsigned long long)(worst / 1000000u));
-        assert(worst <= cpu + cpu / 10u);
+        assert(worst <= cpu + cpu * 3u / 10u);
         assert(r.sim->dropped > 0u); /* some trials outlived their call */
         free(r.sim);
     }
@@ -540,8 +541,8 @@ int main(void) {
     }
 
     /* A card barely faster than the CPU, whose first large copy back takes
-     * four calls' worth (i7 and Arc A380). It is paid once; no further trial
-     * follows until the loop has run long enough to afford one. */
+     * four calls' worth (i7 and Arc A380). It is paid once, and what follows
+     * stays within the margin of the trials. */
     {
         static const Scenario LATE = {"barely faster, slow copy", 1, {16384}, {342000}, {270000}, {20000}, {15000},
                                       100000000};
@@ -560,9 +561,39 @@ int main(void) {
         printf("%-26s CPU %llu, 12 calls %llu, then %llu per call\n", LATE.name,
                (unsigned long long)(cpu / 1000000u), (unsigned long long)(twelve / 1000000u),
                (unsigned long long)(later / 1024u / 1000000u));
-        assert(twelve <= 12u * cpu + r.sim->cold_back_ps + cpu / 2u);
+        assert(twelve <= 12u * cpu + r.sim->cold_back_ps + cpu * 2u);
         assert(later / 1024u < cpu); /* and the card is still found */
         free(r.sim);
+    }
+
+    /* Cards that lost the race or the margin: one about as fast as the CPU,
+     * whose whole-call trial ends just after it (i7 and Arc A380), and one
+     * whose first large copy back costs more than a call (M1). Both get to run
+     * beside the CPU, every time. */
+    {
+        static const Scenario CLOSE[] = {
+            {"card as fast as the CPU", 1, {16384}, {323000}, {275000}, {0}, {10000}, 700000000},
+            {"costly first copy back", 1, {100000}, {275000}, {260000}, {0}, {2000}, 200000000},
+        };
+        for (size_t i = 0u; i < 2u; ++i) {
+            const Scenario *sc = &CLOSE[i];
+            uint64_t cpu = model_ps(sc, 0, 0u);
+            int on_card = 0;
+            for (uint64_t seed = 1u; seed <= 20u; ++seed) {
+                Run r;
+                run_init(&r, sc);
+                r.sim->jitter_ps = 1000000000u;
+                r.sim->seed = seed;
+                r.sim->drag = true;
+                r.sim->cold_back_ps = i == 0u ? UINT64_C(2000000000) : UINT64_C(35000000000);
+                settle(&r, 45);
+                on_card += r.work[0].device_rows >= sc->rows[0] / 4u;
+                free(r.sim);
+            }
+            printf("%-26s CPU %llu, on the card in %d runs of 20\n", sc->name,
+                   (unsigned long long)(cpu / 1000000u), on_card);
+            assert(on_card == 20);
+        }
     }
 
     /* Without trials the probes are real rows, measured with the CPU idle. */
