@@ -18843,7 +18843,10 @@ class _C11Codegen:
                 _walk(node.body, (*loops, node))
                 return
             # these may run what they hold any number of times
-            many = isinstance(node, (WhileStmt, ForEachStmt, ParForStmt, ParReduceExpr, ClosureExpr, ParallelExpr))
+            many = isinstance(node, (
+                WhileStmt, ForEachStmt, ParForStmt, ParReduceExpr, ClosureExpr, ParallelExpr,
+                ArrayFillExpr, ArrayRepeatExpr,
+            ))
             inside = (*loops, None) if many else loops
             for f in fields(node):
                 _walk(getattr(node, f.name), inside)
