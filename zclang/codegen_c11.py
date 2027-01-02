@@ -17715,6 +17715,13 @@ class _C11Codegen:
         if ct.kind == "extern":
             arg_vals = [self._emit_expr(a) for a in expr.args]
             ret_ty = self.tc.type_of(expr)
+            ext = self.tc.extern_fns.get(ct.name)
+            if ext is not None and ext.is_variadic:
+                # `%ld` is an i64 wherever `long` has 64 bits, also where `int64_t` is `long long`.
+                for i in range(len(ext.params), len(arg_vals)):
+                    ty = self.tc.type_of(expr.args[i])
+                    if isinstance(ty, PrimTy) and ty.name in ("i64", "isize", "u64", "usize"):
+                        arg_vals[i] = f"ZC_VA_{'S' if ty.name[0] == 'i' else 'U'}64({arg_vals[i]})"
             call_str = f"{ct.name}(" + ", ".join(arg_vals) + ")"
             if is_unit_or_void(ret_ty):
                 self._emit_line(call_str + ";")

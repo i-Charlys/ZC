@@ -14,6 +14,9 @@ void *memset(void *, int, unsigned long);
  * theirs "long" (size_t), which is the same ABI but not the same C type. */
 #define uint64_t unsigned long
 #define int64_t long
+/* int64_t is "long" here already: nothing to convert after a C `...`. */
+#define ZC_VA_S64(x) (x)
+#define ZC_VA_U64(x) (x)
 
 #ifndef UINT64_C
 #define INT64_C(c) c##LL

@@ -245,7 +245,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/zc_ci_verify.py --zero-malloc-audit --check-rustc-bridge --check-docs-truth
-          python3 -B scripts/zc_ci_verify.py --run-tests-dir --portable-only
+          # test_block_loops.py builds some hundred programs: six to eight minutes alone.
+          python3 -B scripts/zc_ci_verify.py --run-tests-dir --portable-only --timeout 900
           python3 -B python/test_zc_install_and_doctor.py
           python3 -B python/test_zc_lsp_and_fmt.py
           python3 -B python/test_dataplane.py

@@ -53,6 +53,15 @@
 #include <stdlib.h>
 #include <string.h>
 
+/* A 64-bit integer passed after the `...` of a C function. */
+#if defined(__LP64__)
+#  define ZC_VA_S64(x) ((long)(x))
+#  define ZC_VA_U64(x) ((unsigned long)(x))
+#else
+#  define ZC_VA_S64(x) ((long long)(x))
+#  define ZC_VA_U64(x) ((unsigned long long)(x))
+#endif
+
 #if !defined(ZC_RT_FORCE_SCALAR_SIMD) && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
 #  include <arm_neon.h>
 #  define ZC_RT_SIMD_NEON 1
