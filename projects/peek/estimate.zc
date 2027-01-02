@@ -1,0 +1,104 @@
+// A count that is there at once and gets sharper: read 64 KiB pieces of the file drawn
+// at random, each once, until the margin is small enough; reading them all gives the
+// full count. The piece is the unit (neighbouring lines look alike), and a piece holds
+// the lines that start in it, so long lines are not favoured.
+import "std/bytes"
+import "peek.zc"
+
+// Not a count: a guess and how far it may be off, 95 times in 100 when the pieces look
+// alike enough. It cannot be passed for `Probable` or `Exact`.
+pub struct Approx {
+    pub count: u64
+    pub margin: u64
+    pub pieces: u64
+    pub of: u64
+}
+
+extern "C" {
+    fn madvise(addr: *void, length: u64, advice: i32) -> i32
+}
+
+const PIECE := 65536i64
+const ASK_AHEAD := 32u64   // pieces asked for before they are reached
+
+fn line_from(s: const u8[], from: i64) -> i64 {
+    n := len(s)
+    if from <= 0 => return 0
+    if from >= n => return n
+    nl := bytes_find(s[from - 1..n], '\n')
+    if nl < 0 { n } else { from + nl }
+}
+
+fn count_piece(s: const u8[], piece: u32) -> u64 {
+    a := line_from(s, i64(piece) * PIECE)
+    b := line_from(s, (i64(piece) + 1) * PIECE)
+    scan(s[a..b]).count
+}
+
+fn root(x: f64) -> f64 {
+    if x <= 0.0 => return 0.0
+    r := if x > 1.0 { x } else { 1.0 }
+    for _i in 0..200 {
+        next_r := 0.5 * (r + x / r)
+        if next_r >= r => stop
+        r = next_r
+    }
+    r
+}
+
+fn ask_piece(s: const u8[], piece: u32) {
+    from := i64(piece) * PIECE
+    if from >= len(s) => return
+    _ := madvise(as_ptr(s[from..from + 1]), u64(min(len(s) - from, PIECE + 4096)), 3i32) // MADV_WILLNEED
+}
+
+// Pieces are drawn until the margin is at most count / `parts` (100 for 1 %), and never
+// fewer than `least`, nor before `least` of them had something to count: a margin drawn from a handful of odd pieces means nothing. The full count comes back as `out[0]` when `finish` is true.
+pub fn estimate(s: const u8[], parts: u64, least: u64, seed: u64, finish: bool, out: u64[]) -> Approx {
+    pieces := u64((len(s) + PIECE - 1) / PIECE)
+    assert(pieces <= 65536u64, "estimate: more than 4 GiB")
+    order := [0u32; 65536]
+    for i in 0u64..pieces {
+        order[i] = u32(i)
+    }
+    r := seed
+    for k in 0u64..pieces {
+        r = r *% 6364136223846793005u64 +% 1442695040888963407u64
+        j := k + (r >> 16u64) % (pieces - k)
+        t := order[j]
+        order[j] = order[k]
+        order[k] = t
+    }
+    // the pieces are asked for in the order drawn, so that several are on the way at once
+    for k in 0u64..min(ASK_AHEAD, pieces) {
+        ask_piece(s, order[k])
+    }
+    mean := 0.0
+    spread := 0.0     // sum of squared distances to the mean (Welford)
+    total := 0u64
+    with := 0u64      // pieces with something to count
+    result := Approx { count: 0u64, margin: 0u64, pieces: 0u64, of: pieces }
+    for k in 0u64..pieces {
+        if k + ASK_AHEAD < pieces => ask_piece(s, order[k + ASK_AHEAD])
+        x := count_piece(s, order[k])
+        total += x
+        if x > 0u64 => with += 1u64
+        if result.pieces != 0u64 {
+            next
+        }
+        n := f64(k + 1u64)
+        d := f64(x) - mean
+        mean += d / n
+        spread += d * (f64(x) - mean)
+        if k + 1u64 < least or k == 0u64 => next
+        guess := mean * f64(pieces)
+        half := 1.96 * f64(pieces) * root(spread / (n - 1.0) / n * (1.0 - n / f64(pieces)))
+        if with >= least and guess > 0.0 and half * f64(parts) <= guess {
+            result = Approx { count: u64(guess + 0.5), margin: u64(half + 0.999), pieces: k + 1u64, of: pieces }
+            if not finish => return result
+        }
+    }
+    out[0] = total
+    if result.pieces == 0u64 => result = Approx { count: total, margin: 0u64, pieces: pieces, of: pieces }
+    result
+}

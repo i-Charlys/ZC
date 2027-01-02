@@ -57,3 +57,31 @@ Reading a random 1 % of the lines in full would show a shape that is often
 broken, and would miss a single odd line 99 times in 100. What would make the
 see-through answer exact is something this file does not carry: a promise about
 its shape from whoever wrote it, kept true by a check of the file's identity.
+
+## A count that gets sharper (`estimate.zc`)
+
+Pieces of 64 KiB drawn at random, each once, until the 95 % margin is within 1 %
+and at least 200 pieces had something to count; reading on gives the full count
+(the same as a scan, with the same assumption on the shape). The piece is the
+unit, so long lines are not favoured and neighbouring lines are not taken as
+independent. The result is an `Approx`, a third type. Pieces are asked for 32
+ahead.
+
+    ../../bin/zc est_main.zc -o est --opt O3 --march native
+
+1 GiB, nothing in memory, one thread:
+
+| file | pieces read to stop | time | full pass in C | margin held, 200 draws |
+|---|---:|---:|---:|---:|
+| ages at random | 1 % | 0.03 s | 0.55 s | 192 |
+| lines of 60 KB | 53 % | 0.65 s | 0.48 s | 191 |
+| sorted by age | 51 % | 0.8 s | 0.55 s | 189 |
+| matches in one stretch of 1 % | 100 % | 1.4 s | 0.55 s | 200 (exact) |
+
+Only the first case gains. When pieces differ a lot from each other, reading at
+random is slower than reading straight through. The rule of 200 pieces was added
+after the last file: before it, a draw that saw no match answered "0, margin 0".
+It is a guard, not a proof: a rarer oddity than the draw can see stays unseen.
+Approximate queries with error bounds are long known in databases (online
+aggregation, `TABLESAMPLE`, BlinkDB); the part that is ZC here is that the type
+cannot be mistaken for a count.
