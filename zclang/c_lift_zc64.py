@@ -701,9 +701,14 @@ class _Fn:
         else:
             _, base, _ = self.peek(named)
         volatile = inner.is_volatile or base.volatile
-        if volatile and (base.ptr + depth != 1 or base.base in ("struct", "fn")):
+        # `READ_ONCE(p)` reads the pointer `p` itself through `volatile typeof(p) *`.
+        pointer_object = inner.is_volatile and not base.volatile and depth == 1 and base.ptr and not base.is_fnptr
+        if volatile and not pointer_object and (base.ptr + depth != 1 or base.base in ("struct", "fn")):
             raise ZC64Error("`volatile` is only supported behind one pointer to a scalar")
-        return Ty(base.base, base.ptr + depth, base.const or inner.is_const, base.name, base.params, base.ret, volatile)
+        # On a pointer type, `const typeof(p)` makes the pointer const, not what it
+        # points at; ZC's `const` would say the latter.
+        const = base.const or inner.is_const and not base.ptr
+        return Ty(base.base, base.ptr + depth, const, base.name, base.params, base.ret, volatile)
 
     def global_value(self, name: str) -> Tuple[str, Ty, Optional[int]]:
         var = self.tr.use_global(name)

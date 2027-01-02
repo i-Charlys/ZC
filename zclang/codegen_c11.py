@@ -232,6 +232,17 @@ def _c_string_literal(s: str) -> str:
     return "".join(out)
 
 
+def _volatile_object(c_type: str, const: str) -> str:
+    """The type of a `volatile` object of type `c_type`.
+
+    On a pointer the qualifier goes after the `*`: in front of it, it would
+    qualify what the pointer points at, and the access itself would be plain.
+    """
+    if c_type.rstrip().endswith("*"):
+        return f"{c_type} {const}volatile"
+    return f"{const}volatile {c_type}"
+
+
 def _next_pow2(n: int) -> int:
     if n <= 2:
         return 2
@@ -18827,14 +18838,14 @@ class _C11Codegen:
             res_ty = self.tc.type_of(expr)
             res_c = self._c_val_type(res_ty)
             out = self._fresh_tmp("vread")
-            self._emit_line(f"{res_c} {out} = *(const volatile {res_c} *)({p_val});")
+            self._emit_line(f"{res_c} {out} = *({_volatile_object(res_c, "const ")} *)({p_val});")
             return out
 
         if bname == "volatile_write":
             p_val = self._emit_expr(expr.args[0])
             v_val = self._emit_expr(expr.args[1])
             val_c = self._c_val_type(self.tc.type_of(expr.args[1]))
-            self._emit_line(f"*(volatile {val_c} *)({p_val}) = {v_val};")
+            self._emit_line(f"*({_volatile_object(val_c, '')} *)({p_val}) = {v_val};")
             return "0u"
 
         if bname in ("asm", "asm_volatile"):
