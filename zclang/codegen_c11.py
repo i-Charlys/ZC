@@ -107,6 +107,7 @@ from zclang.typecheck import (
 )
 from zclang.phase_parallel import wave_may_share_cores
 from zclang.prefetch import MIN_BYTES as PREFETCH_MIN_BYTES, CArray, Renderer, plan_loop
+from zclang.index_blocks import BLOCK_ROWS, plan_index_blocks
 from zclang.situations import MIN_COST as SITUATION_MIN_COST
 from zclang.situations import SCALARS as SITUATION_SCALARS
 from zclang.situations import Analyzer as SituationAnalyzer
@@ -288,6 +289,9 @@ def _paren_operand(s: str) -> str:
 
 
 _STATIC_BUF_THRESHOLD = 4096
+# From this size a static array asks Linux for 2 MB pages (`zc_rt_huge_pages`):
+# reads at random places otherwise spend half their time finding the page.
+_HUGE_PAGES_MIN_BYTES = 32 * 1024 * 1024
 _NONSTATIC_RSTACK_THRESHOLD = 16384
 
 _INT_TYPE_BOUNDS: Dict[str, Tuple[int, int]] = {
@@ -902,6 +906,8 @@ class _C11Codegen:
         # Tables no situation holds for as long as the loop being emitted runs.
         self._raw_tables: Set[str] = set()
         self._col_bounded_idx: Set[int] = set()
+        self._block_bounded_idx: Set[int] = set()  # indices tested by block (index_blocks.py)
+        self._uses_huge_pages = False
         self._zc20_phase_defs: List[str] = []
         self._phase_times = phase_times
         self._zc20_timed_phases: List[str] = []
@@ -3799,6 +3805,8 @@ class _C11Codegen:
             lines.append("#define ZCLANG_USE_PACKED_COMPACT 1")
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
+        if self._uses_huge_pages:
+            lines.append("#define ZC_RT_HUGE_PAGES 1")
         lines.append('#include "zclang_rt.h"')
         if self.uses_bit_helpers:
             lines.append("ZC_MAYBE_UNUSED static inline uint64_t zc_f64_to_bits(double x) { uint64_t b = 0u; memcpy(&b, &x, sizeof(b)); return b; }")
@@ -7821,6 +7829,12 @@ class _C11Codegen:
             if self._can_use_static_storage():
                 self._emit_line(f"static {maybe_unused}_Alignas(128) {c_ty} {c_name};")
                 data_expr = f"{c_name}.data"
+                if total_bytes >= _HUGE_PAGES_MIN_BYTES and not is_uninit:
+                    # Only for an array the initialisation below fills whole: one
+                    # left `uninit` may be written here and there, and each write
+                    # would then hold 2 MB. Before the first touch.
+                    self._uses_huge_pages = True
+                    self._emit_line(f"zc_rt_huge_pages({data_expr}, sizeof({data_expr}));")
             elif total_bytes < _NONSTATIC_RSTACK_THRESHOLD:
                 # Safe bounded stack frame (< 16 KB) inside recursive / parallel-reachable functions:
                 # 100% thread-safe, re-entrant, strict-aliasing safe, and never overflows 4 KB parallel scratch.
@@ -9235,7 +9249,7 @@ class _C11Codegen:
         """Soundly prove `0 <= idx` and `idx + width <= arr.len()` with zero overflow."""
         if width <= 0:
             return False
-        if width == 1 and id(idx_expr) in self._col_bounded_idx:
+        if width == 1 and (id(idx_expr) in self._col_bounded_idx or id(idx_expr) in self._block_bounded_idx):
             return True
         if self._cert_sink is not None:
             if self._farkas_try_bce(arr_expr, idx_expr, width=width):
@@ -13651,20 +13665,135 @@ class _C11Codegen:
                 pf_before, pf_body = self._prefetch_lines(stmt, c_var)
                 for line in pf_before:
                     self._emit_line(line)
-                if self._lanes_are_independent(stmt):
-                    self._emit_line("ZC_IVDEP")
-                self._emit_line(f"for ({init}; {c_var} < {end_tmp}; ++{c_var}) {{")
-                self._indent += 1
-                for line in pf_body:
-                    self._emit_line(line)
-                _body()
-                self._indent -= 1
-                self._emit_line("}")
+
+                def _rows(head: str) -> None:
+                    if self._lanes_are_independent(stmt):
+                        self._emit_line("ZC_IVDEP")
+                    self._emit_line(f"for ({head}; ++{c_var}) {{")
+                    self._indent += 1
+                    for line in pf_body:
+                        self._emit_line(line)
+                    _body()
+                    self._indent -= 1
+                    self._emit_line("}")
+
+                if checked or not self._try_emit_index_blocks(
+                    stmt, idx_c_ty, c_var, start_tmp, end_tmp, _rows
+                ):
+                    _rows(f"{init}; {c_var} < {end_tmp}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _try_emit_index_blocks(
+        self,
+        stmt: ForStmt,
+        idx_c_ty: str,
+        c_var: str,
+        start_tmp: str,
+        end_tmp: str,
+        rows: Callable[[str], None],
+    ) -> bool:
+        """Test the `a[b[i]]` indices once per block of rows (see `index_blocks.py`)."""
+
+        def _scalar(name: str) -> bool:
+            vb = self._lookup_var(name)
+            return vb is not None and isinstance(vb.ty, PrimTy)
+
+        reads = plan_index_blocks(stmt, _scalar)
+        if reads is None:
+            return False
+        lengths: List[str] = []
+        loads: List[Tuple[Expr, int, bool]] = []  # the `b[i]` read, its width and sign
+        for read in reads:
+            assert isinstance(read.target, IdentExpr)
+            if self._can_elide_bounds_check(read.target, read.index, width=1):
+                return False  # already proven: nothing to gain
+            vb = self._lookup_var(read.target.name)
+            if vb is None:
+                return False
+            if isinstance(vb.ty, FixedArrayTy) and self._soa_struct_of(vb.ty) is None:
+                lengths.append(f"UINT64_C({vb.ty.size})")
+            elif isinstance(vb.ty, SliceTy) and vb.unboxed_view_mode is None and not vb.is_pointer_param:
+                lengths.append(f"(uint64_t){vb.c_name}.len")
+            else:
+                return False
+            # Casts on the way from `b[i]` must keep the value (a negative one is
+            # refused by the test below, so signed to unsigned is fine).
+            load = read.index
+            while isinstance(load, CastExpr):
+                to, frm = self.tc.type_of(load), self.tc.type_of(load.expr)
+                if not (isinstance(to, PrimTy) and isinstance(frm, PrimTy)):
+                    return False
+                wide, narrow = parse_int_prim_name(to.name), parse_int_prim_name(frm.name)
+                if wide is None or narrow is None or wide[1] < narrow[1]:
+                    return False
+                if wide[0] and not narrow[0] and wide[1] == narrow[1]:
+                    return False
+                load = load.expr
+            load_ty = self.tc.type_of(load)
+            info = parse_int_prim_name(load_ty.name) if isinstance(load_ty, PrimTy) else None
+            if info is None or info[1] not in (8, 16, 32, 64):
+                return False
+            loads.append((load, info[1], info[0]))
+
+        mark, indent = len(self._stmts), self._indent
+        self._stmts.append("#if defined(__clang__)  /* gcc reads one by one either way */")
+        at = self._fresh_tmp("blk")
+        stop = self._fresh_tmp("bstop")
+        self._emit_line(f"for ({idx_c_ty} {at} = {start_tmp}; {at} < {end_tmp}; ) {{")
+        self._indent += 1
+        self._emit_line(
+            f"const {idx_c_ty} {stop} = ((uint64_t){end_tmp} - (uint64_t){at} > UINT64_C({BLOCK_ROWS})) "
+            f"? ({idx_c_ty})({at} + {BLOCK_ROWS}) : {end_tmp};"
+        )
+        tops = [self._fresh_tmp("btop") for _ in reads]
+        for top, (_, width, _signed) in zip(tops, loads):
+            # in the width of `b`: a wider maximum costs several times more
+            self._emit_line(f"uint{width}_t {top} = 0u;")
+        scan = len(self._stmts)
+        self._emit_line(f"for ({idx_c_ty} {c_var} = {at}; {c_var} < {stop}; ++{c_var}) {{")
+        self._indent += 1
+        for (load, width, _signed), top in zip(loads, tops):
+            value = self._emit_expr(load)
+            one = self._fresh_tmp("bidx")
+            self._emit_line(f"const uint{width}_t {one} = (uint{width}_t)({value});")
+            self._emit_line(f"{top} = {one} > {top} ? {one} : {top};")
+        self._indent -= 1
+        self._emit_line("}")
+        if any("zc_rt_check_idx" in line for line in self._stmts[scan:]):
+            # `b[i]` itself is tested in this loop: keep the ordinary form.
+            del self._stmts[mark:]
+            self._indent = indent
+            return False
+        tests = []
+        for (_, width, signed), top, length in zip(loads, tops, lengths):
+            tests.append(f"(uint64_t){top} < {length}")
+            if signed:
+                tests.append(f"(uint64_t){top} < UINT64_C({1 << (width - 1)})")
+        fits = " && ".join(tests)
+        head = f"{idx_c_ty} {c_var} = {at}; {c_var} < {stop}"
+        self._emit_line(f"if (ZC_RT_LIKELY({fits})) {{")
+        self._indent += 1
+        saved = self._block_bounded_idx
+        self._block_bounded_idx = saved | {id(read.index) for read in reads}
+        rows(head)
+        self._block_bounded_idx = saved
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        rows(head)
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"{at} = {stop};")
+        self._indent -= 1
+        self._emit_line("}")
+        self._stmts.append("#else")
+        rows(f"{idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}")
+        self._stmts.append("#endif")
+        return True
 
     def _prefetch_lines(self, stmt: ForStmt, c_var: str) -> Tuple[List[str], List[str]]:
         """Ask for this loop's indirect reads a few rows ahead (see `prefetch.py`).

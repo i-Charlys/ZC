@@ -44,6 +44,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if defined(ZC_RT_HUGE_PAGES) && defined(__linux__) && !defined(ZC_NO_HUGE_PAGES)
+#  include <sys/auxv.h>
+#  include <sys/mman.h>
+#endif
 
 #if !defined(ZC_RT_FORCE_SCALAR_SIMD) && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
 #  include <arm_neon.h>
@@ -7183,6 +7187,31 @@ static inline zc_f32x8 zc_rt_f32x8_neg(zc_f32x8 a) {
 
 #ifdef __cplusplus
 }
+#endif
+
+#ifdef ZC_RT_HUGE_PAGES /* set by generated code that has such an array */
+/* Ask for huge pages under a large array that is about to be filled whole. Only
+ * the huge pages that lie entirely inside it: 2 MB with 4 KB pages, 32 MB with
+ * the 16 KB pages of some arm64 systems. A hint: a refusal changes nothing.
+ * Build with -DZC_NO_HUGE_PAGES to leave memory as the system gives it. */
+static inline void zc_rt_huge_pages(void *p, size_t bytes) {
+#if defined(__linux__) && defined(MADV_HUGEPAGE) && !defined(ZC_NO_HUGE_PAGES)
+    const unsigned long base = getauxval(AT_PAGESZ);
+    if (base == 0u) {
+        return;
+    }
+    const uintptr_t huge = (uintptr_t)base * ((uintptr_t)base / sizeof(uint64_t));
+    uintptr_t lo = ((uintptr_t)p + (huge - 1u)) & ~(huge - 1u);
+    uintptr_t hi = ((uintptr_t)p + bytes) & ~(huge - 1u);
+    if (hi > lo) {
+        (void)madvise((void *)lo, (size_t)(hi - lo), MADV_HUGEPAGE);
+    }
+#else
+    (void)p;
+    (void)bytes;
+#endif
+}
+
 #endif
 
 #endif /* ZCLANG_RT_H */

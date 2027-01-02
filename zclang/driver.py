@@ -988,11 +988,20 @@ def link_libs_for_compiler(compiler: str, *, target: Optional[str] = None) -> Li
             return ["-Wl,--as-needed", "-lpthread", "-lm"]
         return ["-lpthread", "-lm"]
     cc_stem = Path(compiler).stem.lower()
-    if cc_stem in ("cl", "clang-cl"):
+    if cc_stem in ("cl", "clang-cl") or (sys.platform == "win32" and cc_stem == "clang" and _builds_for_msvc(compiler)):
         return []
     if sys.platform.startswith("linux") and cc_stem != "ccomp":
         return ["-Wl,--as-needed", "-lpthread", "-lm"]
     return ["-lpthread", "-lm"]
+
+
+def _builds_for_msvc(compiler: str) -> bool:
+    """The usual Clang on Windows targets MSVC, which has no `pthread.lib` or `m.lib` to link."""
+    try:
+        got = subprocess.run([compiler, "-dumpmachine"], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return "msvc" in got.stdout
 
 
 def dedupe_paths_canonical(paths: Sequence[str]) -> List[str]:
