@@ -41,13 +41,20 @@
 #define READERS 32u              /* at once, for a folder to begin with: small files are mostly waiting */
 #define MOST 128u                /* at once for a folder, when more keeps paying */
 #define SLOTS (2u * MOST)        /* the furthest ahead */
+#ifndef AHEAD /* chrono.c sets these three to compare */
 #define AHEAD 64u                /* how far ahead with READERS or fewer */
+#endif
+#ifndef SPLIT
+#define SPLIT 1                  /* around memory, a group's files go to different readers */
+#endif
 #define PIECES 8u                /* at once, for one file from the disk: each is 2 MiB */
 #define SLOT (2u << 20)          /* bytes one reader brings at a time */
 #define PAGE 4096u
 #define SUM_SLOT (1u << 19)      /* the same when the readers also compute: the ring then stays
                                   * small, and a piece is still in the cache when it is used */
+#ifndef GROUP
 #define GROUP (1u << 18)         /* small files are taken together up to this */
+#endif
 #define GROUP_FILES 256u         /* or this many: room for one added newline each */
 #define CARRY (1u << 20)         /* the longest line */
 #define MAX_FILES (1u << 20)     /* shortcut: a million files, more is -E2BIG */
@@ -105,6 +112,11 @@ typedef struct {
     double cpu_start;       /* the process's time on the cores when the window began */
     size_t map;
     uint8_t *own; /* zc_flow_sum: a buffer for each reader, used again and again */
+    /* `split`: readers take a group's files one by one, so that the reads in flight are
+     * of neighbouring files; `file`..`file_end` of the last unit opened are still to take,
+     * the next one `file_at` bytes into its slot */
+    bool split;
+    uint32_t file, file_end, file_at, left[SLOTS];
     uint32_t owners;
     /* zc_flow_sum: the rule the readers run themselves, and what each slot gave */
     Rule *rule;
@@ -113,6 +125,8 @@ typedef struct {
         uint64_t sums[SUMS];
         uint32_t head, tail; /* the whole lines the rule ran on: bytes head..tail */
         bool ran, long_line;
+        Rule *rule;   /* what the unit's readers run, fixed when it is first taken */
+        uint32_t own; /* bytes the rule ran on that are not in the slot */
     } part[SLOTS];
 } Flow;
 
@@ -196,6 +210,17 @@ static int32_t fill(const Flow *w, const Unit *u, uint8_t *out, uint32_t *got) {
     return 0;
 }
 
+/* Whether every one of these whole lines is within the limit: a line in every `limit` bytes. */
+static bool lines_within(const Flow *w, const uint8_t *bytes, uint32_t n) {
+    for (uint32_t at = 0; n - at > w->limit;) {
+        const uint8_t *end = memrchr(bytes + at, '\n', w->limit);
+        if (!end)
+            return false;
+        at = (uint32_t)(end - bytes) + 1;
+    }
+    return true;
+}
+
 /* Runs the rule on the lines that lie wholly inside bytes `from`..`got` of a piece, after
  * the end of the first line, which may have begun before. */
 static void run_part(Flow *w, Rule *rule, uint32_t slot, const uint8_t *bytes, uint32_t from, uint32_t got) {
@@ -206,14 +231,7 @@ static void run_part(Flow *w, Rule *rule, uint32_t slot, const uint8_t *bytes, u
     if (first) {
         head = (uint32_t)(first - bytes) + 1;
         tail = (uint32_t)((const uint8_t *)memrchr(bytes + from, '\n', got - from) - bytes) + 1;
-        for (uint32_t at = head; tail - at > w->limit;) { /* a line in every `limit` bytes */
-            const uint8_t *end = memrchr(bytes + at, '\n', w->limit);
-            if (!end) {
-                w->part[slot].long_line = true;
-                break;
-            }
-            at = (uint32_t)(end - bytes) + 1;
-        }
+        w->part[slot].long_line = !lines_within(w, bytes + head, tail - head);
         if (tail > head && !w->part[slot].long_line)
             rule(bytes + head, tail - head, w->part[slot].sums);
     }
@@ -233,43 +251,137 @@ static void release(Flow *w) { /* with the lock held: the program is done with t
     w->done++;
 }
 
+/* Where a file of a split group lies in the slot: on a page, with room for a newline. */
+static uint32_t padded(uint64_t size) { return (uint32_t)((size + PAGE) & ~(uint64_t)(PAGE - 1)); }
+
+/* A split group's files, each at its page, moved together with a newline where one is
+ * missing: what fill would have given. */
+static uint32_t pack(const Flow *w, const Unit *u, uint8_t *out) {
+    uint32_t at = 0, from = 0;
+    for (uint32_t i = u->first; i < u->first + u->files; i++) {
+        uint32_t len = (uint32_t)w->files[i].size;
+        memmove(out + at, out + from, len);
+        at += len;
+        if (len && out[at - 1] != '\n')
+            out[at++] = '\n';
+        from += padded(len);
+    }
+    return at;
+}
+
+/* The unit's last reader is done with it. With the lock held. */
+static void filled(Flow *w, uint32_t k, uint32_t got) {
+    w->got[k % SLOTS] = got;
+    w->full[k % SLOTS] = k + 1;
+    pthread_cond_signal(&w->ready);
+}
+
+/* One file of a split group, unit `k`: with a rule it is read into the reader's own
+ * buffer and added up there, whole lines as it is; without, into its page of the slot. */
+static void one_file(Flow *w, uint32_t k, uint32_t i, uint32_t from, uint8_t *own) {
+    uint32_t slot = k % SLOTS, n = (uint32_t)w->files[i].size;
+    Rule *rule = w->part[slot].rule;
+    uint8_t *into = rule ? own : at(w, slot) + from;
+    uint64_t sums[SUMS] = {0};
+    bool within = true;
+    int32_t rc = take(w, &w->files[i], 0, into, n);
+    if (!rc && rule && n) {
+        if (into[n - 1] != '\n')
+            into[n++] = '\n';
+        within = lines_within(w, into, n);
+        if (within)
+            rule(into, n, sums);
+    }
+    pthread_mutex_lock(&w->lock);
+    if (rule && !rc) {
+        for (uint32_t j = 0; j < SUMS; j++)
+            w->part[slot].sums[j] += sums[j];
+        w->part[slot].own += n;
+        w->part[slot].long_line |= !within;
+    }
+    if (rc) {
+        if (!w->error)
+            w->error = rc;
+        pthread_cond_signal(&w->ready);
+    } else if (!--w->left[slot]) {
+        uint32_t got = 0;
+        if (!rule) {
+            pthread_mutex_unlock(&w->lock);
+            got = pack(w, &w->units[k], at(w, slot));
+            pthread_mutex_lock(&w->lock);
+        }
+        w->part[slot].ran = rule != NULL;
+        filled(w, k, got);
+    }
+}
+
 static void *reader(void *arg) {
     Flow *w = arg;
     pthread_mutex_lock(&w->lock);
     uint8_t *own = w->own + (size_t)w->owners++ * (SUM_SLOT + PAGE);
     for (;;) {
         while (!w->stop && !w->error &&
-               (w->next >= w->nunits || w->next >= w->done + ahead(w) || w->active >= w->target))
+               (w->active >= w->target ||
+                (w->file == w->file_end && (w->next >= w->nunits || w->next >= w->done + ahead(w)))))
             pthread_cond_wait(&w->room, &w->lock);
         if (w->stop || w->error)
             break;
-        uint32_t k = w->next++, slot = k % SLOTS, got = 0;
-        Rule *rule = w->rule;
-        w->part[slot].ran = false;
-        w->active++;
-        w->buf[slot] = w->spare[--w->spares]; /* one is free: fewer than SLOTS are out */
-        pthread_mutex_unlock(&w->lock);
-        uint8_t *bytes = at(w, slot);
-        /* with a rule, the piece is read and computed where it stays in this core's
-         * cache, and the slot gets only the two cut lines the program has to join */
-        uint8_t *into = rule && w->slot == SUM_SLOT ? own : bytes;
-        int32_t rc = fill(w, &w->units[k], into, &got);
-        if (!rc && rule) {
-            run_part(w, rule, slot, into, 0, got);
-            if (into != bytes && !w->part[slot].long_line) {
-                uint32_t head = w->part[slot].head, tail = w->part[slot].tail;
-                memcpy(bytes, into, head);
-                memcpy(bytes + tail, into + tail, got - tail);
+        uint32_t k, slot, got = 0;
+        bool single = w->file < w->file_end; /* one file of a group already opened */
+        if (single) {
+            k = w->next - 1;
+            slot = k % SLOTS;
+        } else {
+            k = w->next++;
+            slot = k % SLOTS;
+            const Unit *u = &w->units[k];
+            w->buf[slot] = w->spare[--w->spares]; /* one is free: fewer than SLOTS are out */
+            w->part[slot].rule = w->rule;
+            w->part[slot].ran = false;
+            w->part[slot].own = 0;
+            if (w->split && u->files > 1) {
+                single = true;
+                w->file = u->first;
+                w->file_end = u->first + u->files;
+                w->file_at = 0;
+                w->left[slot] = u->files;
+                memset(w->part[slot].sums, 0, sizeof w->part[slot].sums);
+                w->part[slot].long_line = false;
+                w->part[slot].head = w->part[slot].tail = 0;
             }
         }
-        pthread_mutex_lock(&w->lock);
-        w->active--;
-        if (rc && !w->error)
-            w->error = rc;
-        w->got[slot] = got;
-        w->full[slot] = k + 1;
-        pthread_cond_signal(&w->ready);
-        pthread_cond_signal(&w->room);
+        uint32_t file = w->file, from = w->file_at;
+        if (single) {
+            w->file++;
+            w->file_at += padded(w->files[file].size);
+        }
+        Rule *rule = w->part[slot].rule;
+        w->active++;
+        pthread_mutex_unlock(&w->lock);
+        if (single) {
+            one_file(w, k, file, from, own); /* returns with the lock held */
+            w->active--;
+        } else {
+            uint8_t *bytes = at(w, slot);
+            /* with a rule, the piece is read and computed where it stays in this core's
+             * cache, and the slot gets only the two cut lines the program has to join */
+            uint8_t *into = rule && w->slot == SUM_SLOT ? own : bytes;
+            int32_t rc = fill(w, &w->units[k], into, &got);
+            if (!rc && rule) {
+                run_part(w, rule, slot, into, 0, got);
+                if (into != bytes && !w->part[slot].long_line) {
+                    uint32_t head = w->part[slot].head, tail = w->part[slot].tail;
+                    memcpy(bytes, into, head);
+                    memcpy(bytes + tail, into + tail, got - tail);
+                }
+            }
+            pthread_mutex_lock(&w->lock);
+            w->active--;
+            if (rc && !w->error)
+                w->error = rc;
+            filled(w, k, got);
+            pthread_cond_signal(&w->room);
+        }
     }
     pthread_mutex_unlock(&w->lock);
     return NULL;
@@ -447,17 +559,21 @@ static void plan(Flow *w, uint32_t slot) {
     w->nunits = 0;
     for (uint32_t i = 0; i < w->nfiles;) {
         uint64_t size = w->files[i].size;
-        if (size > group) {
+        if ((w->split ? padded(size) : size) > group) {
             for (uint64_t off = 0; off < size; off += slot)
                 w->units[w->nunits++] = (Unit){i, 1, off, size - off < slot ? (uint32_t)(size - off) : slot};
             i++;
             continue;
         }
         uint32_t first = i;
-        uint64_t total = 0;
-        while (i < w->nfiles && i - first < GROUP_FILES && w->files[i].size <= group && total + w->files[i].size <= slot &&
-               total < group)
-            total += w->files[i++].size;
+        uint64_t total = 0, taken = 0; /* of the files, and of the slot */
+        for (; i < w->nfiles && i - first < GROUP_FILES && total < group; i++) {
+            uint64_t next = w->files[i].size, room = w->split ? padded(next) : next;
+            if (room > group || taken + room > slot)
+                break;
+            total += next;
+            taken += room;
+        }
         w->units[w->nunits++] = (Unit){first, i - first, 0, (uint32_t)total};
     }
 }
@@ -542,8 +658,9 @@ Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err) {
     for (uint32_t i = 0; i < SLOTS; i++)
         w->spare[i] = (uint16_t)(SLOTS - 1 - i);
     w->spares = SLOTS;
-    plan(w, SLOT);
     w->direct = absent(w);
+    w->split = SPLIT && w->folder && w->direct;
+    plan(w, SLOT);
     w->target = w->folder ? READERS : w->direct ? PIECES : 4;
     w->window_start = seconds();
     w->cpu_start = seconds_on(CLOCK_PROCESS_CPUTIME_ID);
@@ -563,8 +680,13 @@ uint32_t zc_flow_requests(const Flow *w) { return w->target; }
  * nor on the order, and that may run on several threads. `room` bounds a line, as the
  * buffer does for zc_flow_read. 0, or -errno; the error is final. */
 int64_t zc_flow_sum(Flow *w, Rule *rule, uint64_t *sums, uint64_t room) {
-    if (!w->threads && !w->done)
-        plan(w, SUM_SLOT); /* nothing read yet */
+    if (!w->threads && !w->done) { /* nothing read yet */
+        /* the program does not count on the order here, and files read from the disk in
+         * inode order are read near where they lie */
+        if (w->folder && w->direct)
+            qsort_r(w->files, w->nfiles, sizeof *w->files, by_inode, w->names);
+        plan(w, SUM_SLOT);
+    }
     uint8_t *line = w->carry; /* a line cut by the slots' edges, put back together */
     uint32_t have = w->carried;
     pthread_mutex_lock(&w->lock);
@@ -616,7 +738,7 @@ int64_t zc_flow_sum(Flow *w, Rule *rule, uint64_t *sums, uint64_t room) {
         if (long_line && !w->error)
             w->error = -EMSGSIZE;
         release(w);
-        w->window_bytes += got;
+        w->window_bytes += got + w->part[slot].own;
         measure(w);
         pthread_cond_broadcast(&w->room);
     }
