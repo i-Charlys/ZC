@@ -88,48 +88,59 @@ Le gain des operations sur toute la colonne tient ; il disparait case par case (
 verrou a chaque fois). D'ou le parcours par paquets fait par le compilateur.
 
 ## Choix automatique pour les tables
-Une colonne `i64` passe en blocs quand la table n'est que remplie (`spawn`), comptee et
+Une colonne `i64`, `i32` ou `u32` passe en blocs quand la table n'est que remplie (`spawn`), comptee et
 parcourue par `for`, sans vue, invariant, `par`, `#[task]`, `zc_reload` ni
-`run_until_idle`, avec au moins 65536 lignes, et qu'aucune boucle dessus ne se calculerait
-une fois par situation. Sinon elle reste en `i64`. `--dump-columns` dit pourquoi,
-`--no-block-columns` coupe tout. La boucle compilee prend 512 lignes a la fois, choisit la
-largeur une fois, travaille sur des i64, puis range avec un test pour le paquet. Un corps
-avec appel, boucle, `break` ou `return` passe ligne par ligne.
+`run_until_idle`, avec au moins 65536 lignes, et que **toutes** les boucles qui la lisent
+ou l'ecrivent vont plus vite en blocs (dans une phase aussi : une telle boucle ne se calcule
+pas par situation). Sinon elle reste en tableau simple. `--dump-columns` dit pourquoi,
+`--no-block-columns` coupe tout.
 
-### Un seul controle de depassement par paquet
+Vont plus vite (`zclang/block_loops.py`), la fenetre du bloc repondant sans lire les lignes :
 
-La fenetre du bloc (minimum, minimum + largeur) repond souvent sans lire les lignes
-(`zclang/block_loops.py`) :
+* `s += e.x`, `s -= e.x * 3`, `s += e.hp as i64`, `if e.k > 0 { s += e.x }` : un test de depassement pour
+  512 lignes, puis un noyau sur les ecarts du bloc ; s'il ne passe pas, la boucle ecrite,
+  qui s'arrete a la meme ligne ;
+* `e.x += k`, `e.x -= k`, `e.x = e.x +% k` : un bloc dont aucune valeur ne sort du type
+  ne change que sa base ; sinon une passe sur ses ecarts (un `u32` enroule toujours, un
+  `i32` qui enroule passe en base = minimum du type, ou l'ajout enroule comme les valeurs).
 
-* `s += e.x`, `s -= e.x * e.y`, ... : un test pour 512 lignes, puis une boucle sans
-  controle ; s'il ne passe pas, la boucle ecrite, qui s'arrete a la meme ligne ;
-* `if e.x > k { ... }` : un paquet ou rien ne passe est saute ; si le corps ne fait
-  qu'accumuler, les lignes sont comptees ou additionnees sans controle ;
-* `e.x += k` : un bloc entier touche et qui ne peut pas deborder ne change que sa base.
+Tout le reste (borne avec `if`, `e.x += e.v`, `e.a = e.b + e.c`, produit de deux colonnes,
+appel) etait jusqu'a 2,8 fois plus lent en blocs et reste donc en tableaux simples.
+
+2^20 lignes, une passe (gcc 13.3 -O3, un coeur, machine virtuelle). Petites : 0..199.
+Moyennes : 0..10^6. Grandes : 0..2^38.
+
+| ms par passe | `i64` | petites | moyennes | grandes |
+|---|---|---|---|---|
+| `s += e.x` | 0,46 | 0,03 | 0,17 | 0,44 |
+| compter avec un `if` | 0,50 | 0,04 | 0,16 | 0,47 |
+| somme filtree par une autre colonne | 0,62 | 0,27 | 0,30 | 0,69 |
+| `e.x += 1` | 0,35 | 0,00 | 0,00 | 0,36 |
+
+Le seul cas encore plus lent : la somme filtree sur des valeurs etalees au-dela de 2^32
+dans un bloc (8 a 30 % ; les pages d'un bloc de 8 octets ne se suivent pas en memoire).
 
 `tests/test_block_loops.py` tire des programmes au hasard, avec des sommes posees pile a
 la limite de `i64` et un cran apres, et compare a un modele Python et a
 `--no-block-columns` (meme sortie, meme message d'arret).
 
-2^24 lignes, une passe, meilleur de 3 lancements (gcc 13.3, un coeur, machine virtuelle).
-Petites : 0..199. Grandes : au hasard sur 0..2^38 (8 octets). Limite : alternance de
-+2^62 et -2^62, ou le test de somme echoue a chaque paquet.
+Colonnes de 32 bits, 2^20 lignes, ms par passe (blocs / tableau simple). Petites : 0..199.
+Moyennes : 0..30000. Grandes : 0..2*10^9. `i32` et `u32` donnent les memes chiffres pour
+les lectures ; `e.x += 1` en tableau simple coute 0,29 en `i32` (teste) et 0,14 en `u32`.
 
-| ms par passe | `i64` | blocs avant | blocs |
-|---|---|---|---|
-| petites, somme | 19 | 10 | 0,7 |
-| petites, filtre | 20 | 17 | 0,8 |
-| petites, `+= 1` | 13,6 | 13 | 0,02 |
-| grandes, somme | 20 | 17 | 9 |
-| grandes, filtre | 18 | 22 | 11 |
-| grandes, `+= 1` | 13 | 21 | 21 |
-| limite, somme | 19 | 17 | 18 |
-| limite, filtre | 13 | 16 | 9 |
-| limite, `+= 1` | 13 | 21 | 21 |
+| `i32` | petites | moyennes | grandes | tableau simple |
+|---|---|---|---|---|
+| `s += e.x as i64` | 0,03 | 0,08 | 0,16 | 0,49 |
+| somme filtree | 0,25 | 0,26 | 0,32 | 0,57 a 0,62 |
+| compter avec un `if` | 0,05 | 0,11 | 0,16 | 0,50 a 0,54 |
+| `e.x += 1` | 0,004 | 0,006 | 0,005 | 0,29 |
+| `e.x = e.x +% 1500000000` | 0,15 | 0,13 | 0,14 | 0,14 |
 
-Les blocs de 8 octets ne peuvent pas changer de base : `+= 1` y reste plus lent qu'un
-tableau `i64` simple, comme avant. La seule perte ajoutee est la somme du cas limite
-(un balayage pour rien).
+Dans une phase, reglages par defaut : 1 M lignes, 2000 tours de `e.age += 1; e.hp += 2`,
+3 ms en blocs contre 1505 ms en tableaux simples.
+
+Une colonne ne demande les grandes pages qu'apres 2 Mi lignes : 8 colonnes de capacite
+100 M avec 1000 lignes chacune prennent 0,4 Mo au lieu de 16.
 
 ## Deja vu ailleurs
 ZC avait deja `ZcFor64Array` (`zc_ultra_mem.h`) : base + ecarts en bits par blocs de 64,
