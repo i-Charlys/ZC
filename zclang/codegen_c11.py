@@ -11,6 +11,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Seq
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
+from zclang.byte_search import match_byte_search
 from zclang.contract_verifier import _extract_lvalue_base_names, _walk_nodes, proofs_without_unchecked_clauses
 from zclang.ast import (
     ArrayFillExpr,
@@ -6962,7 +6963,8 @@ class _C11Codegen:
             return
 
         if isinstance(stmt, ForStmt):
-            self._emit_for_stmt(stmt)
+            if not self._try_emit_byte_search(stmt):
+                self._emit_for_stmt(stmt)
             return
 
         if isinstance(stmt, ParForStmt):
@@ -12660,6 +12662,44 @@ class _C11Codegen:
         _walk_e(body, set(), outer_ranges)
         return soa_acc, disq_soa
 
+    def _try_emit_byte_search(self, stmt: ForStmt) -> bool:
+        """A search for bytes that stays inside its slice is a `memchr` (see
+        `zclang.byte_search`); the loop as written is kept for the other cases."""
+        search = match_byte_search(stmt)
+        if search is None or self.tc.type_of(stmt.start) != I64_TY:
+            return False
+        data = self._lookup_var(search.slice_name)
+        pos = self._lookup_var(search.pos_name)
+        if (
+            data is None
+            or pos is None
+            or data.is_pointer_param
+            or pos.is_pointer_param
+            or pos.ty != I64_TY
+            or not isinstance(data.ty, SliceTy)
+            or data.ty.elem != U8_TY
+        ):
+            return False
+        pattern = self._fresh_tmp("pat")
+        found = self._fresh_tmp("found")
+        bytes_c = ", ".join(str(b) for b in search.pattern)
+        self._emit_line(f"static const uint8_t {pattern}[] = {{{bytes_c}}};")
+        self._emit_line(
+            f"int64_t {found} = zc_rt_find_bytes({data.c_name}.data, (uint64_t){data.c_name}.len, "
+            f"{pos.c_name}, {self._emit_expr(stmt.start)}, {self._emit_expr(stmt.end)}, "
+            f"{pattern}, {len(search.pattern)}u);"
+        )
+        self._emit_line(f"if (ZC_RT_LIKELY({found} >= 0)) {{")
+        self._indent += 1
+        self._emit_line(f"{pos.c_name} += {found};")
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._emit_for_stmt(stmt)
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
     def _emit_for_stmt(self, stmt: ForStmt) -> None:
         idx_ty = self.tc.type_of(stmt.start)
         eff_idx_ty = idx_ty if is_int_type(idx_ty) else I64_TY
@@ -12723,13 +12763,18 @@ class _C11Codegen:
                     continue
                 if self._soa_struct_of(vb.ty) is not None:
                     continue
-                if arr_name in self._hoisted_arrays and self._hoisted_arrays[arr_name].var_c_name == vb.c_name:
+                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
+                outer = self._hoisted_arrays.get(arr_name)
+                if outer is not None and outer.var_c_name != vb.c_name:
+                    outer = None
+                # A pointer an outer loop holds may still have indexes that only
+                # this loop can bound; a second one is safe when neither writes.
+                if outer is not None and (needs_write or outer.is_writable):
                     continue
                 if isinstance(vb.ty, VarArrayTy):
                     sc_cls = vb.storage.storage_class if vb.storage else StorageClass.LIFO
                     if has_pack_reloc_risk and (vb.is_any_array or sc_cls == StorageClass.PACKED_COMPACT):
                         continue
-                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
                 is_call_used = arr_name in call_used
                 candidates.append((arr_name, vb, needs_write, is_call_used, acc_list))
 
@@ -13016,6 +13061,11 @@ class _C11Codegen:
             if dyn_bound_checks:
                 needs_runtime_guard = True
 
+            outer = self._hoisted_arrays.get(arr_name)
+            if outer is not None and outer.var_c_name == vb.c_name:
+                if not dyn_bound_checks and unchecked_ids <= outer.unchecked_node_ids:
+                    continue  # nothing this loop can add
+                unchecked_ids |= outer.unchecked_node_ids
             cand_plans.append(
                 {
                     "arr_name": arr_name,
