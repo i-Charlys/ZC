@@ -625,8 +625,10 @@ def gate_run_tests_dir(portable_only: bool = False, timeout_s: int = 180) -> boo
                 out = ((r.stdout or "") + "\n" + (r.stderr or "")).strip()
                 err = (r.stderr or "").strip()
                 # An assertion often quotes a whole source file: its first lines say what failed.
-                at = err.rfind("Traceback (most recent call last)")
+                at = err.find("Traceback (most recent call last)")
                 head = err[at:at + 2500] + "\n[...]\n" if at >= 0 and len(out) > 1200 else ""
+                named = [ln for ln in err.splitlines() if ln.startswith(("FAIL: ", "ERROR: "))]
+                head = "".join(ln + "\n" for ln in named[:20]) + head
                 tail = head + out[-1200:]
                 failed.append((tf.name, r.returncode, tail))
                 print(f"  [FAIL] {tf.name:36s} (rc={r.returncode}, {dt:.2f}s)", file=sys.stderr)

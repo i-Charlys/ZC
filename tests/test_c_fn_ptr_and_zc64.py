@@ -1440,9 +1440,13 @@ class TestNative64Zc(unittest.TestCase):
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_static_locals_behave_like_the_original(self) -> None:
-        self._same_output(STATIC_LOCAL_C, STATIC_LOCAL_C, STATIC_LOCAL_MAIN_C)
-        zc = translate_unit(parse_c_source(STATIC_LOCAL_C), source=STATIC_LOCAL_C)
-        self.assertIn('#[link_section(section = ".data..once")]\nstatic mut once__done: bool', zc)
+        source = STATIC_LOCAL_C
+        if sys.platform == "darwin":  # an ELF section name means nothing to Mach-O
+            source = source.replace('__attribute__((__section__(".data..once"))) ', "")
+        self._same_output(source, source, STATIC_LOCAL_MAIN_C)
+        zc = translate_unit(parse_c_source(source), source=source)
+        if sys.platform != "darwin":
+            self.assertIn('#[link_section(section = ".data..once")]\nstatic mut once__done: bool', zc)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_variadic_calls_pass_the_promoted_types(self) -> None:
