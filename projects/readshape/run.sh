@@ -1,6 +1,6 @@
 #!/bin/sh
 # Does the order in which files are read change the time? One command:
-#   ./run.sh [--dir DIR] [--mb 2048] [--small-mb 1024] [--rounds 3]
+#   ./run.sh [--dir DIR] [--mb 2048] [--small-mb 1024] [--rounds 3] [--written shuffled]
 # It writes only in a folder of its own under DIR (default: here) and removes it.
 # Needs a C compiler; python3 as well for the ZC column. No sudo, nothing installed.
 set -e

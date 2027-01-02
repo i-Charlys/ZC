@@ -1,6 +1,6 @@
 # Does the order of reading change the time?
 
-    ./run.sh [--dir DIR] [--mb 2048] [--small-mb 1024] [--rounds 3]
+    ./run.sh [--dir DIR] [--mb 2048] [--small-mb 1024] [--rounds 3] [--written shuffled]
 
 It writes one large file and many small ones (3 GiB in all by default, once) in
 a folder of its own under DIR, empties them from memory before every run and
@@ -34,6 +34,21 @@ Here the gain comes from the requests in flight (2 times on one file, 5 times
 on small files), not from the shape: at equal parallelism the shapes are within
 5 % on one file, and reading in order is best on small files. The computation
 alone runs at 2.7 GB/s in C and in ZC.
+
+## Why name order won on small files
+
+The files were made in name order, so name order was also the order on the disk.
+With `--written shuffled` (made in a random order), 32 700 files, 1 GiB:
+
+| requests | by name | by place on the disk (`disk`, FIEMAP, no rights needed) |
+|---|---:|---:|
+| 8 | 655 ms | 597 ms |
+| 32 | 505 ms | 445 ms |
+| 128 | 448 ms | 374 ms |
+
+What helps is the order of the blocks on the disk, not of the names: sorting by
+place wins back what name order had (about 375 ms at 128 either way). Ext4 on a
+virtual disk; not yet tried with this option on a real NVMe or a hard disk.
 
 ## From a ZC program: `std/flow`
 

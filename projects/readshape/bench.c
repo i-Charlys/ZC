@@ -26,6 +26,9 @@
 #include <sys/mount.h>
 #include <sys/param.h>
 #else
+#include <linux/fiemap.h>
+#include <linux/fs.h>
+#include <sys/ioctl.h>
 #include <sys/sysmacros.h>
 #endif
 #ifdef __AVX2__
@@ -88,13 +91,15 @@ static void c_kernel(const uint8_t *s, size_t n, uint64_t *out) {
 #ifdef WITH_ZC
 #include "kernel.c"
 static void zc_call(const uint8_t *s, size_t n, uint64_t *out) {
-    Zc_SLRO_R_P_u8 in = { .data = (uint8_t *)s, .len = (int64_t)n };
-    Zc_SLRW_R_P_u64 to = { .data = out, .len = 2 };
+    Zc_SLRO_R_P_u8 in = { .data = s, .len = (uint32_t)n };
+    Zc_SLRW_R_P_u64 to = { .data = (uint8_t *)out, .typed = out, .len = 2 };
     zc_fn_zc_kernel(in, to);
 }
 #endif
 
 /* --------------------------------------------------------------- shapes */
+
+static uint64_t draw = 7; /* the seed of "random" */
 
 /* The order n items are asked in: "up", "random", or a number of points spread
  * evenly, each growing in both directions until it meets its neighbour. */
@@ -106,7 +111,7 @@ static void plan(const char *shape, long n, long *order) {
     }
     if (!strcmp(shape, "random")) {
         for (long i = 0; i < n; i++) order[i] = i;
-        uint64_t r = 7;
+        uint64_t r = draw;
         for (long i = n - 1; i > 0; i--) {
             r = r * 6364136223846793005u + 1442695040888963407u;
             long j = (long)((r >> 16) % (uint64_t)(i + 1)), t = order[i];
@@ -133,6 +138,35 @@ static void plan(const char *shape, long n, long *order) {
         }
     }
     free(taken); free(lo); free(hi);
+}
+
+/* Where each file's first block is on the disk: "disk" reads them in that order. Any
+ * owner may ask (FIEMAP); 0 when the system cannot say. */
+static uint64_t *places;
+static int by_place(const void *a, const void *b) {
+    uint64_t x = places[*(const long *)a], y = places[*(const long *)b];
+    return (x > y) - (x < y);
+}
+static int find_places(char **names, long n) {
+#ifdef __APPLE__
+    (void)names; (void)n;
+    return 0;
+#else
+    places = calloc(n, sizeof *places);
+    for (long i = 0; i < n; i++) {
+        union { struct fiemap map; char room[sizeof(struct fiemap) + sizeof(struct fiemap_extent)]; } u;
+        int fd = open(names[i], O_RDONLY);
+        if (fd < 0) die(names[i]);
+        memset(&u, 0, sizeof u);
+        u.map.fm_length = ~0ull;
+        u.map.fm_extent_count = 1;
+        int ok = !ioctl(fd, FS_IOC_FIEMAP, &u.map) && u.map.fm_mapped_extents;
+        close(fd);
+        if (!ok) return 0;
+        places[i] = u.map.fm_extents[0].fe_physical;
+    }
+    return 1;
+#endif
 }
 
 /* ---------------------------------------------------------------- a run */
@@ -438,7 +472,10 @@ static void table(const char *title, Job *job, const uint64_t *truth, int64_t by
                     job->count = (job->size + k->block - 1) / k->block;
                 }
                 job->order = malloc(job->count * sizeof *job->order);
-                plan(k->shape, job->count, job->order);
+                if (!strcmp(k->shape, "disk")) {
+                    plan("up", job->count, job->order);
+                    qsort(job->order, job->count, sizeof *job->order, by_place);
+                } else plan(k->shape, job->count, job->order);
                 if (!job->names) job->fd = open_uncached("big.json", job->direct);
                 k->ms[round] = run(job, k->threads, got);
                 if (!job->names) close(job->fd);
@@ -466,7 +503,7 @@ static void table(const char *title, Job *job, const uint64_t *truth, int64_t by
 
 int main(int argc, char **argv) {
     if (argc == 2 && !strcmp(argv[1], "--check")) return check();
-    const char *where = ".";
+    const char *where = ".", *written = "name";
     long big_mb = 2048, small_mb = 1024, rounds = 3;
     for (int i = 1; i < argc; i += 2) {
         if (i + 1 >= argc) goto usage;
@@ -474,8 +511,10 @@ int main(int argc, char **argv) {
         else if (!strcmp(argv[i], "--mb")) big_mb = atol(argv[i + 1]);
         else if (!strcmp(argv[i], "--small-mb")) small_mb = atol(argv[i + 1]);
         else if (!strcmp(argv[i], "--rounds")) rounds = atol(argv[i + 1]);
+        else if (!strcmp(argv[i], "--written")) written = argv[i + 1];
         else goto usage;
     }
+    if (strcmp(written, "name") && strcmp(written, "shuffled")) goto usage;
     if (big_mb < 1 || big_mb > 16384 || small_mb < 1 || small_mb > 4096 || rounds < 1 || rounds > 9) goto usage;
 
     if (chdir(where)) die(where);
@@ -503,13 +542,23 @@ int main(int argc, char **argv) {
     int64_t small_bytes = 0;
     long cap = small_mb * 64 + 1;
     small.names = malloc(cap * sizeof *small.names);
-    while (small_bytes < (int64_t)small_mb << 20 && small.count < cap) { /* 4 to 60 KiB each */
+    int64_t *sizes = malloc(cap * sizeof *sizes), planned = 0;
+    while (planned < (int64_t)small_mb << 20 && small.count < cap) { /* 4 to 60 KiB each */
         char name[32];
         snprintf(name, sizeof name, "f%07ld.json", small.count);
         seed = seed * 6364136223846793005u + 1442695040888963407u;
-        small_bytes += write_lines(name, 4096 + (seed >> 40) % (56 * 1024), &seed, &id, small_truth);
+        sizes[small.count] = 4096 + (seed >> 40) % (56 * 1024);
+        planned += sizes[small.count];
         small.names[small.count++] = strdup(name);
     }
+    /* The order the files are made in often decides where they land on the disk. */
+    long *made = malloc(small.count * sizeof *made);
+    draw = 99; /* not the order "random" reads in */
+    plan(strcmp(written, "name") ? "random" : "up", small.count, made);
+    draw = 7;
+    for (long i = 0; i < small.count; i++)
+        small_bytes += write_lines(small.names[made[i]], sizes[made[i]], &seed, &id, small_truth);
+    free(made); free(sizes);
     sync();
     int direct = 1;
 #ifndef __APPLE__
@@ -552,6 +601,7 @@ int main(int argc, char **argv) {
     free(text);
 
     static Config of_big[64], of_small[32];
+    int placed = find_places(small.names, small.count);
     const char *shapes[] = {"up", "1", "64", "256", "random"};
     int threads[] = {1, 8, 32, 128};
     int n = 1;
@@ -563,9 +613,12 @@ int main(int argc, char **argv) {
     snprintf(title, sizeof title, "one file of %ld MiB%s; \"1\" is the middle, both ways", big_mb, direct ? ", read around memory" : "");
     table(title, &big, truth, big.size, rounds, of_big, n, big_name, 1);
     int m = 1;
-    for (int q = 1; q < 4; q++)
+    for (int q = 1; q < 4; q++) {
         for (int s = 0; s < 5; s++) of_small[m++] = (Config){.shape = shapes[s], .threads = threads[q]};
-    snprintf(title, sizeof title, "%ld files, %lld MiB in all; order is by name", small.count, (long long)(small_bytes >> 20));
+        if (placed) of_small[m++] = (Config){.shape = "disk", .threads = threads[q]};
+    }
+    snprintf(title, sizeof title, "%ld files, %lld MiB in all, written in %s order; \"up\" is by name, \"disk\" by place on the disk",
+             small.count, (long long)(small_bytes >> 20), strcmp(written, "name") ? "shuffled" : "name");
     table(title, &small, small_truth, small_bytes, rounds, of_small, m, (const char *const *)small.names, small.count);
 
 #ifdef WITH_ZC
@@ -578,6 +631,6 @@ int main(int argc, char **argv) {
     printf("\nevery run gave the sum and the lines that were written\n");
     return 0;
 usage:
-    fprintf(stderr, "bench [--dir DIR] [--mb 1..16384] [--small-mb 1..4096] [--rounds 1..9]\n");
+    fprintf(stderr, "bench [--dir DIR] [--mb 1..16384] [--small-mb 1..4096] [--rounds 1..9] [--written name|shuffled]\n");
     return 2;
 }
