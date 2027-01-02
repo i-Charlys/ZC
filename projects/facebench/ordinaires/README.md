@@ -113,3 +113,12 @@ Contre le même code en C, ZC perd 10 à 20 %. Enlever à la main les contrôles
 bornes du C généré rend environ la moitié de l'écart en grand avec clang (504).
 Les indices viennent des données, le compilateur ne peut pas les prouver, donc
 les contrôles restent. Pas de correction pour l'instant.
+
+### Ce qui reste face à Rust sur les chaînes
+
+Rust recopie le comparateur dans son tri. Une passe qui faisait pareil dans ZC a
+été essayée puis retirée : elle supprime bien les appels par pointeur, mais avec
+le C que ZC génère aujourd'hui le temps ne bouge pas. Le gain (environ 100 ms
+sur 3 millions de chaînes) n'apparaît qu'avec un comparateur écrit à la main en
+C, sans les contrôles des deux tranches `text[a..b]`. Il faudrait d'abord
+alléger ces tranches, puis reprendre la passe.
