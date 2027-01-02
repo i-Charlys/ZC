@@ -57,5 +57,5 @@ afterwards. Part of the gain over `gzip` is a better decoder (zlib alone, one co
 - btrfs keeps compressed files as independent 128 KiB pieces, but handing them to a
   program without decompressing them
   [needs CAP_SYS_ADMIN](https://lore.kernel.org/all/20191021180522.GA81648@vader/T/)
-  (not tried here). The assumption to change: a small privileged helper, or pieces
+  (refused to an ordinary user, see `../known`). The assumption to change: a small privileged helper, or pieces
   cut by whoever writes the data (zcfs, bgzip, several zstd frames).
