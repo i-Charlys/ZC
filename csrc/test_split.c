@@ -51,6 +51,7 @@ struct Sim {
     bool naps;           /* a CPU left idle by the device starts slowly again */
     uint64_t cpu_rows_done, cpu_rows_at_send;
     uint32_t nap_left;
+    uint32_t asleep; /* this many sends still take 15 ms more: the card is waking up */
     uint64_t grain_rows; /* fewer CPU rows than this run on one thread ... */
     uint64_t alone;      /* ... this many times slower */
     uint64_t jitter_ps;  /* random extra launch time, up to this much */
@@ -109,6 +110,10 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
     s->trying = trying;
     uint64_t percent = s->small != 0u && count < s->loop_rows / 8u ? s->small : 100u;
     uint64_t run = count * (k->move_ps + k->dev_ps) * percent / 100u;
+    if (s->asleep != 0u) {
+        run += UINT64_C(15000000000);
+        --s->asleep;
+    }
     if (trying && s->drag) {
         run = run * 14u / 10u;
     }
@@ -626,6 +631,22 @@ int main(void) {
         printf("%-26s CPU %llu, then %llu per call\n", NAPS.name, (unsigned long long)(cpu / 1000000u),
                (unsigned long long)(sum / 40u / 1000000u));
         assert(sum / 40u <= cpu + cpu / 10u);
+        free(r.sim);
+    }
+
+    /* A card still waking up (i7 and Arc A380: 15 ms more on its first call),
+     * long enough for no trial to end within a call: no cost is written for it,
+     * it is measured again soon and then used. */
+    {
+        static const Scenario WAKES = {"card slow to wake", 1, {16384}, {341000}, {280000}, {0}, {10000}, 500000000};
+        Run r;
+        run_init(&r, &WAKES);
+        r.sim->asleep = 8u;
+        uint64_t cpu = model_ps(&WAKES, 0, 0u);
+        uint64_t last = settle(&r, 70);
+        printf("%-26s call 70 takes %llu, %llu on the CPU\n", WAKES.name, (unsigned long long)(last / 1000000u),
+               (unsigned long long)(cpu / 1000000u));
+        assert(r.work[0].device_rows != 0u && last < cpu - cpu / 10u);
         free(r.sim);
     }
 

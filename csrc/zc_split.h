@@ -48,6 +48,9 @@
  * the trials of a device that wins. A trial that is faster than the CPU costs
  * nothing.
  *
+ * Trials that keep not ending within their call write no cost down: the device
+ * is measured again after 8 calls, then 16, up to 1024.
+ *
  * Both sides start slowly after sitting idle. The first time the device is
  * tried alone, its first call may take four times the CPU's before the trial is
  * dropped; and after a call the device ran alone, the CPU's next four only
@@ -126,6 +129,8 @@ typedef struct ZcSplitGroup {
     uint32_t turns;     /* calls since the costs were measured */
     uint32_t retry_at;  /* turn at which a losing way is tried again */
     uint32_t retry_gap;
+    uint32_t hold;      /* calls before the device is measured again */
+    uint32_t hold_gap;  /* the last such wait */
     uint32_t share;     /* device rows per 1024 when both run */
     uint8_t known;      /* the device costs above are measured */
     uint8_t way;        /* the way being kept */
@@ -449,7 +454,14 @@ static inline void zc_split_measure_beside(const ZcSplit *s, ZcSplitWork *w) {
         }
     }
     if (sent && g->known == 0u && ++g->attempts >= 8u) {
-        zc_split_give_up(g); /* its runs do not end within a call */
+        /* Its runs do not end within a call, which a device still waking up
+         * does too: nothing is concluded, no cost is written, and it is
+         * measured again later, less and less often. */
+        g->hold_gap = g->hold_gap == 0u ? 8u : g->hold_gap < 1024u ? g->hold_gap * 2u : 1024u;
+        g->hold = g->hold_gap;
+        g->attempts = 0u;
+        g->step = 0u;
+        g->too_long = 0u;
     }
     if (g->known != 0u) {
         g->step = 0u;
@@ -514,6 +526,10 @@ static inline void zc_split_measure(const ZcSplit *s, ZcSplitWork *w) {
     ZcSplitGroup *g = w->group;
     uint64_t n = w->hi - w->lo;
     if (g->known != 0u || !zc_split_can_measure(s, g, n) || !zc_split_affords(g, n)) {
+        return;
+    }
+    if (g->hold != 0u) {
+        --g->hold;
         return;
     }
     if (s->device->try_submit != NULL && s->device->try_collect != NULL) {
