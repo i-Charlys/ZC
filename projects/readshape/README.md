@@ -112,3 +112,37 @@ element, medians of 7 to 9:
 The gain is the computation now running on several cores; where the loop computes
 little, reading is the limit and moving it wins little (summing `"v"` over the
 small files, tried in C: 581 against 578 ms).
+
+## A question on the fly: `./ring.sh WORKDIR`
+
+Nothing kept: threads read into buffers they reuse, compute each piece as soon as
+it arrives, in any order, and only the lines cut at the edges are joined at the
+end (`ring.c`). 2 GiB of lines, same virtual disk, 4 cores, medians of 5:
+
+| from the disk | time | memory |
+|---|---:|---:|
+| the disk alone, nothing computed | 496 ms | 20 MiB |
+| ring, 16 x 1 MiB, around memory | 504 ms | 20 MiB |
+| ring, 16 x 256 KiB, around memory | 567 ms | 14 MiB |
+| `std/flow`, a loop that adds up (`ring.zc`) | 498 ms | 34 MiB |
+| `mmap`, 4 threads | 894 ms | the whole file |
+
+| file already in memory | time | memory |
+|---|---:|---:|
+| ring, 4 x 256 KiB, through memory | 138 ms | 12 MiB |
+| `std/flow` | 175 ms | 34 MiB |
+| `mmap`, 4 threads | 295 ms | the whole file |
+| ring around memory (`O_DIRECT`): the wrong way then | 578 ms | 15 MiB |
+
+- With a few reused buffers the question goes at the disk's speed.
+- A file in memory wants no `mmap`: copying into a small buffer that stays in the
+  cache beats mapping its pages. It only must not be read around memory, so a
+  look at which pages are there chooses.
+- "Is it there?" stops at the first piece that has it: 1 ms and 1 MB read when it
+  is at the start, the whole file when it is absent.
+- 32 768 small files (1 GiB) from the disk: ring 64 x 64 KiB 443 ms, `std/flow`
+  516 ms.
+
+When its readers also compute, `std/flow` now brings 512 KiB pieces instead of
+2 MiB: 597 to 498 ms from the disk, 306 to 175 ms from memory, 130 to 34 MiB.
+A virtual disk says nothing sure about a real NVMe.

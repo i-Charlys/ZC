@@ -1,0 +1,37 @@
+// The sum of "v" and the number of lines of a file or a folder, read by std/flow.
+// The loop only adds up, so the compiler runs it in the reading threads.
+import "std/env"
+import "std/flow"
+import "std/io"
+import "std/span"
+import "kernel.zc"
+
+fn run(path: cstr) -> u32 ! i32 {
+    mem := span_new(8388608u64)?
+    assert(span_widen(mem, 8388608u64), "buffer")
+    buf := span_bytes(mem)
+    f := flow_open(path)?
+    sum := 0u64
+    lines := 0u64
+    for _k in 0..1000000 {
+        n := flow_read(f, buf)?
+        if n == 0i64 => stop
+        out := [0u64; 2]
+        zc_kernel(buf[0..n], out)
+        sum = sum +% out[0]
+        lines += out[1]
+    }
+    flow_close(f)
+    span_close(mem)
+    print_i64(c"", i64(sum))
+    print_i64(c"", i64(lines))
+    Ok(0u32)
+}
+
+#[caps(fs, ffi, stdout, env)]
+fn main() -> i32 {
+    switch run(if args_count() > 1 { c"data" } else { c"big.json" }) {
+        Ok(_) => 0
+        Err(e) => e
+    }
+}
