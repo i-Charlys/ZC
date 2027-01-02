@@ -1,6 +1,7 @@
 /* Where the time goes on small files that are not in memory: std/flow and the ring
- * of ring.c, the same kernel, both timed from before the folder is listed, in the
- * order the folder gives its files, by name and by inode. See petits.sh. Linux. */
+ * of ring.c, the same kernel, both timed from before the folder is listed. std/flow
+ * with a group's files taken one by one, against a group a reader and one file a unit;
+ * the ring by inode, as the folder gives, by name. See petits.sh. Linux. */
 #include "chrono.h"
 #include <stdarg.h>
 #include <stdbool.h>
@@ -17,11 +18,26 @@
 #undef close
 #undef pthread_cond_wait
 
+/* zc_flow.c built three times (petits.sh): as it is; a group of files to one reader, as
+ * before; and one file a unit, a reader taking nothing else. */
 typedef struct Flow Flow;
-Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err);
-int64_t zc_flow_sum(Flow *w, void (*rule)(const uint8_t *, uint32_t, uint64_t *), uint64_t *sums, uint64_t room);
-uint32_t zc_flow_requests(const Flow *w);
-void zc_flow_close(Flow *w);
+typedef void Rule(const uint8_t *, uint32_t, uint64_t *);
+#define BUILD(p)                                                   \
+    Flow *p##open(const char *path, bool any_order, int32_t *err); \
+    int64_t p##sum(Flow *w, Rule *rule, uint64_t *sums, uint64_t room); \
+    uint32_t p##requests(const Flow *w);                           \
+    void p##close(Flow *w);
+BUILD(zc_flow_)
+BUILD(groups_)
+BUILD(files_)
+static const struct {
+    Flow *(*open)(const char *, bool, int32_t *);
+    int64_t (*sum)(Flow *, Rule *, uint64_t *, uint64_t);
+    uint32_t (*requests)(const Flow *);
+    void (*close)(Flow *);
+} build[] = {{zc_flow_open, zc_flow_sum, zc_flow_requests, zc_flow_close},
+             {groups_open, groups_sum, groups_requests, groups_close},
+             {files_open, files_sum, files_requests, files_close}};
 
 enum { OPEN, READ, STAT, CLOSE, OPS };
 static atomic_ullong spent[OPS], calls[OPS];
@@ -95,21 +111,21 @@ typedef struct {
 } Run;
 
 /* In a process of its own, from before the folder is listed to the answer. */
-static void once(int flow, int order, int threads, Run *r) {
+static void once(int flow, int order, int threads, Run *r) { /* flow: 1 + the build */
     program = pthread_self();
     memset(r, 0, sizeof *r);
     uint64_t t0 = ns(), t1;
     if (flow) {
         int32_t err;
-        Flow *w = zc_flow_open("data", order == BY_INODE, &err);
+        Flow *w = build[flow - 1].open("data", order == BY_INODE, &err);
         if (!w) { errno = -err; die("std/flow"); }
         t1 = ns();
         uint64_t sums[8] = {0};
-        if (zc_flow_sum(w, rule, sums, 8 << 20)) die("std/flow");
+        if (build[flow - 1].sum(w, rule, sums, 8 << 20)) die("std/flow");
         r->read = (ns() - t1) / 1e6;
-        r->readers = zc_flow_requests(w);
+        r->readers = build[flow - 1].requests(w);
         r->out[0] = sums[0], r->out[1] = sums[1];
-        zc_flow_close(w);
+        build[flow - 1].close(w);
     } else {
         static Found found[1 << 16];
         static char *names[1 << 16];
@@ -158,9 +174,13 @@ static double middle(const Run *r, size_t field) {
 /* In the directory that holds data/. */
 int main(void) {
     static const struct { const char *name; int flow, order, threads; } kind[] = {
-        {"std/flow, by name", 1, BY_NAME, 0},          {"std/flow, by inode", 1, BY_INODE, 0},
-        {"ring 64, as the folder gives", 0, BY_FOLDER, 64}, {"ring 64, by name", 0, BY_NAME, 64},
-        {"ring 64, by inode", 0, BY_INODE, 64},        {"ring 32, by name", 0, BY_NAME, 32},
+        /* a loop that adds up reads in inode order from the disk, however it was opened */
+        {"std/flow", 1, BY_NAME, 0},
+        {"std/flow, a group a reader", 2, BY_INODE, 0},
+        {"std/flow, one file a unit", 3, BY_INODE, 0},
+        {"ring 64, by inode", 0, BY_INODE, 64},
+        {"ring 64, as the folder gives", 0, BY_FOLDER, 64},
+        {"ring 64, by name", 0, BY_NAME, 64},
     };
     enum { KINDS = sizeof kind / sizeof *kind };
     static Run runs[KINDS][TURNS];

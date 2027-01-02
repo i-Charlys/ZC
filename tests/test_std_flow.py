@@ -110,6 +110,51 @@ ssize_t pread(int fd, void *buf, size_t n, off_t off) {
 """
 
 
+# a loop that only adds up: the compiler moves it into the readers
+SUM = r"""import "std/flow"
+import "std/io"
+import "std/span"
+
+fn run() -> u32 ! i32 {
+    mem := span_new(ROOM)?
+    assert(span_widen(mem, ROOM), "buffer")
+    buf := span_bytes(mem)
+    f := flow_open(PATH)?
+    total := 0u64
+    lines := 0u64
+    for _k in 0..1000000 {
+        n := flow_read(f, buf)?
+        if n == 0i64 => stop
+        for i in 0..n {
+            total += u64(buf[i])
+            if buf[i] == '\n' => lines += 1u64
+        }
+    }
+    flow_close(f)
+    span_close(mem)
+    print_i64(c"added", i64(total))
+    print_i64(c"lines", i64(lines))
+    Ok(0u32)
+}
+
+#[caps(fs, ffi, stdout)]
+fn main() -> i32 {
+    switch run() {
+        Ok(_) => 0i32,
+        Err(e) => e,
+    }
+}
+"""
+
+
+def drop(folder: pathlib.Path) -> None:
+    os.sync()
+    for f in folder.iterdir():
+        fd = os.open(f, os.O_RDONLY)
+        os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+        os.close(fd)
+
+
 def expected(data: bytes) -> tuple[int, int, int]:
     h = 0
     for c in data:
@@ -220,11 +265,7 @@ def test_std_flow() -> None:
             (d / "cold" / f"f{i:03d}").write_bytes(part)
             want.append(part if not part or part.endswith(b"\n") else part + b"\n")
         got = build(d, "cold", 1 << 20)
-        os.sync()
-        for f in (d / "cold").iterdir():
-            fd = os.open(f, os.O_RDONLY)
-            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
-            os.close(fd)
+        drop(d / "cold")
         ran = subprocess.run([str(d / "t")], capture_output=True, text=True, cwd=str(d), timeout=120,
                              env={**os.environ, "LD_PRELOAD": str(d / "slow.so")})
         again = [line.split()[-1] for line in ran.stdout.splitlines()]
@@ -234,6 +275,24 @@ def test_std_flow() -> None:
             assert int(ran.stderr.split()[-2]) > 100, ran.stderr
         except OSError:
             pass
+
+        # the same folder summed in the readers, which take the files of a group one by one
+        (d / "s.zc").write_text(SUM.replace("PATH", 'c"cold"').replace("ROOM", "1048576u64"))
+        built = subprocess.run(ZC_BIN + ["s.zc", "-o", "s"], capture_output=True, text=True, cwd=str(d))
+        assert built.returncode == 0 and "W5002" not in built.stdout + built.stderr, built.stdout + built.stderr
+        joined = b"".join(want)
+        for _ in range(2):
+            drop(d / "cold")
+            ran = subprocess.run([str(d / "s")], capture_output=True, text=True, cwd=str(d), timeout=120)
+            got = [int(line.split()[-1]) for line in ran.stdout.splitlines()]
+            assert (ran.returncode, got) == (0, [sum(joined), joined.count(b"\n")]), (ran.returncode, got, ran.stderr)
+        (d / "cold" / "f007").write_bytes(b"z" * 2_000_000 + b"\n")  # longer than the buffer
+        (d / "cold" / "f008").write_bytes(b"z" * 100_000 + b"\n")
+        (d / "s.zc").write_text(SUM.replace("PATH", 'c"cold"').replace("ROOM", "65536u64"))
+        subprocess.run(ZC_BIN + ["s.zc", "-o", "s"], check=True, capture_output=True, cwd=str(d))
+        drop(d / "cold")
+        ran = subprocess.run([str(d / "s")], capture_output=True, text=True, cwd=str(d), timeout=120)
+        assert ran.returncode % 256 == -90 % 256, (ran.returncode, ran.stdout)
 
         # a line longer than the buffer, and a path that is not there
         (d / "long").write_bytes(b"z" * 100_000 + b"\n")
