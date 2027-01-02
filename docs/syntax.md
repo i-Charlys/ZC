@@ -414,6 +414,8 @@ Inside `raw { ... }`, `raw_slice(ptr, len)` makes a slice over memory the progra
 
 `std/span` (Linux) holds lists on reserved virtual memory: `span_new(room)`, `span_file(path, extra)`, and `span_computed(len, rule, src)`, where a named `#[caps()] fn rule(out: u8[], at: u64, src: const u8[])` fills a block the first time it is read. Appending never moves a list.
 
+`std/flow` (Linux) reads a file, or the files of a folder in name order, with several requests in flight: `flow_open(path)`, `flow_read(f, buf)` (the next whole lines, 0 at the end), `flow_close(f)`. The bytes come in the order one `read()` pass gives them, so any loop is allowed; the number of requests is measured on the way. A read that fails, or a file changed or shortened while being read, is an error. The compiler does not yet do this to an existing loop by itself.
+
 ### 7.1 `assert` & Seeded Tests
 
 ```zc

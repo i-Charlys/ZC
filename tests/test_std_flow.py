@@ -1,0 +1,146 @@
+"""std/flow: a file or a folder read with requests in flight gives what one read() pass
+gives, and a file that fails, shrinks or changes under it is an error, never data."""
+from __future__ import annotations
+
+import pathlib
+import random
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[1]
+ZC_BIN = [sys.executable, str(ROOT / "bin" / "zc")]
+
+PROGRAM = r"""import "std/flow"
+import "std/fs"
+import "std/io"
+import "std/span"
+
+// Bytes, newlines and a sum that depends on the order, over what flow hands out.
+fn sweep(path: cstr, room: u64, out: u64[], victim: const u8[], spoil: const u8[]) -> u32 ! i32 {
+    mem := span_new(room)?
+    assert(span_widen(mem, room), "buffer")
+    buf := span_bytes(mem)
+    f := flow_open(path)?
+    err := 0i32
+    for turn in 0..1000000 {
+        match flow_read(f, buf) {
+            Ok(n) => {
+                if n == 0i64 => stop
+                assert(turn > 0 or len(victim) == 0 or fs_write_file(victim, spoil)? >= 0i64, "spoil")
+                for i in 0..n {
+                    out[0] += 1u64
+                    if buf[i] == '\n' => out[1] += 1u64
+                    out[2] = out[2] *% 1099511628211u64 +% u64(buf[i])
+                }
+            },
+            Err(e) => {
+                err = e
+                stop
+            },
+        }
+    }
+    flow_close(f)
+    span_close(mem)
+    if err != 0i32 => return Err(err)
+    Ok(0u32)
+}
+
+#[caps(fs, ffi, stdout, env)]
+fn main() -> i32 {
+    out := [0u64; 3]
+    code := match sweep(PATH, ROOM, out, VICTIM, SPOIL) {
+        Ok(_) => 0i32,
+        Err(e) => e,
+    }
+    print_i64(c"bytes", i64(out[0]))
+    print_i64(c"lines", i64(out[1]))
+    print_i64(c"hash", i64(out[2] >> 1u64))
+    print_i64(c"code", i64(code))
+    0
+}
+"""
+
+
+def expected(data: bytes) -> tuple[int, int, int]:
+    h = 0
+    for c in data:
+        h = (h * 1099511628211 + c) % (1 << 64)
+    return len(data), data.count(b"\n"), h >> 1
+
+
+def build(d: pathlib.Path, path: str, room: int, victim: str = "", spoil: str = "") -> list[str]:
+    source = (PROGRAM.replace("PATH", f'"{path}"').replace("ROOM", f"{room}u64")
+              .replace("VICTIM", f'"{victim}"').replace("SPOIL", f'"{spoil}"'))
+    (d / "t.zc").write_text(source)
+    built = subprocess.run(ZC_BIN + ["t.zc", "-o", "t"], capture_output=True, text=True, cwd=str(d))
+    assert built.returncode == 0, built.stdout + built.stderr
+    ran = subprocess.run([str(d / "t")], capture_output=True, text=True, cwd=str(d), timeout=120)
+    assert ran.returncode == 0, (ran.returncode, ran.stdout, ran.stderr)
+    return [line.split()[-1] for line in ran.stdout.splitlines()]
+
+
+def test_std_flow() -> None:
+    if not sys.platform.startswith("linux"):
+        return
+    rng = random.Random(1)
+    with tempfile.TemporaryDirectory() as tmp:
+        d = pathlib.Path(tmp)
+
+        def lines(size: int) -> bytes:
+            out, total = [], 0
+            while total < size:
+                line = b"x" * rng.choice([0, 1, 7, 80, 80, 3000]) + b"%d\n" % total
+                out.append(line)
+                total += len(line)
+            return b"".join(out)
+
+        # one file: several slots, a last line without a newline, buffers of two sizes
+        data = lines(7_000_000) + b"no newline"
+        (d / "one").write_bytes(data)
+        for room in (65536, 3 << 20):
+            got = build(d, "one", room)
+            assert tuple(map(int, got[:3])) == expected(data) and got[3] == "0", (room, got)
+
+        # a folder: name order, small and large files, a newline added where one is missing
+        (d / "many").mkdir()
+        (d / "many" / ".hidden").write_bytes(b"not read\n")
+        (d / "many" / "sub").mkdir()
+        want = []
+        for i in range(700):
+            part = lines(rng.choice([1, 100, 4000, 30000]))
+            if i == 350:
+                part = lines(5_000_000)
+            if i % 97 == 0:
+                part = b""
+            if i % 11 == 0:
+                part += b"tail"
+            (d / "many" / f"f{i:04d}").write_bytes(part)
+            want.append(part if not part or part.endswith(b"\n") else part + b"\n")
+        got = build(d, "many", 1 << 20)
+        assert tuple(map(int, got[:3])) == expected(b"".join(want)) and got[3] == "0", got
+
+        # changed and shortened while being read: an error. The files are larger than the
+        # 128 MiB read ahead, so their end has not been read when they are spoilt.
+        big = b"y" * 999 + b"\n"
+        for spoil, codes in (("new", {"-116", "-61"}),):
+            (d / "big").write_bytes(big * 200_000)
+            got = build(d, "big", 65536, "big", spoil)
+            assert got[3] in codes, got
+        (d / "more").mkdir()
+        for i in range(200):
+            (d / "more" / f"f{i:03d}").write_bytes(big * 1000)
+        # same size, other bytes: only the file's times can tell
+        (d / "more" / "f199").write_bytes(b"a\n")
+        got = build(d, "more", 65536, "more/f199", "b\\n")
+        assert got[3] == "-116", got
+
+        # a line longer than the buffer, and a path that is not there
+        (d / "long").write_bytes(b"z" * 100_000 + b"\n")
+        assert build(d, "long", 65536)[3] == "-90"
+        assert build(d, "absent", 65536)[3] == "-2"
+
+
+if __name__ == "__main__":
+    test_std_flow()
+    print("PASS test_std_flow")

@@ -1,0 +1,467 @@
+/*
+ * zc_flow.c — a file or a folder read with several requests in flight, handed over in
+ * order, whole lines at a time, behind std/flow. Zero heap.
+ *
+ * Reader threads fill a ring of slots ahead of the program; the program takes the bytes
+ * in the order they have in the file (names in order for a folder), so any loop gives the
+ * answer a single read() pass would give. How many readers work is measured on the way:
+ * more while it makes the bytes come faster, fewer when it does not (a hard disk).
+ * A file that is not, at each read, the one that was opened (inode, size, mtime, ctime)
+ * is an error, never data.
+ *
+ * shortcut: Linux only (getdents64). Add macOS when something needs it.
+ */
+#ifndef __linux__
+#error "std/flow needs Linux"
+#endif
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
+#include <errno.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <sys/syscall.h>
+#include <time.h>
+#include <unistd.h>
+
+#define SLOTS 64u                /* also the most readers */
+#define SLOT (2u << 20)          /* bytes one reader brings at a time */
+#define PAGE 4096u
+#define STRIDE (SLOT + PAGE)     /* a slot: room for the added newlines, and aligned */
+#define GROUP (1u << 20)         /* small files are taken together up to this */
+#define GROUP_FILES 256u         /* or this many: room for one added newline each */
+#define CARRY (1u << 20)         /* the longest line */
+#define MAX_FILES (1u << 20)     /* shortcut: a million files, more is -E2BIG */
+#define NAMES (64u << 20)        /* their names */
+
+typedef struct {
+    uint64_t ino, size, msec, mnsec, csec, cnsec;
+    uint32_t name;
+} File;
+
+typedef struct {
+    uint32_t first, files; /* files first..first+files, or one piece of file `first` */
+    uint64_t off;
+    uint32_t len;
+} Unit;
+
+typedef struct {
+    pthread_mutex_t lock;
+    pthread_cond_t room, ready;
+    pthread_t thread[SLOTS];
+    uint32_t threads, target, active, stop;
+    int32_t error;
+    int dir; /* the folder's descriptor, or AT_FDCWD */
+    bool direct; /* read from the disk, around memory: one file that is not in it */
+    bool folder;
+    File *files;
+    Unit *units;
+    char *names;
+    uint32_t nfiles, nunits, names_len;
+    size_t table;
+    uint8_t *ring, *carry;
+    uint32_t got[SLOTS];  /* bytes in the slot */
+    uint32_t full[SLOTS]; /* unit + 1 once the slot holds it */
+    uint32_t next, done;  /* units handed to readers, and consumed */
+    uint32_t pos, carried;
+    /* how many readers pay off */
+    uint64_t window_bytes, window_units;
+    double window_start, waited, rate;
+    int step;
+    size_t map;
+} Flow;
+
+static double seconds(void) {
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return t.tv_sec + t.tv_nsec * 1e-9;
+}
+
+static void *reserve(size_t n) {
+    void *p = mmap(NULL, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE, -1, 0);
+    return p == MAP_FAILED ? NULL : p;
+}
+
+static bool unchanged(const File *f, const struct stat *s) {
+    return f->ino == (uint64_t)s->st_ino && f->size == (uint64_t)s->st_size && f->msec == (uint64_t)s->st_mtim.tv_sec &&
+           f->mnsec == (uint64_t)s->st_mtim.tv_nsec && f->csec == (uint64_t)s->st_ctim.tv_sec &&
+           f->cnsec == (uint64_t)s->st_ctim.tv_nsec;
+}
+
+/* `len` bytes of file `f` at `off`, all of them and of the file that was opened, or -errno. */
+static int32_t take(const Flow *w, const File *f, uint64_t off, uint8_t *out, uint32_t len) {
+    struct stat s;
+    uint32_t ask = w->direct ? (len + PAGE - 1) & ~(PAGE - 1) : len; /* off and out are aligned then */
+    int fd = openat(w->dir, w->names + f->name, O_RDONLY | O_CLOEXEC | (w->direct ? O_DIRECT : 0));
+    if (fd < 0)
+        return -errno;
+    int32_t rc = 0;
+    uint32_t got = 0;
+    while (got < len) {
+        ssize_t n = pread(fd, out + got, ask - got, (off_t)(off + got));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) {
+            rc = n < 0 ? -errno : -ENODATA; /* shorter than when it was opened */
+            break;
+        }
+        got += (uint32_t)n;
+        if (got < len && w->direct && got % PAGE) { /* only the end of a file comes unaligned */
+            rc = -ENODATA;
+            break;
+        }
+    }
+    if (!rc && got > len)
+        rc = -ESTALE; /* longer than when it was opened */
+    if (!rc && (fstat(fd, &s) || !unchanged(f, &s)))
+        rc = -ESTALE;
+    close(fd);
+    return rc;
+}
+
+static int32_t fill(const Flow *w, const Unit *u, uint8_t *out, uint32_t *got) {
+    if (!w->folder) {
+        *got = u->len;
+        return take(w, &w->files[u->first], u->off, out, u->len);
+    }
+    uint32_t at = 0;
+    for (uint32_t i = u->first; i < u->first + u->files; i++) {
+        const File *f = &w->files[i];
+        uint32_t len = u->files > 1 ? (uint32_t)f->size : u->len;
+        int32_t rc = take(w, f, u->off, out + at, len);
+        if (rc)
+            return rc;
+        at += len;
+        /* In a folder the next file starts a new line. */
+        if (u->off + len == f->size && len && out[at - 1] != '\n')
+            out[at++] = '\n';
+    }
+    *got = at;
+    return 0;
+}
+
+static void *reader(void *arg) {
+    Flow *w = arg;
+    pthread_mutex_lock(&w->lock);
+    for (;;) {
+        while (!w->stop && !w->error &&
+               (w->next >= w->nunits || w->next >= w->done + SLOTS || w->active >= w->target))
+            pthread_cond_wait(&w->room, &w->lock);
+        if (w->stop || w->error)
+            break;
+        uint32_t k = w->next++, slot = k % SLOTS, got = 0;
+        w->active++;
+        pthread_mutex_unlock(&w->lock);
+        int32_t rc = fill(w, &w->units[k], w->ring + (size_t)slot * STRIDE, &got);
+        pthread_mutex_lock(&w->lock);
+        w->active--;
+        if (rc && !w->error)
+            w->error = rc;
+        w->got[slot] = got;
+        w->full[slot] = k + 1;
+        pthread_cond_signal(&w->ready);
+        pthread_cond_signal(&w->room);
+    }
+    pthread_mutex_unlock(&w->lock);
+    return NULL;
+}
+
+static void staff(Flow *w) { /* with the lock held */
+    while (w->threads < w->target) {
+        if (pthread_create(&w->thread[w->threads], NULL, reader, w)) {
+            if (!w->threads && !w->error)
+                w->error = -EAGAIN;
+            w->target = w->threads ? w->threads : 1;
+            break;
+        }
+        w->threads++;
+    }
+    pthread_cond_broadcast(&w->room);
+}
+
+/* Every few units: if the program had to wait, go on changing the number of readers the
+ * way that made bytes come faster, else turn back. A program that is the slow side leaves
+ * it alone. */
+static void measure(Flow *w) {
+    if (++w->window_units < 2 * w->target + 8)
+        return;
+    double now = seconds(), span = now - w->window_start;
+    if (w->waited > span / 5) {
+        double rate = w->window_bytes / (span + 1e-9);
+        if (rate < w->rate * 1.05)
+            w->step = -w->step;
+        w->rate = rate;
+        uint32_t t = w->step > 0 ? w->target * 2 : w->target / 2;
+        w->target = t < 1 ? 1 : t > SLOTS ? SLOTS : t;
+        staff(w);
+    }
+    w->window_units = 0;
+    w->window_bytes = 0;
+    w->waited = 0;
+    w->window_start = now;
+}
+
+static int by_name(const void *a, const void *b, void *names) {
+    return strcmp((char *)names + ((const File *)a)->name, (char *)names + ((const File *)b)->name);
+}
+
+static int32_t add_file(Flow *w, const char *name, const struct stat *s) {
+    size_t n = strlen(name) + 1;
+    if (w->nfiles >= MAX_FILES || w->names_len + n > NAMES)
+        return -E2BIG;
+    memcpy(w->names + w->names_len, name, n);
+    w->files[w->nfiles++] = (File){(uint64_t)s->st_ino, (uint64_t)s->st_size, (uint64_t)s->st_mtim.tv_sec,
+                                   (uint64_t)s->st_mtim.tv_nsec, (uint64_t)s->st_ctim.tv_sec,
+                                   (uint64_t)s->st_ctim.tv_nsec, w->names_len};
+    w->names_len += (uint32_t)n;
+    return 0;
+}
+
+/* The regular files of the folder whose name does not start with a dot, by name. */
+static int32_t list(Flow *w) {
+    union {
+        char bytes[32768];
+        uint64_t align;
+    } buf;
+    for (;;) {
+        long n = syscall(SYS_getdents64, w->dir, buf.bytes, sizeof buf.bytes);
+        if (n < 0)
+            return -errno;
+        if (!n)
+            break;
+        for (long at = 0; at < n;) {
+            const char *entry = buf.bytes + at;
+            uint16_t reclen;
+            memcpy(&reclen, entry + 16, sizeof reclen);
+            const char *name = entry + 19;
+            at += reclen;
+            if (name[0] == '.')
+                continue;
+            struct stat s;
+            if (fstatat(w->dir, name, &s, 0))
+                return -errno;
+            if (!S_ISREG(s.st_mode))
+                continue;
+            int32_t rc = add_file(w, name, &s);
+            if (rc)
+                return rc;
+        }
+    }
+    qsort_r(w->files, w->nfiles, sizeof *w->files, by_name, w->names);
+    return 0;
+}
+
+/* Whether to go around memory: a file mostly not in it is faster read straight from the
+ * disk, one mostly in it is taken from there. */
+static bool absent(const char *path, uint64_t size) {
+    unsigned char in[4096];
+    long page = sysconf(_SC_PAGESIZE);
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return false;
+    uint8_t *map = size ? mmap(NULL, size, PROT_READ, MAP_SHARED, fd, 0) : MAP_FAILED;
+    uint64_t pages = (size + page - 1) / page, seen = 0, there = 0;
+    /* a spread of windows of the file */
+    for (uint64_t at = 0; map != MAP_FAILED && at < pages; at += pages / 16 + sizeof in) {
+        uint64_t n = pages - at < sizeof in ? pages - at : sizeof in;
+        if (mincore(map + at * page, n * page, in))
+            break;
+        for (uint64_t i = 0; i < n; i++)
+            there += in[i] & 1;
+        seen += n;
+    }
+    if (map != MAP_FAILED)
+        munmap(map, size);
+    close(fd);
+    int probe = open(path, O_RDONLY | O_CLOEXEC | O_DIRECT); /* some file systems refuse it */
+    if (probe < 0)
+        return false;
+    close(probe);
+    return seen && there < seen / 2;
+}
+
+static void plan(Flow *w) {
+    for (uint32_t i = 0; i < w->nfiles;) {
+        uint64_t size = w->files[i].size;
+        if (size > GROUP) {
+            for (uint64_t off = 0; off < size; off += SLOT)
+                w->units[w->nunits++] = (Unit){i, 1, off, size - off < SLOT ? (uint32_t)(size - off) : SLOT};
+            i++;
+            continue;
+        }
+        uint32_t first = i;
+        uint64_t total = 0;
+        while (i < w->nfiles && i - first < GROUP_FILES && w->files[i].size <= GROUP && total + w->files[i].size <= SLOT &&
+               total < GROUP)
+            total += w->files[i++].size;
+        w->units[w->nunits++] = (Unit){first, i - first, 0, (uint32_t)total};
+    }
+}
+
+void zc_flow_close(Flow *w) {
+    if (!w)
+        return;
+    pthread_mutex_lock(&w->lock);
+    w->stop = 1;
+    pthread_cond_broadcast(&w->room);
+    pthread_mutex_unlock(&w->lock);
+    for (uint32_t i = 0; i < w->threads; i++)
+        pthread_join(w->thread[i], NULL);
+    if (w->dir >= 0)
+        close(w->dir);
+    if (w->ring)
+        munmap(w->ring, (size_t)SLOTS * STRIDE + CARRY);
+    if (w->files)
+        munmap(w->files, w->map);
+    if (w->units)
+        munmap(w->units, w->table);
+    pthread_mutex_destroy(&w->lock);
+    pthread_cond_destroy(&w->room);
+    pthread_cond_destroy(&w->ready);
+    munmap(w, sizeof *w);
+}
+
+Flow *zc_flow_open(const char *path, int32_t *out_err) {
+    struct stat s;
+    int32_t rc = 0;
+    Flow *w = reserve(sizeof *w);
+    if (!w) {
+        *out_err = -ENOMEM;
+        return NULL;
+    }
+    pthread_mutex_init(&w->lock, NULL);
+    pthread_cond_init(&w->room, NULL);
+    pthread_cond_init(&w->ready, NULL);
+    w->dir = AT_FDCWD;
+    if (stat(path, &s)) {
+        rc = -errno;
+        goto fail;
+    }
+    w->folder = S_ISDIR(s.st_mode);
+    if (!w->folder && !S_ISREG(s.st_mode)) {
+        rc = -EINVAL; /* shortcut: no pipes or devices, their size is not known */
+        goto fail;
+    }
+    w->map = (size_t)MAX_FILES * sizeof(File) + NAMES;
+    w->files = reserve(w->map);
+    w->ring = reserve((size_t)SLOTS * STRIDE + CARRY);
+    if (!w->files || !w->ring) {
+        rc = -ENOMEM;
+        goto fail;
+    }
+    w->names = (char *)(w->files + MAX_FILES);
+    w->carry = w->ring + (size_t)SLOTS * STRIDE;
+    if (w->folder) {
+        w->dir = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC);
+        rc = w->dir < 0 ? -errno : list(w);
+    } else {
+        rc = add_file(w, path, &s);
+    }
+    if (rc)
+        goto fail;
+    uint64_t pieces = 0;
+    for (uint32_t i = 0; i < w->nfiles; i++)
+        pieces += w->files[i].size / SLOT + 1;
+    if (pieces > UINT32_MAX / 2) {
+        rc = -E2BIG;
+        goto fail;
+    }
+    w->table = (pieces + 1) * sizeof(Unit);
+    w->units = reserve(w->table);
+    if (!w->units) {
+        rc = -ENOMEM;
+        goto fail;
+    }
+    plan(w);
+    w->direct = !w->folder && s.st_size > (off_t)(8 * SLOT) && absent(path, (uint64_t)s.st_size);
+    w->target = w->direct ? 16 : 4;
+    w->step = 1;
+    w->window_start = seconds();
+    pthread_mutex_lock(&w->lock);
+    staff(w);
+    pthread_mutex_unlock(&w->lock);
+    *out_err = 0;
+    return w;
+fail:
+    *out_err = rc;
+    zc_flow_close(w);
+    return NULL;
+}
+
+bool zc_flow_ok(const Flow *w) { return w != NULL; }
+uint32_t zc_flow_requests(const Flow *w) { return w->target; }
+
+/* The next whole lines, as many as `out` holds: their length, 0 at the end, or -errno.
+ * The error is final. */
+int64_t zc_flow_read(Flow *w, uint8_t *out, uint64_t room) {
+    uint64_t n = w->carried;
+    if (room < 2 * n || !room)
+        return -EMSGSIZE;
+    memcpy(out, w->carry, n);
+    while (n < room) {
+        pthread_mutex_lock(&w->lock);
+        if (w->done == w->nunits || w->error) {
+            pthread_mutex_unlock(&w->lock);
+            break;
+        }
+        uint32_t slot = w->done % SLOTS;
+        if (w->full[slot] != w->done + 1) {
+            /* Rather than wait with a good part in hand, let the program compute it. */
+            if (n >= room / 4 && memchr(out, '\n', n)) {
+                pthread_mutex_unlock(&w->lock);
+                break;
+            }
+            double from = seconds();
+            while (w->full[slot] != w->done + 1 && !w->error)
+                pthread_cond_wait(&w->ready, &w->lock);
+            w->waited += seconds() - from;
+        }
+        bool bad = w->error != 0;
+        uint32_t got = bad ? 0 : w->got[slot];
+        pthread_mutex_unlock(&w->lock);
+        if (bad)
+            break;
+        uint64_t part = got - w->pos;
+        if (part > room - n)
+            part = room - n;
+        memcpy(out + n, w->ring + (size_t)slot * STRIDE + w->pos, part);
+        n += part;
+        w->pos += (uint32_t)part;
+        if (w->pos == got) {
+            pthread_mutex_lock(&w->lock);
+            w->pos = 0;
+            w->done++;
+            w->window_bytes += got;
+            measure(w);
+            pthread_cond_broadcast(&w->room);
+            pthread_mutex_unlock(&w->lock);
+        }
+    }
+    pthread_mutex_lock(&w->lock);
+    int32_t error = w->error;
+    bool end = w->done == w->nunits;
+    pthread_mutex_unlock(&w->lock);
+    if (error)
+        return error;
+    w->carried = 0;
+    if (end)
+        return (int64_t)n;
+    uint64_t cut = n;
+    while (cut && out[cut - 1] != '\n')
+        cut--;
+    if (!cut || n - cut > CARRY) {
+        pthread_mutex_lock(&w->lock);
+        w->error = -EMSGSIZE; /* a line longer than `out` or than CARRY */
+        pthread_mutex_unlock(&w->lock);
+        return -EMSGSIZE;
+    }
+    w->carried = (uint32_t)(n - cut);
+    memcpy(w->carry, out + cut, w->carried);
+    return (int64_t)cut;
+}

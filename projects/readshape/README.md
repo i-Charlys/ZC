@@ -34,3 +34,22 @@ Here the gain comes from the requests in flight (2 times on one file, 5 times
 on small files), not from the shape: at equal parallelism the shapes are within
 5 % on one file, and reading in order is best on small files. The computation
 alone runs at 2.7 GB/s in C and in ZC.
+
+## From a ZC program: `std/flow`
+
+Same machine, same computation (`kernel.zc`), nothing of the file in memory,
+median of 7 runs. "ordinary" is a plain `for` over what is handed out; "spread"
+has a `par reduce` inside it.
+
+| | 2 GiB file | 32 800 files, 1 GiB |
+|---|---:|---:|
+| ordinary loop over `bytes_map` | 1287 ms | |
+| `par reduce` over `bytes_map` | 893 ms | |
+| `flow_read`, ordinary | 1009 ms | 555 ms |
+| `flow_read`, spread | 631 ms | 627 ms |
+| best of the C benchmark above (around memory) | 506 ms | 370 ms |
+
+The C figures are not reached. The bytes are copied once more into the
+program's buffer, and that copy and the computation follow each other on one
+thread. With the file already in memory `par reduce` over `bytes_map` (275 ms)
+stays well ahead of `std/flow` (733 ms).
