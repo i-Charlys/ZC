@@ -3559,6 +3559,76 @@ def _variant_candidates(cond: Expr) -> List[Expr]:
     return [_diff(rhs, lhs), _diff(lhs, rhs)]
 
 
+def _shape(node: Any) -> Any:
+    """An expression without its source positions, to compare two of them."""
+    if is_dataclass(node):
+        return (type(node).__name__, *(_shape(getattr(node, f.name)) for f in fields(node) if f.name != "span"))
+    if isinstance(node, (tuple, list)):
+        return tuple(_shape(v) for v in node)
+    return node
+
+
+def _reads_only(expr: Expr) -> bool:
+    return all(
+        isinstance(n, (IdentExpr, LitExpr, BinExpr, FieldExpr, IndexExpr, CastExpr))
+        or (isinstance(n, UnaryExpr) and n.op in ("!", "-", "~"))
+        for n in _nodes(expr)
+        if isinstance(n, Expr)
+    )
+
+
+def _known_true(tc: Any, cond: Expr, holds: bool) -> List[Expr]:
+    """The comparisons that are true when `cond` evaluates to `holds`."""
+    if isinstance(cond, BinExpr) and cond.op == ("&&" if holds else "||"):
+        return _known_true(tc, cond.left, holds) + _known_true(tc, cond.right, holds)
+    if holds:
+        return [cond]
+    opposite = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}.get(
+        cond.op if isinstance(cond, BinExpr) else ""
+    )
+    if opposite is None:
+        return []
+    ty = tc.type_of(cond.left)
+    if opposite not in ("==", "!=") and (ty is None or not is_int_type(ty)):
+        return []  # a NaN is on neither side of an ordering
+    return [replace(cond, op=opposite)]
+
+
+def _entered_loops(tc: Any, cond: Expr, body: Block) -> Set[int]:
+    """The `while` loops of `body` that are sure to run at least once: each part
+    of their condition was tested on the way to them, by the outer condition or
+    by an `if` that leaves (`continue`, `break`, `return`), and only new
+    variables have been bound since."""
+    entered: Set[int] = set()
+    known = {_shape(c): c for c in _known_true(tc, cond, True)} if _reads_only(cond) else {}
+    for st in body.stmts:
+        branch = st.expr if isinstance(st, ExprStmt) else None
+        if isinstance(st, WhileStmt):
+            if not st.cond_inits and _reads_only(st.cond):
+                if all(_shape(c) in known for c in _known_true(tc, st.cond, True)):
+                    entered.add(id(st))
+            known = {}
+        elif isinstance(st, LetStmt) and st.init is not None and _reads_only(st.init):
+            new = {n.name for n in _nodes(st.bind) if isinstance(n, IdentBind)}
+            known = {
+                k: c for k, c in known.items()
+                if not any(isinstance(n, IdentExpr) and n.name in new for n in _nodes(c))
+            }
+        elif (
+            isinstance(branch, IfExpr)
+            and branch.else_branch is None
+            and not branch.cond_inits
+            and _reads_only(branch.cond)
+            and branch.then_block.stmts
+            and isinstance(branch.then_block.stmts[-1], (ContinueStmt, BreakStmt, ReturnStmt))
+            and branch.then_block.tail_expr is None
+        ):
+            known.update((_shape(c), c) for c in _known_true(tc, branch.cond, False))
+        else:
+            known = {}
+    return entered
+
+
 class _FnBodyWalker:
     """Walks a function body to extract symbolic stack traces, loop bounds, and recursive calls."""
 
@@ -3587,6 +3657,7 @@ class _FnBodyWalker:
         self.pos_vars: Set[str] = set()
         self.rel_guards: Set[Tuple[str, str, str]] = set()
         self.midpoints: Dict[str, Tuple[str, str]] = {}
+        self._entered: Set[int] = set()  # inner loops of the `while` being checked
         self.var_offsets: Dict[str, Tuple[str, int]] = {}
         self.arr_caps: Dict[str, _SymPoly] = {}
         self.struct_sizes: Dict[str, _SymPoly] = {}
@@ -5411,6 +5482,7 @@ class _FnBodyWalker:
         if not candidates:
             return None
 
+        self._entered = _entered_loops(self.tc, cond, body)
         for vname, direction, bpoly in candidates:
             # Verify `vname` is strictly moved in `direction` on ALL non-returning paths of `body`
             res = self._verify_var_progress_block(
@@ -6243,6 +6315,17 @@ class _FnBodyWalker:
                     )
                 ):
                     return "BAD"
+                if (
+                    progress is None
+                    and id(st) in self._entered
+                    and not any(isinstance(n, (BreakStmt, ContinueStmt)) for n in _nodes(st.body))
+                ):
+                    # It runs at least once: what each of its turns does, the loop does.
+                    inner = self._verify_var_progress_block(
+                        st.body, vname, direction, pos_step_vars=pos_step_vars
+                    )
+                    if inner != "BAD":
+                        progress = inner
             elif isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
                 p_if = self._verify_if_progress(
                     st.expr,
