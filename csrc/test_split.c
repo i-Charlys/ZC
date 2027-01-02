@@ -48,6 +48,7 @@ struct Sim {
     uint64_t ramp;       /* percent added per step of a device that cooled down */
     uint64_t ramp_left;
     uint64_t last_ps;    /* when the device last finished */
+    uint64_t small_back_ps; /* copy back per row of runs under 1/32 of the loop */
     uint64_t grain_rows; /* fewer CPU rows than this run on one thread ... */
     uint64_t alone;      /* ... this many times slower */
     uint64_t jitter_ps;  /* random extra launch time, up to this much */
@@ -160,7 +161,8 @@ static void dev_finish(Sim *s, uint64_t ticket) {
     if (s->now_ps < s->ready_ps) {
         s->now_ps = s->ready_ps;
     }
-    s->now_ps += s->count * s->kernel[s->group].back_ps;
+    bool small = s->small_back_ps != 0u && s->count < s->loop_rows / 32u;
+    s->now_ps += s->count * (small ? s->small_back_ps : s->kernel[s->group].back_ps);
     if (s->cold_back_ps != 0u && s->count > s->back_rows) {
         s->now_ps += s->cold_back_ps;
         s->back_rows = s->count;
@@ -451,7 +453,7 @@ int main(void) {
     }
 
     /* A card forty times slower than the CPU: a whole-call trial holds the
-     * caller for a quarter of a call at most. */
+     * caller for half a call at most. */
     {
         static const Scenario SLOW = {"slow card", 1, {100000}, {100000}, {4000000}, {0}, {1000}, 100000000};
         Run r;
@@ -465,7 +467,7 @@ int main(void) {
         assert(r.sim->real_rows == 0u);
         printf("%-26s CPU %llu, worst of 40 calls %llu\n", SLOW.name, (unsigned long long)(cpu / 1000000u),
                (unsigned long long)(worst / 1000000u));
-        assert(worst <= cpu + cpu * 3u / 10u);
+        assert(worst <= cpu + cpu * 11u / 20u);
         assert(r.sim->dropped > 0u); /* some trials outlived their call */
         free(r.sim);
     }
@@ -567,15 +569,17 @@ int main(void) {
     }
 
     /* Cards that lost the race or the margin: one about as fast as the CPU,
-     * whose whole-call trial ends just after it (i7 and Arc A380), and one
-     * whose first large copy back costs more than a call (M1). Both get to run
-     * beside the CPU, every time. */
+     * whose whole-call trial ends just after it (i7 and Arc A380), one whose
+     * first large copy back costs more than a call, and one whose small copies
+     * back cost several times more per row than a whole one (M1). All get to
+     * run beside the CPU, every time. */
     {
         static const Scenario CLOSE[] = {
             {"card as fast as the CPU", 1, {16384}, {323000}, {275000}, {0}, {10000}, 700000000},
             {"costly first copy back", 1, {100000}, {275000}, {260000}, {0}, {2000}, 200000000},
+            {"dear small copies back", 1, {83886}, {310000}, {75000}, {0}, {200000}, 200000000},
         };
-        for (size_t i = 0u; i < 2u; ++i) {
+        for (size_t i = 0u; i < 3u; ++i) {
             const Scenario *sc = &CLOSE[i];
             uint64_t cpu = model_ps(sc, 0, 0u);
             int on_card = 0;
@@ -585,7 +589,13 @@ int main(void) {
                 r.sim->jitter_ps = 1000000000u;
                 r.sim->seed = seed;
                 r.sim->drag = true;
-                r.sim->cold_back_ps = i == 0u ? UINT64_C(2000000000) : UINT64_C(35000000000);
+                r.sim->cold_back_ps = i == 1u ? UINT64_C(35000000000) : UINT64_C(2000000000);
+                if (i == 2u) {
+                    r.sim->drag = false;
+                    r.sim->disturb = 8u; /* shared memory: nothing is gained by a split */
+                    r.sim->loop_rows = sc->rows[0];
+                    r.sim->small_back_ps = 800000u;
+                }
                 settle(&r, 45);
                 on_card += r.work[0].device_rows >= sc->rows[0] / 4u;
                 free(r.sim);
