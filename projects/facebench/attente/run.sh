@@ -19,6 +19,7 @@ for p in $PROGRAMS; do
     "$ZC" "$p.zc" --march native --cc clang -o "$OUT/$p.zc_clang" >/dev/null
 done
 M="$OUT/mesure"
+head -1 "$D/questions.txt" > "$OUT/q1.txt"
 for p in $PROGRAMS; do
     # three rounds, the versions alternated
     for round in 1 2 3; do
@@ -32,7 +33,11 @@ for p in $PROGRAMS; do
                 chaine) for s in lente rapide; do
                         echo "chaine_$s $n $($M fois 3 sh -c "'$x' $s | '$x' filtre | '$x' somme")"
                     done ;;
-                serveur) echo "serveur $n $($M serveur "$D/questions.txt" "$x" "$D/cles.txt")" ;;
+                serveur) echo "serveur $n $($M serveur "$D/questions.txt" "$x" "$D/cles.txt")"
+                    # one start is one sample: time ten more, with one question each
+                    for i in 1 2 3 4 5 6 7 8 9 10; do
+                        echo "serveur_depart $n $($M serveur "$OUT/q1.txt" "$x" "$D/cles.txt")"
+                    done ;;
             esac
         done
     done

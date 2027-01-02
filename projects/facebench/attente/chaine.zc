@@ -1,4 +1,5 @@
 import "std/io"
+import "std/lines"
 import "std/env"
 import "std/fmt"
 import "std/string"
@@ -23,35 +24,29 @@ fn total(out: &FmtBuf, a: i64, b: i64) -> i32 ! i32 {
     pair(&out, a, b)
 }
 
-// the library has no line reader: fill a buffer, take the whole lines, keep the rest
 fn lines(out: &FmtBuf, filtering: bool) -> i32 ! i32 {
     buf := [0u8; 65536]
-    fill := 0
+    r := line_reader()
     n := 0
     sum := 0
-    for _chunk in 0..1000000000 {
-        got := i64(stdin_read(buf[fill..buf.len])?)
-        if got == 0 { stop }
-        fill += got
-        start := 0
-        for i in 0..fill {
-            if buf[i] == '\n' {
-                line := buf[start..i]
-                space := str_find_byte(line, ' ')
-                if filtering {
-                    key := str_parse_i64(line[0..space])?
-                    if key % 4 == 0 { stdout_write(buf[start..i + 1])? }
-                } else {
-                    sum += str_parse_i64(line[space + 1..line.len])?
-                    if n % 100 == 0 { pair(&out, n + 1, sum)? }
-                    n += 1
-                }
-                start = i + 1
+    for _n in 0..1000000000 {
+        at := stdin_next_line(&r, buf)?
+        if at.len < 0 { stop }
+        line := buf[at.at..at.at + at.len]
+        space := str_find_byte(line, ' ')
+        if filtering {
+            key := str_parse_i64(line[0..space])?
+            if key % 4 == 0 {
+                fmt_reset(&out)
+                _a := fmt_push_bytes(&out, line)
+                _b := fmt_push_byte(&out, '\n')
+                stdout_write(out.data[0..out.len])?
             }
+        } else {
+            sum += str_parse_i64(line[space + 1..line.len])?
+            if n % 100 == 0 { pair(&out, n + 1, sum)? }
+            n += 1
         }
-        rest := fill - start
-        for k in 0..rest { buf[k] = buf[start + k] }
-        fill = rest
     }
     if !filtering { total(&out, n, sum)? }
     Ok(0i32)

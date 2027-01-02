@@ -40,20 +40,26 @@ Temps jusqu'au premier octet de réponse puis temps total, en ms.
 | cherche | 1,17 / 40 | 1,17 / 41 | 1,67 / 89 | 1,35 / 83 | 1,40 / 87 |
 | requete | 4,6 / 4,7 | 4,6 / 4,6 | 5,4 / 5,5 | 3,2 / 3,2 | 3,2 / 3,3 |
 | chaine, source lente | 2,0 / 512 | 2,4 / 513 | 2,3 / 512 | 2,2 / 511 | 2,0 / 511 |
-| chaine, source rapide | 2,0 / 438 | 2,0 / 443 | 2,2 / 811 | 2,0 / 336 | 2,0 / 374 |
-| serveur, première réponse | 14,5 | 14,7 | 7,6 | 8,5 | 8,7 |
+| chaine, source rapide | 2,0 / 438 | 2,0 / 443 | 2,2 / 811 | 2,0 / 383 | 2,0 / 373 |
+| serveur, première réponse | 13,6 | 13,2 | 7,1 | 6,9 | 7,0 |
 
-Serveur, par question : 24,4 µs en médiane et 41 µs au 99e centile pour C et
+La première réponse du serveur est la médiane de 30 lancements. Serveur, par question : 24,4 µs en médiane et 41 µs au 99e centile pour C et
 Rust, 24,7 et 41 pour ZC.
 
 ## Corrigé : la dernière commande d'un tube répondait à la fin
 
 Première mesure, avant correction : avec la source lente, ZC donnait sa première
 réponse après **510 ms contre 2 ms** en C et en Rust, et 14 ms contre 2 avec la
-source rapide. `stdin_read` appelait `fread`, qui attend que le tampon soit
-plein ou que l'entrée se ferme. Il rend maintenant ce qui est arrivé, comme
-`read` (`tests/test_stdin_short_read.py`). Un programme qui comptait tout lire en
-un seul appel doit boucler jusqu'au 0.
+source rapide. `stdin_read` appelle `fread`, qui attend que le tampon soit plein
+ou que l'entrée se ferme. Il garde ce sens, pour les programmes qui lisent tout
+en un appel. Deux ajouts pour ceux qui répondent au fil de l'eau :
+
+- `stdin_read_some`, dans `std/io`, rend ce qui est arrivé, comme `read` ;
+- `line_reader` et `stdin_next_line`, dans `std/lines`, donnent chaque ligne
+  dès qu'elle est entière. `chaine.zc` les utilise.
+
+`tests/test_stdin_pipe.py` le vérifie derrière un tube lent. Sous Windows,
+`stdin_read_some` attend comme `stdin_read`.
 
 ## Pertes
 
@@ -64,15 +70,15 @@ Meilleur ZC contre le meilleur des autres.
 | cherche, total | 2 fois | C | le programme cherche les fins de ligne octet par octet. En les cherchant avec `bytes_find`, ZC met 56 ms : 1,4 fois. La bibliothèque n'a pas de recherche de sous-chaîne |
 | petits, total | 1,22 fois (1,4 avec gcc contre gcc) | C clang | pas encore cherchée ; chaque fichier est ouvert par `mmap` puis recopié |
 | cherche, première réponse | 1,15 fois | C | le fichier entier est projeté avant de chercher |
-| serveur, première réponse | 1,12 fois | Rust | pas encore cherchée |
 
-`requete` et `chaine` à source rapide sont plus rapides en ZC ; `salut` est à
-égalité.
+`requete` et `chaine` à source rapide sont plus rapides en ZC ; `salut` et la
+première réponse du serveur sont à égalité. Une première mesure donnait le
+serveur à 1,12 fois Rust : chaque série ne comptait qu'un lancement, et l'écart
+disparaît sur 30. `run.sh` en fait maintenant 30.
 
 ## Ce que ZC n'a pas, ou oblige à écrire autrement
 
 - Pas de pause (`sleep`) : `usleep` déclaré à la main.
-- Pas de lecteur de lignes sur l'entrée standard : découpage écrit à la main.
 - Pas de recherche de sous-chaîne.
 - `std/net` ne fait que de l'UDP local et ne donne pas l'adresse de l'émetteur :
   la question doit porter son port, dans les trois versions. Pas de TCP.
