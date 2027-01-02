@@ -78,13 +78,26 @@ fn main() -> i32 {
 # there were.
 SLOW = r"""#define _GNU_SOURCE
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <stdarg.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
-static atomic_int now, most;
-static void report(void) { fprintf(stderr, "%d\n", atomic_load(&most)); }
+static atomic_int now, most, direct;
+static void report(void) { fprintf(stderr, "%d %d\n", atomic_load(&direct), atomic_load(&most)); }
 __attribute__((constructor)) static void start(void) { atexit(report); }
+int openat(int dir, const char *path, int flags, ...) {
+    int (*real)(int, const char *, int, ...) = (int (*)(int, const char *, int, ...))dlsym(RTLD_NEXT, "openat");
+    if (flags & O_DIRECT) atomic_fetch_add(&direct, 1);
+    return real(dir, path, flags);
+}
+/* what a fortified build calls when the flags are not a constant */
+int __openat_2(int dir, const char *path, int flags) {
+    int (*real)(int, const char *, int) = (int (*)(int, const char *, int))dlsym(RTLD_NEXT, "__openat_2");
+    if (flags & O_DIRECT) atomic_fetch_add(&direct, 1);
+    return real(dir, path, flags);
+}
 ssize_t pread(int fd, void *buf, size_t n, off_t off) {
     ssize_t (*real)(int, void *, size_t, off_t) = (ssize_t(*)(int, void *, size_t, off_t))dlsym(RTLD_NEXT, "pread");
     int k = atomic_fetch_add(&now, 1) + 1, m = atomic_load(&most);
@@ -197,6 +210,30 @@ def test_std_flow() -> None:
         ran = subprocess.run([str(d / "t")], capture_output=True, text=True, cwd=str(d), timeout=120,
                              env={**os.environ, "LD_PRELOAD": str(d / "slow.so")})
         assert ran.returncode == 0 and int(ran.stderr.split()[-1]) > 32, (ran.returncode, ran.stderr)
+
+        # a folder that is not in memory is read around it: same bytes, whatever the sizes
+        (d / "cold").mkdir()
+        want = []
+        for i in range(400):
+            size = rng.choice([0, 1, 4095, 4096, 4097, 100_000, 300_000])
+            part = lines(max(size, 1)) if i % 5 == 0 else lines(size)[:size] if size else b""
+            (d / "cold" / f"f{i:03d}").write_bytes(part)
+            want.append(part if not part or part.endswith(b"\n") else part + b"\n")
+        got = build(d, "cold", 1 << 20)
+        os.sync()
+        for f in (d / "cold").iterdir():
+            fd = os.open(f, os.O_RDONLY)
+            os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            os.close(fd)
+        ran = subprocess.run([str(d / "t")], capture_output=True, text=True, cwd=str(d), timeout=120,
+                             env={**os.environ, "LD_PRELOAD": str(d / "slow.so")})
+        again = [line.split()[-1] for line in ran.stdout.splitlines()]
+        assert tuple(map(int, got[:3])) == expected(b"".join(want)) and again == got, (got, again)
+        try:  # some file systems refuse O_DIRECT, tmpfs among them
+            os.close(os.open(d / "cold" / "f000", os.O_RDONLY | os.O_DIRECT))
+            assert int(ran.stderr.split()[-2]) > 100, ran.stderr
+        except OSError:
+            pass
 
         # a line longer than the buffer, and a path that is not there
         (d / "long").write_bytes(b"z" * 100_000 + b"\n")
