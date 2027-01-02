@@ -1,0 +1,155 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+// a treap: a search tree on the keys, a heap on random priorities
+struct Node {
+    key: i64
+    pri: u64
+    l: i32
+    r: i32
+}
+
+struct Pair {
+    l: i32
+    r: i32
+}
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+// recursion over node indices is refused (E5001): every function takes a depth
+// budget, far above what a treap of these sizes reaches
+fn split(d: i64, pool: Node[], t: i32, key: i64) -> Pair {
+    if d <= 0 || t < 0i32 { return Pair { l: -1i32, r: -1i32 } }
+    at := i64(t)
+    if pool[at].key < key {
+        p := split(d - 1, pool, pool[at].r, key)
+        pool[at].r = p.l
+        return Pair { l: t, r: p.r }
+    }
+    p := split(d - 1, pool, pool[at].l, key)
+    pool[at].l = p.r
+    Pair { l: p.l, r: t }
+}
+
+fn merge(d: i64, pool: Node[], l: i32, r: i32) -> i32 {
+    if d <= 0 || l < 0i32 { return r }
+    if r < 0i32 { return l }
+    if pool[i64(l)].pri > pool[i64(r)].pri {
+        pool[i64(l)].r = merge(d - 1, pool, pool[i64(l)].r, r)
+        return l
+    }
+    pool[i64(r)].l = merge(d - 1, pool, l, pool[i64(r)].l)
+    r
+}
+
+fn contains(const pool: Node[], root: i32, key: i64) -> bool {
+    t := root
+    // `while t >= 0` is refused too: bounded by the same budget
+    for _level in 0..128 {
+        if t < 0i32 || pool[i64(t)].key == key { stop }
+        t = if key < pool[i64(t)].key { pool[i64(t)].l } else { pool[i64(t)].r }
+    }
+    t >= 0i32
+}
+
+fn insert(d: i64, pool: Node[], t: i32, n: i32) -> i32 {
+    if d <= 0 || t < 0i32 { return n }
+    at := i64(t)
+    nn := i64(n)
+    if pool[nn].pri > pool[at].pri {
+        p := split(d, pool, t, pool[nn].key)
+        pool[nn].l = p.l
+        pool[nn].r = p.r
+        return n
+    }
+    if pool[nn].key < pool[at].key {
+        pool[at].l = insert(d - 1, pool, pool[at].l, n)
+    } else {
+        pool[at].r = insert(d - 1, pool, pool[at].r, n)
+    }
+    t
+}
+
+// removes `key`, which is there; the freed node goes on the free list
+fn erase(d: i64, pool: Node[], t: i32, key: i64, free: &i32) -> i32 {
+    if d <= 0 || t < 0i32 { return t }
+    at := i64(t)
+    if pool[at].key == key {
+        rest := merge(d, pool, pool[at].l, pool[at].r)
+        pool[at].l = free
+        free = t
+        return rest
+    }
+    if key < pool[at].key {
+        pool[at].l = erase(d - 1, pool, pool[at].l, key, &free)
+    } else {
+        pool[at].r = erase(d - 1, pool, pool[at].r, key, &free)
+    }
+    t
+}
+
+fn walk(d: i64, const pool: Node[], t: i32, h: &u64) {
+    if d <= 0 || t < 0i32 { return }
+    walk(d - 1, pool, pool[i64(t)].l, &h)
+    h = h *% 31u64 +% u64(pool[i64(t)].key)
+    walk(d - 1, pool, pool[i64(t)].r, &h)
+}
+
+fn churn(rng: &u64, pool: Node[], keys: i64, ops: i64) -> u64 {
+    root := -1i32
+    free := -1i32
+    used := 0i32
+    size := 0
+    removed := 0
+    for _i in 0..ops {
+        key := i64(next(&rng) % u64(2 * keys))
+        pri := next(&rng)
+        if contains(pool, root, key) {
+            root = erase(128, pool, root, key, &free)
+            size -= 1
+            removed += 1
+        } else {
+            n := free
+            if n >= 0i32 {
+                free = pool[i64(n)].l
+            } else {
+                n = used
+                used += 1i32
+            }
+            pool[i64(n)] = Node { key: key, pri: pri, l: -1i32, r: -1i32 }
+            root = insert(128, pool, root, n)
+            size += 1
+        }
+    }
+    h := u64(size) *% 1000003u64 +% u64(removed)
+    walk(128, pool, root, &h)
+    h
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, keys: i64, ops: i64) -> i32 ! i32 {
+    p := arena_carve_ptr(arena, u64(2 * keys) * u64(sizeof(Node)), 64u64)?
+    pool: Node[] := raw { raw_slice(p, 2 * keys) }
+    t := now_ns()
+    h := churn(&rng, pool, keys, ops)
+    report(name, msname, t, i64(h))
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 28u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"arbre_petit", c"arbre_petit_ms", 1000, 3000000)?
+    _b := one(arena, &rng, c"arbre_grand", c"arbre_grand_ms", 1000000, 3000000)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

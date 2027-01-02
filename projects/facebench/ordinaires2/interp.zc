@@ -1,0 +1,83 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+enum Op: u8 { Add = 0, Sub = 1, Mul = 2, Xor = 3, Shr = 4, Const = 5, Min = 6, Skip = 7, Load = 8, Store = 9 }
+
+struct Instr {
+    op: Op
+    d: u8
+    a: u8
+    b: u8
+    imm: u64
+}
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn execute(const code: Instr[], rounds: i64) -> u64 {
+    r := [0u64; 16]
+    mem := [0u64; 256]
+    for k in 0..rounds {
+        pc := 0
+        // `while pc < code.len` is refused (E5001): each turn moves pc forward
+        for _step in 0..code.len {
+            if pc >= code.len { stop }
+            i := code[pc]
+            d := i64(i.d)
+            a := i64(i.a)
+            b := i64(i.b)
+            switch i.op {
+                Op.Add => { r[d] = r[a] + r[b] }
+                Op.Sub => { r[d] = r[a] - r[b] }
+                Op.Mul => { r[d] = r[a] * (r[b] | 1u64) }
+                Op.Xor => { r[d] = r[a] ^ r[b] }
+                Op.Shr => { r[d] = r[a] >> (r[b] & 63u64) }
+                Op.Const => { r[d] = i.imm + u64(k) }
+                Op.Min => { r[d] = min(r[a], r[b]) }
+                Op.Skip => { if (r[a] & 1u64) != 0u64 { pc += i64(i.imm & 3u64) } }
+                Op.Load => { r[d] = mem[i64(r[a] & 255u64)] }
+                Op.Store => { mem[i64(r[a] & 255u64)] = r[b] }
+            }
+            pc += 1
+        }
+    }
+    h := 0u64
+    for i in 0..16 { h = h * 31u64 + r[i] }
+    for i in 0..256 { h = h * 31u64 + mem[i] }
+    h
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, rounds: i64) -> i32 ! i32 {
+    p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Instr)), 64u64)?
+    code: Instr[] := raw { raw_slice(p, n) }
+    ops := [Op.Add, Op.Sub, Op.Mul, Op.Xor, Op.Shr, Op.Const, Op.Min, Op.Skip, Op.Load, Op.Store]
+    for i in 0..n {
+        op := ops[i64(next(&rng) % 10u64)]
+        d := u8(next(&rng) % 16u64)
+        a := u8(next(&rng) % 16u64)
+        b := u8(next(&rng) % 16u64)
+        code[i] = Instr { op: op, d: d, a: a, b: b, imm: next(&rng) % 1000u64 }
+    }
+    t := now_ns()
+    h := execute(code, rounds)
+    report(name, msname, t, i64(h))
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 24u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"interp_petit", c"interp_petit_ms", 64, 2000000)?
+    _b := one(arena, &rng, c"interp_grand", c"interp_grand_ms", 100000, 1000)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }
