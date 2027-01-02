@@ -30,6 +30,7 @@
 #include "zc_ordered.h"
 #include "zc_nvme_ring.h"
 #include "zc_dma_uma.h"
+#include "zc_parse_f64.h"
 #ifndef ZC_SHIM_HAVE_URING_HEADER
 #  if !defined(__STDC_NO_ATOMICS__) && !defined(ZC_SHIM_FORCE_NO_URING_HEADER)
 #    define ZC_SHIM_HAVE_URING_HEADER 1
@@ -2335,6 +2336,19 @@ int64_t zc_std_read_file_into(const uint8_t *path, int64_t path_len, uint8_t *ds
     (void)close(fd);
     return got;
 #endif
+}
+
+/* The number that starts at p[at]: its bytes, or 0 if there is none there. */
+int64_t zc_std_scan_f64(const uint8_t *p, int64_t len, int64_t at, double *out) {
+    uint64_t bits = 0u;
+    if (at < 0 || at >= len) {
+        return 0;
+    }
+    const int64_t used = zc_parse_f64(p + at, len - at, &bits);
+    if (used > 0) {
+        memcpy(out, &bits, sizeof bits);
+    }
+    return used;
 }
 
 /* Maps `path` read-only until the process ends, so a view of it never dangles. */
