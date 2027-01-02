@@ -13,6 +13,11 @@ from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.byte_search import match_byte_search
 from zclang.contract_verifier import _extract_lvalue_base_names, _walk_nodes, proofs_without_unchecked_clauses
+from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
+from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param, may_evaluate_twice
+from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address, range_declaration
+from zclang.recursion_unroll import PREAMBLE as UNROLL_PREAMBLE, unrolled_definitions, worth_unrolling
+from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
     ArrayInitEntry,
@@ -747,6 +752,7 @@ class _LoopFrame:
     cont_label: str
     brk_used: bool = False
     cont_used: bool = False
+    brk_by_goto: bool = False  # the body sits in an extra C loop
 
 
 @dataclass
@@ -1006,7 +1012,12 @@ class _C11Codegen:
         self._parallel_defs: List[str] = []
         self._par_loop_defs: List[str] = []
         self._span_rules: Dict[str, List[str]] = {}
+        self._refill_id = 0
+        self._refill_preamble_done = False
         self._fn_protos: List[str] = []
+        self._uses_simd_clones = False
+        self._uses_narrow_dot = False
+        self._uses_unrolled_recursion = False
         self._fn_defs: List[str] = []
 
         # Per-function / per-closure generation state
@@ -1043,6 +1054,8 @@ class _C11Codegen:
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
         self._loop_frames: List[_LoopFrame] = []
+        self._unchecked_i64 = False  # emitting a copy proven unable to overflow
+        self._entry_proven: Set[int] = set()  # operations the same holds for
         self._block_frames: List[_BlockFrame] = []
         self._cur_memo_ctx: Optional[Dict[str, Any]] = None
         self._cur_tce_ctx: Optional[Dict[str, Any]] = None
@@ -4003,6 +4016,12 @@ class _C11Codegen:
         if self._zc20_timed_phases:
             lines.extend(self._emit_phase_timer_c())
             lines.append("")
+        if self._uses_simd_clones:
+            lines.extend(SIMD_PREAMBLE)
+        if self._uses_narrow_dot:
+            lines.extend(DOT_PREAMBLE)
+        if self._uses_unrolled_recursion:
+            lines.extend(UNROLL_PREAMBLE)
         if self._fn_protos:
             lines.extend(self._fn_protos)
             lines.append("")
@@ -5600,13 +5619,60 @@ class _C11Codegen:
             combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
-            fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            # A walk over an indexed tree counts its calls from its entry: no copies of it.
+            trip = None if walk_entry is not None else self._simd_clone_trip(fdef, param_vbs, use_inline)
+            name_c = f"zc_fn_{_mangle_ident(fdef.name)}"
+            if (
+                walk_entry is None
+                and self._cur_is_recursive
+                and not self.lib_mode
+                and self.backend == "c11"
+                and fdef.extern_abi is None
+                and fdef.name not in self._first_class_fns
+                and not needs_reg
+                and worth_unrolling(fdef.body, name_c, self._stmts)
+            ):
+                self._uses_unrolled_recursion = True
+                fn_def_c = unrolled_definitions(sig, ret_c, name_c, c_params, self._stmts)
+            elif trip is not None:
+                self._uses_simd_clones = True
+                fn_def_c = clone_definitions(
+                    ret_c, f"zc_fn_{_mangle_ident(fdef.name)}", c_params, self._stmts, trip
+                )
+            else:
+                fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
             if walk_entry is not None:
                 # A call back into the entry would start the count again.
                 assert f"zc_fn_{_mangle_ident(fdef.name)}(" not in "\n".join(self._stmts), fdef.name
                 fn_def_c += "\n" + walk_entry
             self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
         self._cur_walk_fn = None
+
+    def _simd_clone_trip(
+        self, fdef: FnDef, param_vbs: List["_VarBinding"], use_inline: bool
+    ) -> Optional[str]:
+        """C length of the loop that earns `fdef` an AVX2 copy, or None."""
+        if (
+            self.lib_mode
+            or self.backend != "c11"
+            or self._cur_is_recursive
+            or fdef.name == "main"
+            or fdef.extern_abi is not None
+            or fdef.name in self._first_class_fns
+        ):
+            return None
+        found = loop_length_param(fdef)
+        if found is None:
+            return None
+        name, is_len = found
+        for vb in param_vbs:
+            if vb.zc_name != name:
+                continue
+            if is_len and isinstance(vb.ty, SliceTy) and vb.slice_c_type is not None:
+                return f"{vb.c_name}.len"
+            if not is_len and isinstance(vb.ty, PrimTy) and not vb.is_pointer_param:
+                return vb.c_name
+        return None
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:
@@ -6985,6 +7051,10 @@ class _C11Codegen:
                 return
             if self._loop_frames:
                 self._emit_cleanups_down_to(self._loop_frames[-1].cleanup_depth)
+                if self._loop_frames[-1].brk_by_goto:
+                    self._loop_frames[-1].brk_used = True
+                    self._emit_line(f"goto {self._loop_frames[-1].brk_label};")
+                    return
             self._emit_line("break;")
             return
 
@@ -12711,6 +12781,64 @@ class _C11Codegen:
         self._emit_line(f"{idx_c_ty} {start_tmp} = {s_val};")
         self._emit_line(f"{idx_c_ty} {end_tmp} = {e_val};")
 
+        proof = self._prove_at_entry(stmt, eff_idx_ty)
+        if proof is None:
+            self._emit_for_from(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
+            return
+        bounded = [start_tmp, end_tmp]
+        for name in proof.names:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            bounded.append(vb.c_name)
+        conds = " && ".join(
+            f"((uint64_t){v} + UINT64_C({ENTRY_BOUND}) <= UINT64_C({2 * ENTRY_BOUND}))" for v in bounded
+        )
+        saved_gs = self._guard_state
+        saved_proven = self._entry_proven
+        for small in (True, False):
+            if small:
+                self._emit_line(f"if (__builtin_expect({conds}, 1)) {{")
+            else:
+                self._emit_line("} else {")
+            self._indent += 1
+            self._guard_state = saved_gs.copy()
+            self._entry_proven = saved_proven | set(proof.proven) if small else saved_proven
+            self._emit_for_from(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
+            self._indent -= 1
+        self._entry_proven = saved_proven
+        self._emit_line("}")
+
+    def _prove_at_entry(self, stmt: ForStmt, var_ty: Type) -> Optional[EntryProof]:
+        """Which checked operations of this loop cannot overflow when what it reads is
+        small at entry; None when there is no such version to emit."""
+        if var_ty != I64_TY:
+            return None
+
+        def _local(name: str) -> Optional[str]:
+            vb = self._lookup_var(name)
+            if vb is None or vb.is_pointer_param or not isinstance(vb.ty, PrimTy):
+                return None
+            return vb.ty.name
+
+        def _type_name(e: Expr) -> Optional[str]:
+            ty = self.tc.expr_types.get(id(e))
+            if isinstance(ty, (FixedArrayTy, VarArrayTy, SliceTy)):
+                return "array"
+            return ty.name if isinstance(ty, PrimTy) else None
+
+        proof = prove_at_entry(stmt, _local, _type_name)
+        if proof is None:
+            return None
+        # ranges already known give the ordinary proofs all they need
+        if self._const_int_expr(stmt.start) is not None and self._const_int_expr(stmt.end) is not None:
+            bounds = [self._guard_state.var_bounds.get(self._lookup_var(n).c_name) for n in proof.names]
+            if all(b is not None and b[0] is not None and b[1] is not None for b in bounds):
+                return None
+        return proof
+
+    def _emit_for_from(
+        self, stmt: ForStmt, eff_idx_ty: Type, idx_c_ty: str, start_tmp: str, end_tmp: str
+    ) -> None:
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
 
@@ -13694,6 +13822,12 @@ class _C11Codegen:
                 self._indent -= 1
             self._emit_line("}")
         else:
+            # Both run iterations without the checks of `invariant` and `decreases`.
+            grouped = None if checked else self._emit_refill_call(stmt, eff_var_ty, start_tmp, end_tmp)
+            if grouped is not None:
+                self._emit_line(f"if (!{grouped}) {{")
+                self._indent += 1
+            plan = None if checked else self._plan_block_checks(stmt, eff_var_ty, c_var)
             if invs:
                 # The test comes after the check: the invariant also holds for the
                 # value that ends the loop, and a `break` skips it.
@@ -13704,6 +13838,8 @@ class _C11Codegen:
                 _body()
                 self._indent -= 1
                 self._emit_line("}")
+            elif plan is not None:
+                self._emit_for_with_block_checks(stmt, plan, frame, idx_c_ty, c_var, start_tmp, end_tmp)
             elif checked or not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
@@ -13721,6 +13857,9 @@ class _C11Codegen:
                 self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
+        if not stmt.inclusive and grouped is not None:
+            self._indent -= 1
+            self._emit_line("}")
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
@@ -13796,6 +13935,105 @@ class _C11Codegen:
             return [], []
         renderer = Renderer(_c_array, _c_scalar, self._c_val_type, lambda _a, f: _mangle_ident(f), self._fresh_tmp)
         return renderer.render(plan, c_var)
+
+    def _emit_refill_call(self, stmt: ForStmt, var_ty: Type, start_tmp: str, end_tmp: str) -> Optional[str]:
+        """Try the version of the loop that runs several items side by side; return the
+        C flag that says it did all the work, or None when the loop has no such version."""
+        if var_ty != I64_TY:
+            return None
+
+        def _local(name: str) -> Optional[str]:
+            vb = self._lookup_var(name)
+            if vb is None or vb.ty != I64_TY or vb.is_pointer_param or name == stmt.var:
+                return None
+            return vb.c_name
+
+        self._refill_id += 1
+        fn_name = f"zc_refill_{self._refill_id}"
+        loop = plan_refill_loop(stmt, fn_name, _local, lambda e: self.tc.expr_types.get(id(e)))
+        if loop is None:
+            return None
+        if not self._refill_preamble_done:
+            self._refill_preamble_done = True
+            self._par_loop_defs.append(REFILL_PREAMBLE)
+        self._par_loop_defs.append(loop.function)
+        args = [start_tmp, end_tmp]
+        args += [_local(n) for n in loop.invariants]
+        args += [f"&{_local(n)}" for n in loop.accumulators]
+        done = self._fresh_tmp("grouped")
+        self._emit_line(f"int {done} = 0;")
+        self._emit_line("#ifdef ZC_REFILL_OK")
+        self._emit_line(f"if (ZC_REFILL_OK) {done} = {fn_name}({', '.join(args)});")
+        self._emit_line("#endif")
+        return done
+
+    def _plan_block_checks(self, stmt: ForStmt, var_ty: Type, c_var: str) -> Optional[BlockPlan]:
+        if var_ty != I64_TY:
+            return None
+
+        def _is_plain_i64_local(name: str) -> bool:
+            vb = self._lookup_var(name)
+            return vb is not None and vb.ty == I64_TY and not vb.is_pointer_param
+
+        def _is_scalar(e: Expr) -> bool:
+            return self.tc.type_of(e) in (I64_TY, BOOL_TY)
+
+        return plan_block_checks(stmt, _is_plain_i64_local, _is_scalar)
+
+    def _emit_for_with_block_checks(
+        self,
+        stmt: ForStmt,
+        plan: BlockPlan,
+        frame: _LoopFrame,
+        idx_c_ty: str,
+        c_var: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> None:
+        """Run `plan.rounds` iterations at a time: without overflow tests when every
+        variable is small enough for none to overflow, and as usual otherwise."""
+        conds: List[str] = []
+        for name, bound in plan.bounds:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            v = c_var if name == stmt.var else vb.c_name
+            conds.append(f"((uint64_t){v} + UINT64_C({bound}) <= UINT64_C({2 * bound}))")
+        left = self._fresh_tmp("rounds")
+        j = self._fresh_tmp("round")
+        frame.brk_by_goto = True
+        self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ) {{")
+        self._indent += 1
+        self._emit_line(f"uint64_t {left} = (uint64_t){end_tmp} - (uint64_t){c_var};")
+        self._emit_line(f"if ({left} > {plan.rounds}u) {left} = {plan.rounds}u;")
+        saved_gs = self._guard_state
+        saved_unchecked = self._unchecked_i64
+        for unchecked in (True, False):
+            if unchecked:
+                self._emit_line(f"if (__builtin_expect({' && '.join(conds) or '1'}, 1)) {{")
+            else:
+                self._emit_line("} else {")
+            self._indent += 1
+            self._emit_line(f"for (uint64_t {j} = 0; {j} < {left}; ++{j}, ++{c_var}) {{")
+            self._indent += 1
+            self._guard_state = saved_gs.copy()
+            self._unchecked_i64 = unchecked or saved_unchecked
+            frame.cont_label = self._fresh_tmp("lcont")
+            frame.cont_used = False
+            self._loop_frames.append(frame)
+            try:
+                self._emit_block_expr(stmt.body, expect_unit=True)
+            finally:
+                self._loop_frames.pop()
+                self._unchecked_i64 = saved_unchecked
+            if frame.cont_used:
+                self._emit_line(f"{frame.cont_label}: ;")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+        self._guard_state = saved_gs
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
 
     def _lanes_are_independent(self, stmt: ForStmt) -> bool:
         """True when iteration `i` only touches element `i` of local arrays and only reads
@@ -14056,6 +14294,7 @@ class _C11Codegen:
         mags = [self._fresh_tmp(f"mag{k}") for k in range(len(factors))]
         vals = [self._fresh_tmp(f"val{k}") for k in range(len(factors))]
         self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+        before_while = len(self._stmts)
         self._emit_line(f"while ({c_var} < {end_tmp}) {{")
         self._indent += 1
         self._emit_line(f"{idx_c_ty} {blk} = {c_var};")
@@ -14066,10 +14305,14 @@ class _C11Codegen:
         self._emit_line(f"uint64_t {total} = UINT64_C(0);")
         for m in mags:
             self._emit_line(f"uint64_t {m} = UINT64_C(0);")
+        before_for = len(self._stmts)
+        block_indent = "    " * self._indent
         self._emit_line(f"for (; {c_var} < {stop}; ++{c_var}) {{")
         self._indent += 1
+        loads: List[str] = []
         for f, v, m in zip(factors, vals, mags):
-            self._emit_line(f"int64_t {v} = (int64_t)({self._emit_expr(f)});")
+            loads.append(self._emit_expr(f))
+            self._emit_line(f"int64_t {v} = (int64_t)({loads[-1]});")
             self._emit_line(f"{m} |= (uint64_t){v} ^ ((uint64_t){v} + (uint64_t){v});")
         term = " * ".join(f"(uint64_t){v}" for v in vals)
         self._emit_line(f"{total} += {term};")
@@ -14077,6 +14320,16 @@ class _C11Codegen:
         self._emit_line("}")
         second = mags[1] if len(mags) > 1 else "UINT64_C(0)"
         comb = "-" if is_sub else "+"
+        addresses = [element_address(e, c_var) for e in loads]
+        if len(addresses) == 2 and all(addresses):
+            # a product of two array elements: try the block with the vector kernel first
+            self._uses_narrow_dot = True
+            ranges = self._fresh_tmp("range")
+            indent = "    " * (self._indent - 1)
+            self._stmts[before_for:before_for] = narrow_dot_lines(
+                addresses, ranges, acc, comb, total, c_var, stop, block_indent
+            )
+            self._stmts.insert(before_while, range_declaration(ranges, indent))
         self._emit_line(
             f"if (ZC_RT_LIKELY(zc_rt_i64_sum_fits({acc}, {mags[0]}, {second}, (uint64_t)({stop} - {blk})))) {{"
         )
@@ -14470,6 +14723,8 @@ class _C11Codegen:
                         else:
                             base = f"((uint64_t){pl} {op} (uint64_t){pr})"
                         return self._normalize_int_c(base, res_ty)
+                    if self._unchecked_i64 and width == 64 and op in ("+", "-", "*"):
+                        no_ovf_proved = True
                     if op in ("+", "-", "*", "/", "%") and not no_ovf_proved:
                         op_fn = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem"}[op]
                         if width == 64:
@@ -15013,7 +15268,11 @@ class _C11Codegen:
                     lhs_lval,
                     rhs_val,
                     lhs_ty,
-                    no_ovf_proved=step_fits or (lhs_ty == I64_TY and id(stmt) in self._bounded_counter_steps),
+                    no_ovf_proved=step_fits
+                    or (
+                        lhs_ty == I64_TY
+                        and (id(stmt) in self._bounded_counter_steps or id(stmt) in self._entry_proven)
+                    ),
                 )
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
@@ -15819,6 +16078,7 @@ class _C11Codegen:
                 rhs,
                 res_ty,
                 no_ovf_proved=id(expr) in self._irange_safe_ops
+                or id(expr) in self._entry_proven
                 or self._is_proved_no_signed_overflow(expr.op, expr.left, expr.right, res_ty),
             )
 
@@ -20899,10 +21159,10 @@ class _C11Codegen:
                         }
                     )
 
-        def _emit_red_body_loop() -> None:
+        def _emit_red_body_range(lo_c: str, hi_c: str, combine: Callable[[str, str], str]) -> None:
             iter_c = self._fresh_c_var("zc_iter")
             var_c = self._fresh_c_var(expr.var)
-            self._emit_line(f"for (int64_t {iter_c} = zc_lo; {iter_c} < zc_hi; ++{iter_c}) {{")
+            self._emit_line(f"for (int64_t {iter_c} = {lo_c}; {iter_c} < {hi_c}; ++{iter_c}) {{")
             self._indent += 1
             self._push_scope()
             self._emit_line(f"{idx_c_ty} {var_c} = ({idx_c_ty}){iter_c};")
@@ -20925,9 +21185,43 @@ class _C11Codegen:
             self._loop_var_ranges = saved_lr
             val_tmp = self._fresh_tmp("rval")
             self._emit_line(f"{c_ty} {val_tmp} = ({c_ty})({body_val});")
-            self._emit_line(combine_fn(acc_c, val_tmp))
+            self._emit_line(combine(acc_c, val_tmp))
             self._contracted_temp_scalars = saved_ct
             self._pop_scope(emit_cleanup=True)
+            self._indent -= 1
+            self._emit_line("}")
+
+        # A checked i64 sum cannot use vector registers. When the body may run twice, sum a
+        # block without tests: it cannot overflow if the total so far is within 2**62 and
+        # every term within 2**52. Otherwise redo the block with a test on each addition.
+        block_sum = (
+            expr.op == "+" and res_ty.name == "i64" and prelude is None and may_evaluate_twice(expr.body)
+        )
+
+        def _emit_red_body_loop() -> None:
+            if not block_sum:
+                _emit_red_body_range("zc_lo", "zc_hi", combine_fn)
+                return
+            blk, end, wsum, mag = (self._fresh_tmp(n) for n in ("blk", "blk_end", "wsum", "mag"))
+            self._emit_line(f"for (int64_t {blk} = zc_lo, {end}; {blk} < zc_hi; {blk} = {end}) {{")
+            self._indent += 1
+            self._emit_line(f"{end} = zc_hi - {blk} > 1024 ? {blk} + 1024 : zc_hi;")
+            self._emit_line(f"uint64_t {wsum} = 0u, {mag} = 0u;")
+            _emit_red_body_range(
+                blk,
+                end,
+                lambda _a, v: f"{wsum} += (uint64_t){v}; {mag} |= (uint64_t){v} + (UINT64_C(1) << 52);",
+            )
+            self._emit_line(
+                f"if (ZC_RT_LIKELY({mag} < (UINT64_C(1) << 53) && "
+                f"(uint64_t){acc_c} + (UINT64_C(1) << 62) < (UINT64_C(1) << 63))) {{"
+            )
+            self._emit_line(f"    {acc_c} = (int64_t)((uint64_t){acc_c} + {wsum});")
+            self._emit_line("} else {")
+            self._indent += 1
+            _emit_red_body_range(blk, end, combine_fn)
+            self._indent -= 1
+            self._emit_line("}")
             self._indent -= 1
             self._emit_line("}")
 

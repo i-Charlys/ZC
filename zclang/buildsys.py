@@ -1200,7 +1200,7 @@ def build_project(
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)
     target_info = resolve_target_info(target_os=eff_target_os, target_arch=eff_target_arch)
     cc_kind, cc_prefix, eff_backend = resolve_cc_kind_and_prefix(
-        cc_pref, backend=backend_pref, target=target, resolve_in_path=True
+        cc_pref, backend=backend_pref, target=target, resolve_in_path=True, sanitize=sanitize
     )
     compiler = cc_prefix[0]
     compiler_id = _compiler_identity(cc_prefix)
@@ -2288,7 +2288,7 @@ def test_project(
     )
 
     cc_kind, cc_prefix, eff_backend = resolve_cc_kind_and_prefix(
-        cc_pref, backend=backend_pref, target=target, resolve_in_path=True
+        cc_pref, backend=backend_pref, target=target, resolve_in_path=True, sanitize=sanitize
     )
     compiler_id = _compiler_identity(cc_prefix)
     eff_target_os, eff_target_arch = infer_target_os_arch(target, target_os, target_arch)

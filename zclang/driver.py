@@ -803,7 +803,7 @@ def detect_c_compiler(preference: str = "auto") -> str:
                 message="requested CompCert compiler `ccomp` not found in PATH",
             )
         return path
-    for cand in ("gcc", "clang", "cc", "clang-cl", "cl"):
+    for cand in ("clang", "gcc", "cc", "clang-cl", "cl"):
         path = shutil.which(cand)
         if path is not None:
             return path
@@ -819,6 +819,7 @@ def resolve_cc_kind_and_prefix(
     backend: str = "auto",
     target: Optional[str] = None,
     resolve_in_path: bool = True,
+    sanitize: str = "none",
 ) -> Tuple[str, List[str], str]:
     """Resolve `(cc_kind, cc_argv_prefix, effective_backend)` for `gcc`, `clang`, `clang-cl`, `cl`, `zig cc`, or `ccomp`."""
     cc_norm = " ".join(cc.strip().split())
@@ -902,7 +903,10 @@ def resolve_cc_kind_and_prefix(
         return "zig", ["zig", "cc"], "c11"
 
     if resolve_in_path:
-        for cand in ("gcc", "clang", "cc"):
+        # clang gives the faster binary on most programs. Sanitizer builds stay on gcc,
+        # which ships their runtimes; a clang package often installs without them.
+        order = ("clang", "gcc", "cc") if sanitize == "none" else ("gcc", "clang", "cc")
+        for cand in order:
             auto_bin = shutil.which(cand)
             if auto_bin is not None:
                 stem = Path(auto_bin).stem.lower()
@@ -1447,7 +1451,7 @@ def build_cc_compile_flags(
 ) -> Tuple[str, List[str], str, List[str]]:
     """Build `(cc_kind, cc_prefix, eff_backend, compile_flags)` for GCC, Clang, `clang-cl`, `cl`, `zig cc`, or CompCert."""
     cc_kind, cc_prefix, eff_backend = resolve_cc_kind_and_prefix(
-        cc, backend=backend, target=target, resolve_in_path=resolve_in_path
+        cc, backend=backend, target=target, resolve_in_path=resolve_in_path, sanitize=sanitize
     )
     eff_csrc = csrc_dir if csrc_dir is not None else _repo_csrc_dir()
     eff_target = target.strip() if target is not None and target.strip() else None
@@ -1594,6 +1598,8 @@ def build_cc_compile_flags(
     if cc_kind in ("clang", "zig"):
         # One long `a + b + ...` becomes that many parentheses; Clang stops at 256 by default.
         flags.append("-fbracket-depth=8192")
+        # `-march=native` on recent x86 makes Clang warn about its own feature list.
+        flags.extend(["-Wno-unknown-warning-option", "-Wno-invalid-feature-combination"])
     if tiny:
         flags.extend(["-ffunction-sections", "-fdata-sections"])
     if cc_kind in ("gcc", "clang", "zig") and eff_opt != "O0":
@@ -1837,6 +1843,66 @@ def _strip_linker_only_flags(flags: Sequence[str]) -> List[str]:
             continue
         out.append(tok)
     return out
+
+
+def _precompiled_prologue(
+    c_code: str,
+    *,
+    csrc_dir: Path,
+    cc_kind: str,
+    cc_prefix: Sequence[str],
+    compile_flags: Sequence[str],
+) -> Optional[str]:
+    """Header to `-include` so gcc reads the generated prologue and the runtime already
+    parsed, or None. It is built once per prologue, runtime, flags and compiler."""
+    if cc_kind != "gcc" or not cc_prefix or os.environ.get("ZC_NO_PCH"):
+        return None
+    marker = '#include "zclang_rt.h"\n'
+    end = c_code.find(marker)
+    cache_root = _resolve_rt_cache_dir()
+    if end < 0 or cache_root is None:
+        return None
+    prologue = c_code[: end + len(marker)].encode("utf-8")
+    flags = _strip_linker_only_flags(compile_flags)
+
+    h = hashlib.sha256()
+    h.update(b"zc-pch-v1\0" + prologue)
+    for tok in [*cc_prefix, *flags]:
+        h.update(str(tok).encode("utf-8") + b"\0")
+    try:
+        st = Path(cc_prefix[0]).stat()
+        h.update(f"{st.st_size}:{st.st_mtime_ns}\0".encode("utf-8"))
+    except OSError:
+        return None
+    probe = csrc_dir / "zclang_rt.h"
+    for h_path, h_bytes in _collect_rt_header_deps(probe, probe.read_bytes(), [csrc_dir]):
+        h.update(b"\0H:" + h_path.encode("utf-8") + b"\0" + h_bytes)
+    h.update(probe.read_bytes())
+
+    folder = cache_root / f"pch_{h.hexdigest()[:24]}"
+    header = folder / "zc_prologue.h"
+    built = folder / "zc_prologue.h.gch"
+    if built.is_file():
+        return str(header)
+    tag = f"{os.getpid()}_{threading.get_ident()}"
+    try:
+        folder.mkdir(parents=True, exist_ok=True)
+        tmp_header = folder / f".{tag}.h"
+        tmp_header.write_bytes(prologue)
+        os.replace(tmp_header, header)
+        tmp_built = folder / f".{tag}.gch"
+        proc = subprocess.run(
+            [*cc_prefix, *flags, "-x", "c-header", str(header), "-o", str(tmp_built)],
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        if proc.returncode != 0:
+            tmp_built.unlink(missing_ok=True)
+            return None  # the ordinary compilation reports what is wrong
+        os.replace(tmp_built, built)
+    except OSError:
+        return None
+    return str(header)
 
 
 def _get_or_compile_cached_rt_obj(
@@ -2745,6 +2811,17 @@ def compile_source(
                 csrc_dir=csrc_dir,
                 resolve_in_path=True,
             )
+            # `-include` would reach every C file: only when ours is the only one
+            if not emit_lib and not any(str(x).lower().endswith(".c") for x in src_and_objs):
+                prologue = _precompiled_prologue(
+                    c_code,
+                    csrc_dir=csrc_dir,
+                    cc_kind=cc_kind,
+                    cc_prefix=cc_prefix,
+                    compile_flags=compile_flags,
+                )
+                if prologue is not None and full_cmd[: len(cc_prefix)] == list(cc_prefix):
+                    full_cmd[len(cc_prefix) : len(cc_prefix)] = ["-include", prologue]
 
             proc = subprocess.run(
                 full_cmd,
