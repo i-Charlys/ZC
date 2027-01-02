@@ -58,6 +58,7 @@ struct Sim {
     const uint64_t *sleep_us;
     uint64_t rest_from_ps;
     uint64_t allowed_ps; /* patience for the next run: then the CPU races it */
+    bool racing;         /* the run in flight is raced: the CPU is not idle */
     uint64_t raced;      /* runs raced */
     uint64_t run_ps;     /* what each run of CPU rows costs on top of them */
     uint64_t sags_after; /* submissions after which the device is 40 times slower */
@@ -158,6 +159,7 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
     /* a late run is raced: the CPU has its rows that much later */
     uint64_t allowed = s->allowed_ps;
     s->allowed_ps = 0u;
+    s->racing = !trying && allowed != 0u && s->ready_ps > s->now_ps + allowed;
     if (!trying && allowed != 0u && s->ready_ps > s->now_ps + allowed + count * k->cpu_ps) {
         s->ready_ps = s->now_ps + allowed + count * k->cpu_ps;
         ++s->raced;
@@ -229,7 +231,7 @@ static bool dev_collect(void *ctx, uint64_t ticket, uint64_t *transfer_ns, uint6
         s->kernel[s->group].out[i] += value(s->group, i) + bad(s, i);
     }
     s->real_rows += s->count;
-    if (s->naps && s->cpu_rows_done == s->cpu_rows_at_send) {
+    if (s->naps && !s->racing && s->cpu_rows_done == s->cpu_rows_at_send) {
         s->nap_left = 4u;
     }
     *transfer_ns = 0u;
@@ -332,6 +334,8 @@ static void run_init(Run *r, const Scenario *sc) {
     r->split.device = &r->device;
     r->split.now_ns = sim_now;
     r->split.clock_ctx = r->sim;
+    /* the choice is tested apart from what it may cost: see the budget below */
+    r->split.budget_permille = 1000000u;
     for (int i = 0; i < sc->kernels; ++i) {
         r->group[i].cpu = cpu_rows;
         r->group[i].cpu_ctx = &r->sim->kernel[i];
@@ -707,7 +711,8 @@ int main(void) {
      * card has rested; bench 9.8 and 22.2, 29.2. The CPU starts slowly again
      * after a call left to the card. An M1: bench 26 and 23.5, 40 after a rest,
      * with a first copy back that costs 50 more. The calls follow each other or
-     * come 150 ms apart. */
+     * come 150 ms apart. Whatever the device, the loop as a whole takes no more
+     * than 5 % over the CPU alone, and a faster device is found. */
     {
         static const uint64_t PAIRS[5] = {0, 50, 750, 3400, 10700};
         static const uint64_t BENCH_I7[5] = {0, 0, 2800, 5900, 7000};
@@ -730,27 +735,37 @@ int main(void) {
             uint64_t cpu = model_ps(sc, 0, 0u);
             Run r;
             run_init(&r, sc);
+            r.split.budget_permille = 0u; /* the default: 3 % of the CPU time done */
             r.sim->sleep_us = REST[i].sleep;
             r.sim->naps = REST[i].naps;
             r.sim->disturb = i >= 4u ? 2u : 0u; /* an M1 shares its memory: a split gains nothing */
             r.sim->drag = true;
             r.sim->cold_back_ps = REST[i].cold_back_ms * UINT64_C(1000000000);
-            uint64_t sum45 = 0u, later = 0u, worst = 0u, call = 0u;
-            for (int t = 0; t < 45 + 200; ++t) {
+            /* totals after 45, 200 and 1000 calls, against the CPU alone */
+            uint64_t sum = 0u, at[3] = {0u, 0u, 0u}, worst = 0u;
+            int first_use = -1;
+            for (int t = 0; t < 1000; ++t) {
                 r.sim->now_ps += REST[i].pause_ms * UINT64_C(1000000000);
-                call = run_wave(&r);
+                uint64_t call = run_wave(&r);
+                if (first_use < 0 && r.work[0].device_rows != 0u) {
+                    first_use = t + 1;
+                }
                 worst = call > worst ? call : worst;
-                sum45 += t < 45 ? call : 0u;
-                later += t >= 45 ? call : 0u;
+                sum += call;
+                at[0] = t == 44 ? sum : at[0];
+                at[1] = t == 199 ? sum : at[1];
+                at[2] = t == 999 ? sum : at[2];
             }
-            printf("%-26s CPU %llu, 45 calls %llu each, next 200 %llu each, worst %llu\n", sc->name,
-                   (unsigned long long)(cpu / 1000000u), (unsigned long long)(sum45 / 45u / 1000000u),
-                   (unsigned long long)(later / 200u / 1000000u), (unsigned long long)(worst / 1000000u));
+            printf("%-26s of the CPU alone: 45 calls %llu %%, 200 calls %llu %%, 1000 calls %llu %%; device from call %d, "
+                   "worst %llu (CPU %llu)\n",
+                   sc->name, (unsigned long long)(at[0] / (cpu / 100u * 45u)),
+                   (unsigned long long)(at[1] / (cpu / 100u * 200u)), (unsigned long long)(at[2] / (cpu / 100u * 1000u)),
+                   first_use, (unsigned long long)(worst / 1000000u), (unsigned long long)(cpu / 1000000u));
+            assert(at[0] <= cpu * 45u + cpu * 45u / 20u);
+            assert(at[1] <= cpu * 200u + cpu * 200u / 20u);
+            assert(at[2] <= cpu * 1000u + cpu * 1000u / 30u);
             if (REST[i].on_card) {
-                assert(later / 200u < cpu - cpu / 20u);
-            } else {
-                assert(later / 200u <= cpu + cpu / 10u); /* retries included */
-                assert(sum45 / 45u <= cpu + cpu * 3u / 10u);
+                assert(at[2] < cpu * 1000u - cpu * 50u); /* and the device is found */
             }
             free(r.sim);
         }
