@@ -115,8 +115,12 @@ in memory, one run each:
 | after one digit changed, or a line appended | 260 to 300 ms | 0 |
 | `rows:id=…`, one record | 170 ms | 20 KB |
 
-The price is paid while writing: 3.7 to 5.3 s through the mount against 0.25 to
-0.6 s for a plain copy, and 400 MB of columns for this file. The bytes are still
+The price is paid while writing: 3.0 to 3.9 s through the mount against 0.25 to
+0.6 s for a plain copy, and 400 MB of columns for this file. The columns are made
+32 MiB at a time (8 MiB took 3.3 to 5.1 s); a question asked the instant the copy
+ends waits 0.6 s for the last of them instead of 0.35 s. Of the write time, about
+0.8 s is FUSE itself and 2.5 s cutting, hashing and marking in the daemon's one
+thread. The bytes are still
 read once, from memory, by the process that makes the columns. A file that
 arrives behind the mount's back is read when first asked. `./check_json.py`
 compares every answer with a full pass while it changes the files.
