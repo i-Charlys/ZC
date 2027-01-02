@@ -84,12 +84,13 @@ def shortcut(
     stmt: ForEachStmt,
     columns: Container[str],
     type_of: Callable[[Any], Any],
-    is_local: Callable[[str], bool],
+    fixed: Callable[[str], bool],
 ) -> Optional[Shortcut]:
     """How each chunk of this loop may be settled, or None.
 
-    `columns` are the block columns of the row; `is_local` says a name is bound
-    outside the loop. The caller has checked `block_columns.loop_runs_by_block`.
+    `columns` are the columns of the row that may be read. `fixed` says a name
+    is a local or a constant, not a static: one the body does not assign then
+    keeps its value while the loop runs.
     """
     body = _statements(stmt.body)
     condition: Optional[Condition] = None
@@ -97,7 +98,7 @@ def shortcut(
         branch = body[0].expr
         if branch.else_branch is not None or branch.cond_inits:
             return None
-        condition = _condition(branch.cond, stmt.var, columns, type_of, is_local)
+        condition = _condition(branch.cond, stmt.var, columns, type_of, fixed)
         if condition is None:
             return None
         body = _statements(branch.then_block)
@@ -111,7 +112,7 @@ def shortcut(
         return _column(e, stmt.var, columns)
 
     def invariant(e: Any, ty: Any) -> bool:
-        return _invariant(e, stmt.var, assigned, type_of, is_local, ty)
+        return _invariant(e, stmt.var, assigned, type_of, fixed, ty)
 
     def factor(e: Any) -> Optional[Factor]:
         # `e.x`, or `e.x as i64` on a narrower column: the block hands out i64 either way.
@@ -130,7 +131,7 @@ def shortcut(
         if column is None and not (
             isinstance(st.target, IdentExpr)
             and st.target.name != stmt.var
-            and is_local(st.target.name)
+            and fixed(st.target.name)
             and type_of(st.target) == I64_TY
         ):
             return None
@@ -201,7 +202,7 @@ def _invariant(
     var: str,
     assigned: Container[str],
     type_of: Callable[[Any], Any],
-    is_local: Callable[[str], bool],
+    fixed: Callable[[str], bool],
     ty: Any,
 ) -> bool:
     """A literal of type `ty`, or such a local the body does not assign: reading it cannot trap."""
@@ -213,19 +214,19 @@ def _invariant(
         isinstance(e, IdentExpr)
         and e.name != var
         and e.name not in assigned
-        and is_local(e.name)
+        and fixed(e.name)
         and type_of(e) == ty
     )
 
 
 def _condition(
-    cond: Any, var: str, columns: Container[str], type_of: Callable[[Any], Any], is_local: Callable[[str], bool]
+    cond: Any, var: str, columns: Container[str], type_of: Callable[[Any], Any], fixed: Callable[[str], bool]
 ) -> Optional[Condition]:
     if not (isinstance(cond, BinExpr) and cond.op in _MIRROR):
         return None
     for left, right, op in ((cond.left, cond.right, cond.op), (cond.right, cond.left, _MIRROR[cond.op])):
         column = _column(left, var, columns)
         ty = type_of(left) if column is not None else None
-        if ty in BLOCK_TYPES and _invariant(right, var, (), type_of, is_local, ty):
+        if ty in BLOCK_TYPES and _invariant(right, var, (), type_of, fixed, ty):
             return Condition(column, op, right)
     return None

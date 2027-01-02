@@ -728,8 +728,10 @@ widens by itself. Nothing changes in the program, only its memory and speed.
   arrays, because walking rows through blocks was measured up to 2.8 times slower.
 * Overflow is still checked: once for 512 rows when the block's range allows it,
   else row by row, so the program stops on the same row.
-* One case is still slower: a filtered sum over values spread beyond 2^32 inside a
-  block (8% to 30% in our measurements).
+* The same sums over plain columns are checked once for 1024 rows, and the C compiler
+  vectorizes them; blocks of 8 bytes a row are summed that way too.
+* One case is still slower in blocks than on a plain array: a filtered sum over values
+  spread beyond 2^32 (about 25% in our measurements).
 * `--dump-columns` says what was chosen and why. `--no-block-columns` turns it off, as
   do `--tiny`, `--ram-budget`, `--target`, CompCert and Windows. `zc build` keeps plain
   arrays for now.

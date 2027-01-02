@@ -107,6 +107,25 @@ fn main() -> i64 {
 }
 """
 
+# A `const` in a loop is as fixed as a local: the block is still settled whole.
+CONSTS = """
+import "std/io"
+
+const K: i64 = 3
+const L: i64 = 100
+
+table U [cap 70000] { state A { x: i64 } }
+
+fn main() -> i64 {
+    for i in 0..69000 { _ := U.spawn_A(i % 200) }
+    for e in U.A { e.x += K }
+    s := 0
+    for e in U.A { if e.x > L { s += e.x } }
+    print_i64("s", s)
+    0
+}
+"""
+
 # name -> (program, part of the reason)
 REFUSED = {
     # the second loop goes by situations, which block writes would not tell
@@ -161,7 +180,7 @@ def main() -> int:
         d = Path(td)
         for name, program, extra in (
             ("loops", LOOPS, ()), ("phases", PHASES, ()), ("phases, no situations", PHASES, ("--no-situations",)),
-            ("trap", TRAP, ()), ("narrow", NARROW, ()),
+            ("trap", TRAP, ()), ("narrow", NARROW, ()), ("consts", CONSTS, ()),
         ):
             chosen = zc(program, d, "--dump-columns", *extra).stdout
             if ": blocks" not in chosen:
@@ -171,6 +190,11 @@ def main() -> int:
                 failed.append(f"{name}: blocks {blocks} != plain {plain}")
             if name == "trap" and blocks[0] == 0:
                 failed.append("trap: the overflow did not stop the program")
+            if name == "consts":
+                zc(program, d, "--emit-c", str(d / "consts.c"))
+                code = (d / "consts.c").read_text(encoding="utf-8")
+                if "zc_col_try_add" not in code or "zc_col_match_range" not in code:
+                    failed.append("consts: a loop over blocks walks its rows")
         for name, (program, why) in REFUSED.items():
             got = zc(program, d, "--dump-columns")
             if why not in got.stdout or ": blocks" in got.stdout:
