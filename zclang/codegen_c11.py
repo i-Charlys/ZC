@@ -1057,6 +1057,8 @@ class _C11Codegen:
         self._hoisted_arrays: Dict[str, _HoistedArrayInfo] = {}
         self._hoisted_soa_fields: Dict[Tuple[str, str], _HoistedArrayInfo] = {}
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
+        # Variables of enclosing loops, read as the single value they have now.
+        self._pinned_loop_vars: Set[str] = set()
         self._dynamic_hoist_depth: int = 0
         self._bounded_counter_steps: Set[int] = set()
         self._fn_borrowed_names: Set[str] = set()
@@ -5162,6 +5164,7 @@ class _C11Codegen:
         self._cur_memo_ctx = None
         self._cur_tce_ctx = None
         self._fn_hoisted_slices = {}
+        self._pinned_loop_vars = set()
         self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
         self._fn_nonneg_names = self._collect_always_nonneg_names(fdef)
 
@@ -11391,7 +11394,7 @@ class _C11Codegen:
                     _depth + 1,
                     covered,
                 )
-            if idx_expr.name in loop_ranges:
+            if idx_expr.name in loop_ranges and idx_expr.name not in self._pinned_loop_vars:
                 clo, chi, lo_c, hi_c, l_ty, deps = loop_ranges[idx_expr.name]
                 if any(d in mutated_vars for d in deps):
                     return None
@@ -12118,6 +12121,44 @@ class _C11Codegen:
         _walk_e(body, set(), outer_loop_ranges, {})
         return can_hoist, accesses, disqualified, call_used, external_arr_uses, mutated_vars, has_pack_reloc_risk
 
+    def _index_bounds_here(
+        self,
+        idx_expr: Expr,
+        ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]],
+        mutated_vars: Set[str],
+        local_bound: Set[str],
+        local_lets: Dict[str, Any],
+        covered: Set[int],
+        outer_loop_vars: Set[str],
+        fixed_n: Optional[int],
+        width: int,
+    ) -> Tuple[Optional[Tuple[str, Optional[int], Optional[int]]], bool]:
+        """Bounds of `idx_expr` for the test in front of a loop, and whether the loop
+        reaches both of them, so that a failed test may trap.
+
+        Over every iteration of the enclosing loops, constant bounds can remove the
+        test altogether. A test that stays runs once per entry of this loop, where
+        an outer variable has one value: over its whole range the test would refuse
+        indexes this entry never forms."""
+        b = self._analyze_index_bounds(idx_expr, ranges, mutated_vars, local_bound, local_lets, covered=covered)
+        if (
+            b is not None
+            and fixed_n is not None
+            and b[1] is not None
+            and b[2] is not None
+            and 0 <= b[1]
+            and b[2] + width - 1 < fixed_n
+        ):
+            return b, True
+        covered.clear()
+        self._pinned_loop_vars = outer_loop_vars
+        try:
+            b = self._analyze_index_bounds(idx_expr, ranges, mutated_vars, local_bound, local_lets, covered=covered)
+            exact = self._is_exact_affine_index(idx_expr, ranges, mutated_vars, local_bound, local_lets) is not None
+        finally:
+            self._pinned_loop_vars = set()
+        return b, exact
+
     def _is_exact_affine_index(
         self,
         idx_expr: Expr,
@@ -12139,7 +12180,7 @@ class _C11Codegen:
                 return self._is_exact_affine_index(
                     l_expr, l_ranges, mutated_vars, l_bound, l_lets, _depth + 1
                 )
-            if idx_expr.name in loop_ranges:
+            if idx_expr.name in loop_ranges and idx_expr.name not in self._pinned_loop_vars:
                 _, _, _, _, _, deps = loop_ranges[idx_expr.name]
                 if any(d in mutated_vars for d in deps):
                     return None
@@ -12903,6 +12944,7 @@ class _C11Codegen:
         if self._try_emit_soa_simd_for_loop(stmt, const_lo, const_hi, start_tmp, end_tmp):
             return
 
+        outer_loop_vars = set(self._loop_var_ranges) - {stmt.var}
         next_ranges = dict(self._loop_var_ranges)
         next_ranges[stmt.var] = (const_lo, const_hi, start_tmp, end_tmp, eff_idx_ty, ())
 
@@ -13003,7 +13045,9 @@ class _C11Codegen:
                         ):
                             unchecked_ids_s.add(nid)
                             continue
-                        b_s = self._analyze_index_bounds(idx_e, acc_r, mutated_vars, acc_b, {})
+                        b_s, exact_s = self._index_bounds_here(
+                            idx_e, acc_r, mutated_vars, acc_b, {}, set(), outer_loop_vars, fixed_n, 1
+                        )
                         if b_s is None:
                             all_exact_s = False
                             continue
@@ -13014,7 +13058,7 @@ class _C11Codegen:
                             else:
                                 all_exact_s = False
                             continue
-                        if self._is_exact_affine_index(idx_e, acc_r, mutated_vars, acc_b, {}) is None:
+                        if not exact_s:
                             all_exact_s = False
                         unchecked_ids_s.add(nid)
                         if ir_c not in seen_bs:
@@ -13188,8 +13232,8 @@ class _C11Codegen:
                         unchecked_ids.add(node_id)
                         continue
                     covered: Set[int] = set()
-                    b = self._analyze_index_bounds(
-                        idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets, covered=covered
+                    b, exact = self._index_bounds_here(
+                        idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets, covered, outer_loop_vars, fixed_n, width
                     )
                     if b is None:
                         continue
@@ -13209,13 +13253,13 @@ class _C11Codegen:
                         if cmin < 0:
                             all_bounds_exact = False
                             continue
-                        if self._is_exact_affine_index(idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets) is None:
+                        if not exact:
                             all_bounds_exact = False
                         unchecked_ids.add(node_id)
                         const_min_agg = cmin if const_min_agg is None else min(const_min_agg, cmin)
                         const_max_agg = cmax_w if const_max_agg is None else max(const_max_agg, cmax_w)
                         continue
-                    if self._is_exact_affine_index(idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets) is None:
+                    if not exact:
                         all_bounds_exact = False
                     if span_extra > 0:
                         irange_c = f"zc_rt_irange_add({irange_c}, zc_rt_irange_span(INT64_C(0), INT64_C({span_extra})))"
