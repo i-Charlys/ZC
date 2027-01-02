@@ -2952,6 +2952,7 @@ class _CParser:
         self.const_env_scopes: List[List[Tuple[str, bool, int]]] = [[]]
         self.local_const_scopes: List[Set[str]] = [set()]
         self._nested_cases_stack: List[List[CCase]] = []
+        self.plain_char_unsigned = False
 
         # Collected top-level declarations
         self.typedefs: List[CTypedefDecl] = []
@@ -4489,6 +4490,8 @@ class _CParser:
         )
         if resolved_type is None:
             resolved_type = self._resolve_builtin_specifiers(spec_words)
+            if self.plain_char_unsigned and "char" in spec_words and "signed" not in spec_words:
+                resolved_type = CType.prim("u8", c_name=resolved_type.c_name)
 
         final_base = resolved_type.with_qualifiers(
             is_const=is_const,
@@ -7511,6 +7514,7 @@ def _run_c_parser_on_cleaned(
     typedefs: Dict[str, CType],
     const_env: Dict[str, int],
     preprocess: bool,
+    unsigned_char: bool = False,
 ) -> _CParser:
     tokens = _tokenize_c(cleaned, filename=filename)
     parser = _CParser(
@@ -7522,6 +7526,7 @@ def _run_c_parser_on_cleaned(
         stmt_macros=harvest_stmt_macros(source, typedefs=typedefs, const_env=const_env),
         str_macros=_define_string_macros(source) if not preprocess else {},
     )
+    parser.plain_char_unsigned = unsigned_char
     parser.parse_translation_unit()
     return parser
 
@@ -7535,6 +7540,7 @@ def parse_c_source(
     defines: Sequence[str] = (),
     extra_typedefs: Optional[Dict[str, CType]] = None,
     compiler: Optional[str] = None,
+    unsigned_char: bool = False,
 ) -> CLiftUnit:
     """Parse C11/GNU C source text into a frozen, typed `CLiftUnit` (ZERO FLOATS).
 
@@ -7583,6 +7589,7 @@ def parse_c_source(
             typedefs=typedefs,
             const_env=const_env,
             preprocess=preprocess,
+            unsigned_char=unsigned_char,
         )
     except RecursionError as exc:
         raise CLiftParseError(
@@ -7602,6 +7609,7 @@ def parse_c_source(
                 typedefs=typedefs,
                 const_env=const_env,
                 preprocess=False,
+                unsigned_char=unsigned_char,
             )
         except RecursionError as exc:
             raise CLiftParseError(
@@ -7611,6 +7619,7 @@ def parse_c_source(
             raise
 
     return CLiftUnit(
+        plain_char_unsigned=unsigned_char,
         filename=filename,
         includes=includes,
         macro_consts=macro_consts,
@@ -7636,6 +7645,7 @@ def parse_c_file(
     defines: Sequence[str] = (),
     extra_typedefs: Optional[Dict[str, CType]] = None,
     compiler: Optional[str] = None,
+    unsigned_char: bool = False,
 ) -> CLiftUnit:
     """Read and parse a C11 `.c` or `.h` file into a frozen, typed `CLiftUnit`."""
     p = Path(path)
@@ -7649,4 +7659,5 @@ def parse_c_file(
         defines=defines,
         extra_typedefs=extra_typedefs,
         compiler=compiler,
+        unsigned_char=unsigned_char,
     )

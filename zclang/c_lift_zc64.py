@@ -575,7 +575,8 @@ class _Fn:
             raise ZC64Error(f"`{e.name}` is not a local, a parameter or a global in `{self.fn.name}`")
         if isinstance(e, CStrLit):
             # C strings are `char *`, though writing through one is undefined.
-            return f"(addr_of({_zc_bytes(e.value)}) as *i8)", Ty("i8", 1), None
+            char = "u8" if self.tr.unit.plain_char_unsigned else "i8"
+            return f"(addr_of({_zc_bytes(e.value)}) as *{char})", Ty(char, 1), None
         if isinstance(e, CBinOp):
             return self.binop(e)
         if isinstance(e, CUnaryOp):
@@ -1100,12 +1101,20 @@ class _Fn:
             return e.name in self.scope and not self.scope[e.name].volatile or e.name in self.tr.enum_values
         if isinstance(e, CUnaryOp):
             if e.op == "&":
-                return isinstance(e.operand, CIdent)
+                return self.is_inert_place(e.operand)
             return e.op in ("-", "+", "~", "!") and self.is_inert(e.operand)
         if isinstance(e, CBinOp):  # no division: it may trap
             return e.op not in ("/", "%") and self.is_inert(e.left) and self.is_inert(e.right)
         if isinstance(e, CCast):
             return self.is_inert(e.expr)
+        return False
+
+    def is_inert_place(self, e: CExpr) -> bool:
+        """True if taking the address of `e` is only arithmetic on inert values."""
+        if isinstance(e, CIdent):
+            return True
+        if isinstance(e, CMember):
+            return self.is_inert(e.base) if e.is_arrow else self.is_inert_place(e.base)
         return False
 
     def block(self, st: CStmt) -> None:
@@ -1942,6 +1951,12 @@ class Translator:
         elif is_object:  # defined elsewhere: only its address is known
             var.length = None if element is None else next((d for d in ct.array_dims if isinstance(d, int)), 0)
             zc_type = "u8"
+            if element is None and not ct.ptr_depth:
+                # With its real size, GCC does not take the accesses to be out of bounds.
+                try:
+                    zc_type = f"u8[{self.aggregate(ct.name).size}]"
+                except ZC64Error:
+                    pass  # an opaque type: nothing here reads it
         elif element is not None:
             items: Optional[List[int]] = []
             if isinstance(g.init, CStrLit):
