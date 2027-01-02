@@ -1,6 +1,8 @@
 import "std/io"
 import "std/time"
 import "std/arena"
+import "std/string"
+import "std/sort"
 
 struct Str {
     at: i64
@@ -15,46 +17,6 @@ fn next(rng: &u64) -> u64 {
 fn report(name: cstr, msname: cstr, t: u64, v: i64) {
     print_i64(msname, i64(elapsed_ms(t)))
     print_i64(name, v)
-}
-
-fn less(const text: u8[], a: Str, b: Str) -> bool {
-    n := if a.len < b.len { a.len } else { b.len }
-    for i in 0..n {
-        x := text[a.at + i]
-        y := text[b.at + i]
-        if x != y { return x < y }
-    }
-    a.len < b.len
-}
-
-// the standard library only sorts integers: a bottom-up merge sort by hand
-fn sort_str(const text: u8[], v: Str[], tmp: Str[]) {
-    n := v.len
-    width := 1
-    // `while width < n` and `while lo < n` are refused (E5001)
-    for _pass in 0..63 {
-        if width >= n { break }
-        lo := 0
-        for _run in 0..n {
-            if lo >= n { break }
-            mid := if lo + width < n { lo + width } else { n }
-            hi := if mid + width < n { mid + width } else { n }
-            i := lo
-            j := mid
-            for k in lo..hi {
-                if i < mid && (j >= hi || !less(text, v[j], v[i])) {
-                    tmp[k] = v[i]
-                    i += 1
-                } else {
-                    tmp[k] = v[j]
-                    j += 1
-                }
-            }
-            lo = hi
-        }
-        for k in 0..n { v[k] = tmp[k] }
-        width *= 2
-    }
 }
 
 fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, repeat: i64) -> i32 ! i32 {
@@ -77,9 +39,10 @@ fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, repeat: i6
     }
     h := 0u64
     t := now_ns()
-    for _k in 0..repeat {
+    for k in 0..64 {
+        if k >= repeat { break }
         for i in 0..n { work[i] = src[i] }
-        sort_str(text, work, tmp)
+        sort_by(work, |a: Str, b: Str| -> bool { str_less(text[a.at..a.at + a.len], text[b.at..b.at + b.len]) })
         h = 0u64
         for i in 0..n {
             s := work[i]

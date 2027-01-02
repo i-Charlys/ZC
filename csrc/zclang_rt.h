@@ -183,6 +183,14 @@ static inline void zc_rt_assert(bool cond, const char *msg) {
     }
 }
 
+// Byte-string order for std/string: memcmp on the common prefix, then length.
+static inline int32_t zc_rt_bytes_cmp(const uint8_t *a, uint64_t na, const uint8_t *b, uint64_t nb) {
+    uint64_t n = na < nb ? na : nb;
+    int r = n != 0 ? memcmp(a, b, (size_t)n) : 0;
+    // only the sign is meaningful; no branch on it, sorts call this in a loop
+    return r != 0 ? (int32_t)r : (int32_t)(na > nb) - (int32_t)(na < nb);
+}
+
 static inline void zc_rt_check_idx(uint64_t idx, uint64_t len, const char *msg) {
     if (ZC_RT_UNLIKELY(idx >= len)) {
         zc_rt_trap(msg, idx, len);

@@ -79,3 +79,18 @@ Meilleur ZC contre le meilleur des autres, de la plus grosse à la plus petite.
 - En `f64`, `--cc gcc` et `--cc clang` ne donnent pas le même résultat :
   clang fusionne multiplication et addition, gcc non. La réponse `ncorps_petit`
   diffère pour cette raison (Rust ne fusionne pas non plus, C si).
+
+## Après la première mesure
+
+Le tableau et la liste ci-dessus sont ceux de la première mesure. Depuis :
+
+| programme | avant (ZC) | après (ZC gcc / clang) | C (meilleur) | Rust |
+|---|---|---|---|---|
+| chaines_petit | 191 | 101 / 103 | 204 | 54 |
+| chaines_grand | 1146 | 743 / 735 | 987 | 369 |
+
+- La bibliothèque a un tri pour n'importe quel type, `sort_by`, dans `std/sort`,
+  et une comparaison de chaînes, `str_less`, dans `std/string`. `chaines.zc`
+  les utilise à la place de son tri par fusion. ZC passe devant C, mais reste
+  à environ 2 fois Rust : le comparateur est appelé par un pointeur de fonction
+  au lieu d'être recopié dans le tri.
