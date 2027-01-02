@@ -182,15 +182,15 @@ fn one_kind(const path: u8[], kind: i64, lo: u8, hi: u8, label: cstr) -> i32 {
 }
 
 fn main() -> i32 {
-    rc := one_kind("/tmp/nv/zc_random.bin", 0, 0u8, 76u8, "donnees au hasard, octets dans [0,76]")
+    rc := one_kind("/tmp/zc_lsl_random.bin", 0, 0u8, 76u8, "donnees au hasard, octets dans [0,76]")
     if rc != 0 {
         return 100 + rc
     }
-    rc = one_kind("/tmp/nv/zc_paquets.bin", 1, 0u8, 76u8, "donnees en paquets, octets dans [0,76]")
+    rc = one_kind("/tmp/zc_lsl_paquets.bin", 1, 0u8, 76u8, "donnees en paquets, octets dans [0,76]")
     if rc != 0 {
         return 200 + rc
     }
-    rc = one_kind("/tmp/nv/zc_piege.bin", 2, 255u8, 255u8, "piege : une unite pleine de 255 et 30 isoles")
+    rc = one_kind("/tmp/zc_lsl_piege.bin", 2, 255u8, 255u8, "piege : une unite pleine de 255 et 30 isoles")
     if rc != 0 {
         return 300 + rc
     }

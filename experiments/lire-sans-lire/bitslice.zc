@@ -107,11 +107,11 @@ fn main() -> i32 {
             x = lcg(x)
             r := (x >> 33) & 255u64
             if shape == 0 {
-                vals[i] = r                       // random 8 bits: little to skip
+                vals[i] = r // random 8 bits: little to skip
             } else if shape == 1 {
-                vals[i] = r & 15u64                // small values: the top bits decide at once
+                vals[i] = r & 15u64 // small values: the top bits decide at once
             } else {
-                vals[i] = u64(i >> 4)              // sorted: whole groups decided by the top planes
+                vals[i] = u64(i >> 4) // sorted: whole groups decided by the top planes
             }
         }
         c := vcol_new(8)

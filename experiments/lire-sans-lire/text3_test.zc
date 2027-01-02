@@ -1,5 +1,5 @@
-// Tests of text3.zc. Returns 0 when everything holds. Uses a real French text if /tmp/u8/vrai_francais2.txt exists
-// (technical documents and translated software messages, 172 KB); the byte-level cases always run.
+// Tests of text3.zc. Returns 0 when everything holds. Run from the repository root: it reads a real French text
+// of the repository (tests/fixtures/francais_domaine_public.txt, public domain: 1789 declaration, Hugo, Pascal). Byte-level cases cover valid and invalid UTF-8.
 import "text3"
 import "std/fs"
 import "std/io"
@@ -87,12 +87,12 @@ fn main() -> i32 {
         return 40
     }
     // 3. real French text: round trip, character count against the UTF-8, word counts against a byte search
-    if !fs_file_exists("/tmp/u8/vrai_francais2.txt") {
+    if !fs_file_exists("tests/fixtures/francais_domaine_public.txt") {
         print_i64("texte reel absent, cas d'octets seulement", 0)
         return 0
     }
     buf := [0u8; 200000]
-    flen := switch fs_read_file_into("/tmp/u8/vrai_francais2.txt", buf) {
+    flen := switch fs_read_file_into("tests/fixtures/francais_domaine_public.txt", buf) {
         Ok(v) => v
         Err(_) => return 50
     }
@@ -108,9 +108,9 @@ fn main() -> i32 {
     print_i64("octets UTF-8", flen)
     print_i64("caracteres", t.n)
     print_i64("octets du type a trois etages", text3_bytes(&t))
-    w1 := "th\xC3\xA9or\xC3\xA8me"
+    w1 := "droits"
     w2 := " de "
-    w3 := "\xC5\x93uvre"
+    w3 := "c\xC5\x93ur"
     c1 := switch text3_count(&t, w1) {
         Ok(v) => v
         Err(_) => return 80
@@ -126,8 +126,8 @@ fn main() -> i32 {
     if c1 != count_bytes(buf[0..flen], w1) or c2 != count_bytes(buf[0..flen], w2) or c3 != count_bytes(buf[0..flen], w3) {
         return 83
     }
-    print_i64("theoreme", c1)
+    print_i64("droits", c1)
     print_i64(" de ", c2)
-    print_i64("oeuvre", c3)
+    print_i64("coeur", c3)
     0
 }

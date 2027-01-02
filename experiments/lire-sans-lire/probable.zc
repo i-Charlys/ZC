@@ -25,15 +25,15 @@ pub const UNIT: i64 := 4096
 const LN40: f64 := 3.6888794541139363
 
 pub struct Answer {
-    pub decided: bool          // the yes/no is certain
-    pub exact: bool            // every unit was read: count_read is the exact count
-    pub yes: bool              // certain if decided, else the best guess (estimate >= s)
-    pub clear: bool            // not decided but s lies outside estimate +- margin_sure: the guess holds with 95 % whatever the data
-    pub estimate: f64          // estimated number of matching bytes in the whole file
+    pub decided: bool // the yes/no is certain
+    pub exact: bool // every unit was read: count_read is the exact count
+    pub yes: bool // certain if decided, else the best guess (estimate >= s)
+    pub clear: bool // not decided but s lies outside estimate +- margin_sure: the guess holds with 95 % whatever the data
+    pub estimate: f64 // estimated number of matching bytes in the whole file
     pub margin_sure: f64
     pub margin_normal: f64
     pub normal_reliable: bool
-    pub count_read: i64        // matches among the bytes read
+    pub count_read: i64 // matches among the bytes read
     pub units_read: i64
     pub units_total: i64
     pub seed: u64
@@ -43,19 +43,19 @@ pub struct Ask {
     pub size: i64
     pub units_total: i64
     pub dom_bits: i64
-    pub k: u64                 // position in the order
+    pub k: u64 // position in the order
     pub lo_v: u8
     pub hi_v: u8
     pub s: i64
     pub seed: u64
-    pub n: i64                 // units read
+    pub n: i64 // units read
     pub count_read: i64
     pub bytes_read: i64
     pub sum_c: f64
     pub sum_c2: f64
-    pub sum_d2: f64            // same for the bytes that do NOT match (the count of the others)
-    pub with_match: i64        // units with at least one match
-    pub all_match: i64         // units where every byte matches
+    pub sum_d2: f64 // same for the bytes that do NOT match (the count of the others)
+    pub with_match: i64 // units with at least one match
+    pub all_match: i64 // units where every byte matches
 }
 
 fn fsqrt(x: f64) -> f64 {
@@ -219,7 +219,10 @@ pub fn ask_run(a: &Ask, f: MappedFile, budget_ns: u64) -> Answer ! i32 {
         if budget_ns > 0u64 and elapsed_ns(start) >= budget_ns {
             stop
         }
-        more := read_next(a, f)?
+        more := switch read_next(a, f) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+        }
         if not more {
             stop
         }
@@ -235,7 +238,10 @@ pub fn ask_run_units(a: &Ask, f: MappedFile, max_units: i64) -> Answer ! i32 {
         if cur.decided or cur.exact or a.n >= target {
             stop
         }
-        more := read_next(a, f)?
+        more := switch read_next(a, f) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+        }
         if not more {
             stop
         }
