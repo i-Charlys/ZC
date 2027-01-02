@@ -1,0 +1,133 @@
+// Tests of text3.zc. Returns 0 when everything holds. Uses a real French text if /tmp/u8/vrai_francais2.txt exists
+// (technical documents and translated software messages, 172 KB); the byte-level cases always run.
+import "text3"
+import "std/fs"
+import "std/io"
+
+fn same(a: const u8[], b: const u8[]) -> bool {
+    if a.len != b.len {
+        return false
+    }
+    for i in 0..a.len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// occurrences, overlaps included, straight on the UTF-8 bytes (valid UTF-8 is self-synchronising)
+fn count_bytes(s: const u8[], p: const u8[]) -> i64 {
+    c: i64 := 0
+    if p.len == 0 or s.len < p.len {
+        return 0
+    }
+    for i in 0..(s.len - p.len + 1) {
+        hit: bool := true
+        for k in 0..p.len {
+            if hit and s[i + k] != p[k] {
+                hit = false
+            }
+        }
+        if hit {
+            c += 1
+        }
+    }
+    c
+}
+
+fn roundtrip(t: &Text3, src: const u8[], out: u8[]) -> i32 {
+    n := switch text3_from_utf8(t, src) {
+        Ok(v) => v
+        Err(_) => return 1
+    }
+    m := switch text3_to_utf8(t, out) {
+        Ok(v) => v
+        Err(_) => return 2
+    }
+    if m != src.len {
+        return 3
+    }
+    if !same(out[0..m], src) {
+        return 4
+    }
+    if n < 0 {
+        return 5
+    }
+    0
+}
+
+fn main() -> i32 {
+    out := [0u8; 64]
+    // 1. valid: "a" "é" "œ" "日" "😀" "z"
+    v := [0x61u8, 0xC3u8, 0xA9u8, 0xC5u8, 0x93u8, 0xE6u8, 0x97u8, 0xA5u8, 0xF0u8, 0x9Fu8, 0x98u8, 0x80u8, 0x7Au8]
+    t := text3_new()
+    rc := roundtrip(&t, v[0..13], out)
+    if rc != 0 {
+        return 10 + rc
+    }
+    if t.n != 6 or t.invalid != 0 {
+        return 20
+    }
+    if text3_at(&t, 0) != 0x61u32 or text3_at(&t, 1) != 0xE9u32 or text3_at(&t, 2) != 0x153u32 {
+        return 21
+    }
+    if text3_at(&t, 3) != 0x65E5u32 or text3_at(&t, 4) != 0x1F600u32 or text3_at(&t, 5) != 0x7Au32 {
+        return 22
+    }
+    // 2. invalid bytes are kept and come back unchanged:
+    //    stray 0x80, 0xFF, overlong C0 80, surrogate ED A0 80, too big F5 80 80 80, truncated E2 82, then 'k'
+    bad := [0x80u8, 0xFFu8, 0xC0u8, 0x80u8, 0xEDu8, 0xA0u8, 0x80u8, 0xF5u8, 0x80u8, 0x80u8, 0x80u8, 0xE2u8, 0x82u8, 0x6Bu8]
+    text3_clear(&t)
+    rc = roundtrip(&t, bad[0..14], out)
+    if rc != 0 {
+        return 30 + rc
+    }
+    if t.invalid != 13 {
+        return 40
+    }
+    // 3. real French text: round trip, character count against the UTF-8, word counts against a byte search
+    if !fs_file_exists("/tmp/u8/vrai_francais2.txt") {
+        print_i64("texte reel absent, cas d'octets seulement", 0)
+        return 0
+    }
+    buf := [0u8; 200000]
+    flen := switch fs_read_file_into("/tmp/u8/vrai_francais2.txt", buf) {
+        Ok(v) => v
+        Err(_) => return 50
+    }
+    text3_clear(&t)
+    back := [0u8; 200000]
+    rc = roundtrip(&t, buf[0..flen], back)
+    if rc != 0 {
+        return 60 + rc
+    }
+    if t.invalid != 0 {
+        return 70
+    }
+    print_i64("octets UTF-8", flen)
+    print_i64("caracteres", t.n)
+    print_i64("octets du type a trois etages", text3_bytes(&t))
+    w1 := "th\xC3\xA9or\xC3\xA8me"
+    w2 := " de "
+    w3 := "\xC5\x93uvre"
+    c1 := switch text3_count(&t, w1) {
+        Ok(v) => v
+        Err(_) => return 80
+    }
+    c2 := switch text3_count(&t, w2) {
+        Ok(v) => v
+        Err(_) => return 81
+    }
+    c3 := switch text3_count(&t, w3) {
+        Ok(v) => v
+        Err(_) => return 82
+    }
+    if c1 != count_bytes(buf[0..flen], w1) or c2 != count_bytes(buf[0..flen], w2) or c3 != count_bytes(buf[0..flen], w3) {
+        return 83
+    }
+    print_i64("theoreme", c1)
+    print_i64(" de ", c2)
+    print_i64("oeuvre", c3)
+    0
+}
