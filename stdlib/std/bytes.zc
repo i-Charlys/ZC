@@ -1,10 +1,12 @@
-// std/bytes.zc — a file as a slice, and byte search and compare 32 bytes per step.
+// std/bytes.zc — a file as a slice, byte search and compare 32 bytes per step,
+// and decimal numbers read exactly.
 //
 // Kept apart from std/string: the self-hosted compiler builds std/string and
 // does not know the vector builtins yet.
 
 extern "C" {
     fn zc_std_mmap_static(path: const *u8, path_len: i64, out_len: *i64, out_err: *i32) -> const *u8
+    fn zc_std_scan_f64(p: const *u8, len: i64, at: i64, out: *f64) -> i64
 }
 
 // The whole file as a slice, readable from `par for`. It stays mapped until the
@@ -40,6 +42,38 @@ pub fn bytes_find(s: const u8[], needle: u8) -> i64 {
     -1
 }
 
+// Index of the first occurrence of `needle`, or -1; 0 when it is empty. 32 starts
+// per step: those whose first and last byte both match are compared in full.
+// shortcut: quadratic on a text that keeps matching both ends, two-way matching when one shows up
+pub fn bytes_search(s: const u8[], needle: const u8[]) -> i64 {
+    n := needle.len
+    if n == 0 => return 0
+    if n > s.len => return -1
+    if n == 1 => return bytes_find(s, needle[0])
+    starts := s.len - n + 1
+    first := u8x32_splat(needle[0])
+    last := u8x32_splat(needle[n - 1])
+    for b in 0..(starts + 31) / 32 {
+        // the last step reads the final 32 starts again: none before it matched
+        at := min(b * 32, starts - 32)
+        if at < 0 => stop
+        a := u8x32_eq(u8x32_load(s, at), first)
+        z := u8x32_eq(u8x32_load(s, at + n - 1), last)
+        hits := u8x32_movemask(u8x32_and(a, z))
+        while hits != 0u32 {
+            j := at + i64(u64_trailing_zeros(u64(hits)))
+            if bytes_mismatch(s[j..j + n], needle) == n => return j
+            hits = hits & (hits - 1u32)
+        }
+    }
+    if starts < 32 {
+        for j in 0..starts {
+            if s[j] == needle[0] && bytes_mismatch(s[j..j + n], needle) == n => return j
+        }
+    }
+    -1
+}
+
 // Index of the first byte where `a` and `b` differ; the shorter length if none does.
 pub fn bytes_mismatch(a: const u8[], b: const u8[]) -> i64 {
     n := min(a.len, b.len)
@@ -64,4 +98,27 @@ pub fn bytes_mismatch(a: const u8[], b: const u8[]) -> i64 {
         if a[j] != b[j] => return j
     }
     n
+}
+
+// A number read from text: `len` bytes of it, 0 if none starts there.
+pub struct F64Scan {
+    pub value: f64
+    pub len: i64
+}
+
+// The number that starts at s[at]: [+-] digits [. digits] [e [+-] digits], or
+// inf, infinity, nan. The closest f64, ties to even, as C's strtod (without its
+// leading spaces and hexadecimal). Too large reads as inf, too small as zero.
+pub fn bytes_scan_f64(s: const u8[], at: i64) -> F64Scan {
+    out := [0.0; 1]
+    used := zc_std_scan_f64(as_bytes_ptr(s), s.len, at, as_ptr(out))
+    F64Scan { value: out[0], len: used }
+}
+
+// `s` as one number and nothing else. -1: empty, -2: not a number.
+pub fn bytes_parse_f64(s: const u8[]) -> f64 ! i32 {
+    if s.len == 0 => return Err(-1i32)
+    r := bytes_scan_f64(s, 0)
+    if r.len != s.len => return Err(-2i32)
+    Ok(r.value)
 }

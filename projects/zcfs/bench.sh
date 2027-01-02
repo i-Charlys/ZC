@@ -1,12 +1,12 @@
 #!/bin/sh
 # bench.sh WORKDIR: each view of a 1 GiB log against the tool that writes a
-# real file. Times in milliseconds, wall clock. Linux, fuse3.
+# real file, with answers prepared as the log is written. Milliseconds, wall clock. Linux, fuse3.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd)
 w=$1; mkdir -p "$w/mnt" "$w/plain"; rm -rf "$w/store"
 cc -O3 -o "$w/gen" "$here/gen.c"
 "$w/gen" 1073741824 7 > "$w/big.log" 2>/dev/null
-python3 "$here/zcfs.py" "$here/rules.zc" "$w/store" "$w/mnt" > "$w/daemon.log" 2>&1 &
+ZCFS_AHEAD=1 python3 "$here/zcfs.py" "$here/rules.zc" "$w/store" "$w/mnt" > "$w/daemon.log" 2>&1 &
 i=0; while ! mountpoint -q "$w/mnt"; do i=$((i+1)); [ $i -lt 100 ] || { cat "$w/daemon.log"; exit 1; }; sleep 0.2; done
 m=$w/mnt; p=$w/plain
 once() { s=$(date +%s%N); sh -c "$1" >/dev/null; e=$(date +%s%N); echo $(( (e - s) / 1000000 )); }

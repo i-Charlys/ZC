@@ -1,0 +1,109 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn fill(rng: &u64, first: i64[], col: i32[], val: f64[], per_row: i64) {
+    n := first.len - 1
+    for i in 0..first.len { first[i] = i * per_row }
+    for k in 0..col.len {
+        col[k] = i32(next(&rng) % u64(n))
+        val[k] = f64(i64(1u64 + next(&rng) % 9u64))
+    }
+}
+
+fn product(
+    const a_first: i64[], const a_col: i32[], const a_val: f64[],
+    const b_first: i64[], const b_col: i32[], const b_val: f64[],
+    acc: f64[], seen: i64[], touched: i32[], out_col: i32[], out_val: f64[], out_first: i64[]
+) -> i64 {
+    n := acc.len
+    nnz := 0
+    for j in 0..seen.len { seen[j] = -1 }
+    for i in 0..n {
+        count := 0
+        out_first[i] = nnz
+        for p in a_first[i]..a_first[i + 1] {
+            j := i64(a_col[p])
+            av := a_val[p]
+            for q in b_first[j]..b_first[j + 1] {
+                c := i64(b_col[q])
+                if seen[c] != i {
+                    seen[c] = i
+                    acc[c] = 0.0
+                    touched[count] = i32(c)
+                    count += 1
+                }
+                acc[c] += av * b_val[q]
+            }
+        }
+        for k in 0..count {
+            out_col[nnz] = touched[k]
+            out_val[nnz] = acc[i64(touched[k])]
+            nnz += 1
+        }
+    }
+    out_first[n] = nnz
+    nnz
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, per_row: i64, repeat: i64) -> i32 ! i32 {
+    nz := n * per_row
+    cap := nz * per_row
+    p0 := arena_carve_ptr(arena, u64((n + 1) * 8), 64u64)?
+    p1 := arena_carve_ptr(arena, u64(nz * 4), 64u64)?
+    p2 := arena_carve_ptr(arena, u64(nz * 8), 64u64)?
+    p3 := arena_carve_ptr(arena, u64((n + 1) * 8), 64u64)?
+    p4 := arena_carve_ptr(arena, u64(nz * 4), 64u64)?
+    p5 := arena_carve_ptr(arena, u64(nz * 8), 64u64)?
+    p6 := arena_carve_ptr(arena, u64(n * 8), 64u64)?
+    p7 := arena_carve_ptr(arena, u64(n * 8), 64u64)?
+    p8 := arena_carve_ptr(arena, u64(n * 4), 64u64)?
+    p9 := arena_carve_ptr(arena, u64(cap * 4), 64u64)?
+    pa := arena_carve_ptr(arena, u64(cap * 8), 64u64)?
+    pb := arena_carve_ptr(arena, u64((n + 1) * 8), 64u64)?
+    a_first: i64[] := raw { raw_slice(p0, n + 1) }
+    a_col: i32[] := raw { raw_slice(p1, nz) }
+    a_val: f64[] := raw { raw_slice(p2, nz) }
+    b_first: i64[] := raw { raw_slice(p3, n + 1) }
+    b_col: i32[] := raw { raw_slice(p4, nz) }
+    b_val: f64[] := raw { raw_slice(p5, nz) }
+    acc: f64[] := raw { raw_slice(p6, n) }
+    seen: i64[] := raw { raw_slice(p7, n) }
+    touched: i32[] := raw { raw_slice(p8, n) }
+    out_col: i32[] := raw { raw_slice(p9, cap) }
+    out_val: f64[] := raw { raw_slice(pa, cap) }
+    out_first: i64[] := raw { raw_slice(pb, n + 1) }
+    fill(&rng, a_first, a_col, a_val, per_row)
+    fill(&rng, b_first, b_col, b_val, per_row)
+    for i in 0..acc.len { acc[i] = 0.0 }
+    answer := 0u64
+    t := now_ns()
+    for k in 0..512 {
+        if k >= repeat { break }
+        nnz := product(a_first, a_col, a_val, b_first, b_col, b_val, acc, seen, touched, out_col, out_val, out_first)
+        answer = u64(nnz)
+        for i in 0..nnz { answer = answer *% 31u64 +% u64(out_col[i]) +% u64(out_val[i]) *% 7u64 }
+    }
+    report(name, msname, t, i64(answer))
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 30u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"creuses_petit", c"creuses_petit_ms", 2000, 10, 500)?
+    _b := one(arena, &rng, c"creuses_grand", c"creuses_grand_ms", 100000, 20, 1)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

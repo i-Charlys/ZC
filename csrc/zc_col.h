@@ -597,23 +597,6 @@ ZC_COL_FN uint64_t zc_col_sum_chunk(const ZcCol *c, uint64_t first, uint32_t n) 
     return (uint64_t)m->base * n + zc_col_sum_page(p, w, n);
 }
 
-/* zc_col_sum_chunk and zc_col_bits together: a block of width 8 is read once. */
-ZC_COL_FN uint64_t zc_col_sum_bits(const ZcCol *c, uint64_t first, uint32_t n, uint64_t *bits) {
-    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
-    if (c->meta[b].width < 8u) {
-        *bits = zc_col_bits(c, first, n);
-        return zc_col_sum_chunk(c, first, n);
-    }
-    const zc_col_u64 *q = (const zc_col_u64 *)(const void *)zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * 8u);
-    uint64_t s = 0u, mag = 0u;
-    for (uint32_t i = 0u; i < n; ++i) {
-        s += q[i];
-        mag |= q[i] ^ (q[i] + q[i]);
-    }
-    *bits = mag;
-    return s;
-}
-
 /* Adding `d` to every row of the block that holds `first` is only a new base:
  * true when its window, shifted, stays in i64. */
 ZC_COL_FN bool zc_col_can_shift(const ZcCol *c, uint64_t first, int64_t d) {

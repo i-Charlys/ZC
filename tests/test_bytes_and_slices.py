@@ -14,6 +14,7 @@ ZC = ROOT / "bin" / "zc"
 PROGRAM = r'''
 import "std/arena"
 import "std/bytes"
+import "std/fs"
 
 struct Rec { n: u64, c: u64[600] }
 
@@ -24,7 +25,35 @@ fn naive_find(s: const u8[], b: u8) -> i64 {
     -1
 }
 
+fn naive_search(s: const u8[], w: const u8[]) -> i64 {
+    for i in 0..s.len - w.len + 1 {
+        if bytes_mismatch(s[i..i + w.len], w) == w.len => return i
+    }
+    if w.len == 0 => return 0
+    -1
+}
+
+fn read_code(path: const u8[], dst: u8[]) -> i64 {
+    switch fs_read_file_into(path, dst) {
+        Ok(n) => n
+        Err(e) => i64(e)
+    }
+}
+
 fn main() -> i32 {
+    // two letters: many starts whose ends match, found and not found around each 32-byte step
+    t := [0u8; 200]
+    for i in 0..200 {
+        t[i] = if (i * i + i / 7) % 3 == 0 { 'b' } else { 'a' }
+    }
+    for n in 0..40 {
+        for from in 0..8 {
+            w := t[from * 23..from * 23 + n]
+            for hi in 0..200 {
+                assert(bytes_search(t[0..hi], w) == naive_search(t[0..hi], w), "bytes_search")
+            }
+        }
+    }
     a := [0u8; 400]
     b := [0u8; 400]
     for i in 0..400 {
@@ -72,6 +101,11 @@ fn main() -> i32 {
         Err(_) => return 3
     }
     assert(map.len == 11 and bytes_find(map, 'w') == 6, "bytes_map")
+    whole := [0u8; 20]
+    assert(read_code("data.txt", whole) == 11 and whole[10] == 'd', "read")
+    assert(read_code("data.txt", whole[0..11]) == 11 and read_code("data.txt", whole[0..10]) == -34, "read: room")
+    assert(read_code("missing.txt", whole) == -2, "read: missing")
+    assert(read_code("empty.txt", whole) == -22 and read_code(".", whole) == -22, "read: empty, folder")
     switch bytes_map("missing.txt") {
         Ok(_) => return 4
         Err(_) => {}
@@ -89,6 +123,7 @@ def main() -> int:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         (d / "data.txt").write_text("hello world")
+        (d / "empty.txt").write_text("")
         (d / "t.zc").write_text(PROGRAM)
         for flags in ([], ["--march", "native"], ["--simd", "scalar"]):
             built = run([sys.executable, "-B", str(ZC), "t.zc", "-o", "t", *flags], d)

@@ -261,6 +261,13 @@ def _zc_bytes(text: str) -> str:
     return '"' + "".join(out) + '"'
 
 
+def _is_zero(e: CExpr) -> bool:
+    """`0`, or braces that only hold zeros."""
+    if isinstance(e, CInitList):
+        return all(_is_zero(item) for item in e.items)
+    return isinstance(e, CIntLit) and e.value == 0
+
+
 def _is_test(e: CExpr) -> bool:
     """True if C gives `e` the type `int` for being a truth value."""
     if isinstance(e, CBinOp):
@@ -581,25 +588,33 @@ class _Fn:
         if isinstance(e, CUnaryOp) and e.op == "!":
             return f"!({self.cond(e.operand)})"
         if isinstance(e, CBinOp) and e.op in ("&&", "||"):
-            left = self.cond(e.left)
-            return f"({left} {e.op} {self.guarded(e.right)})"
+            return self.short_circuit(self.cond(e.left), e.op, e.right)
         s, t, _ = self.expr(e)
         return self.truth(s, t)
 
-    def guarded(self, e: CExpr) -> str:
-        """Right side of `&&` / `||`: hoisting a side effect would break short-circuit."""
-        before = len(self.pre)
-        s = self.cond(e)
-        if len(self.pre) != before:
-            raise ZC64Error(f"side effect in a short-circuit operand in `{self.fn.name}`")
-        return s
+    def aside(self, produce: Callable[[], object]) -> Tuple[object, List[str]]:
+        """What `produce` returns, and the statements it needs run first, kept apart."""
+        saved, self.pre = self.pre, []
+        result = produce()
+        needed, self.pre = self.pre, saved
+        return result, needed
 
-    def branch(self, e: CExpr, dst: Ty) -> str:
-        before = len(self.pre)
-        s = self.value(e, dst)
-        if len(self.pre) != before:
-            raise ZC64Error(f"side effect in a `?:` branch in `{self.fn.name}`")
-        return s
+    def either(self, test: str, then: List[str], other: List[str]) -> None:
+        """Queue `if test { then } else { other }`."""
+        self.pre += [f"if {test} {{", *("    " + line for line in then)]
+        if other:
+            self.pre += ["} else {", *("    " + line for line in other)]
+        self.pre.append("}")
+
+    def short_circuit(self, left: str, op: str, e: CExpr) -> str:
+        """`left && e` or `left || e`: what `e` changes, it changes only when reached."""
+        right, needed = self.aside(lambda: self.cond(e))
+        if not needed:
+            return f"({left} {op} {right})"
+        result = self.tr.fresh("_c")
+        self.pre.append(f"{result}: bool := {left}")
+        self.either(result if op == "&&" else f"!{result}", [*needed, f"{result} = {right}"], [])
+        return result
 
     # -- expressions: returns (zc, type, literal value or None) ---------
 
@@ -684,18 +699,29 @@ class _Fn:
             c = self.cond(e.cond)
             _, t1, l1 = self.peek(e.then_expr)
             _, t2, l2 = self.peek(e.else_expr)
-            if t1.is_address:
+            if t1.is_address or t1.base == "struct":
                 dst = t1
             elif t2.is_address:
                 dst = t2
             else:
                 dst = _common(t1, t2)
-            # Parenthesised: ZC does not parse a bare `if` as an operand.
-            return f"(if {c} {{ {self.branch(e.then_expr, dst)} }} else {{ {self.branch(e.else_expr, dst)} }})", dst, None
+            a, first = self.aside(lambda: self.value(e.then_expr, dst))
+            b, second = self.aside(lambda: self.value(e.else_expr, dst))
+            if not first and not second:
+                # Parenthesised: ZC does not parse a bare `if` as an operand.
+                return f"(if {c} {{ {a} }} else {{ {b} }})", dst, None
+            result = self.tr.fresh("_t")
+            self.pre.append(f"{result}: {dst.zc()}")  # each arm assigns it
+            self.either(c, [*first, f"{result} = {a}"], [*second, f"{result} = {b}"])
+            return result, dst, None
         if isinstance(e, CComma):
             for sub in e.exprs[:-1]:
                 self.effect(sub)
             return self.expr(e.exprs[-1])
+        if isinstance(e, CInitList) and e.target_type is not None and not e.target_type.array_dims:
+            ty = self.ctype(e.target_type)
+            if ty.base == "struct" and not ty.ptr:
+                return self.compound(e, ty), ty, None
         raise ZC64Error(f"unsupported C expression {type(e).__name__} in `{self.fn.name}`")
 
     def peek(self, e: CExpr) -> Tuple[str, Ty, Optional[int]]:
@@ -807,8 +833,7 @@ class _Fn:
     def binop(self, e: CBinOp) -> Tuple[str, Ty, Optional[int]]:
         op = e.op
         if op in ("&&", "||"):
-            left = self.cond(e.left)
-            return f"({left} {op} {self.guarded(e.right)})", BOOL, None
+            return self.short_circuit(self.cond(e.left), op, e.right), BOOL, None
         ls, lt, ll = self.expr(e.left)
         rs, rt, rl = self.expr(e.right)
         if op in ("==", "!=", "<", "<=", ">", ">="):
@@ -1174,6 +1199,14 @@ class _Fn:
         elif isinstance(e, CComma):
             for sub in e.exprs:
                 self.effect(sub)
+        elif isinstance(e, CBinOp) and e.op in ("&&", "||"):
+            s = self.cond(e)  # evaluated before `pre` is read: it may queue lines
+            self.pre.append(f"_ := {s}")
+        elif isinstance(e, CTernary):
+            c = self.cond(e.cond)
+            _, first = self.aside(lambda: self.effect(e.then_expr))
+            _, second = self.aside(lambda: self.effect(e.else_expr))
+            self.either(c, first, second)
         elif isinstance(e, CCall):
             s, t, _ = self.call(e)
             # Left bare, a value on the last line would become the block's result.
@@ -1251,6 +1284,17 @@ class _Fn:
         self.flush()
         self.scope[st.name] = ty
         self.emit(f"{name}: {ty.zc()} := {init}")
+
+    def compound(self, e: CInitList, ty: Ty) -> str:
+        """`(struct T){ ... }`: a zeroed temporary, filled, then read as a value."""
+        out, depth, earlier = self.out, self.depth, self.pre
+        self.out, self.pre, self.depth = [], [], 0
+        name = self.tr.fresh("_lit")
+        self.declare_struct(CVarDecl(name=name, type=e.target_type, init=e), ty)
+        self.flush()
+        built = self.out
+        self.out, self.depth, self.pre = out, depth, earlier + built
+        return f"raw_read({name})"
 
     def declare_inferred(self, st: CVarDecl) -> None:
         """`__auto_type x = e;`: the type of `e`, as a value."""
@@ -1361,10 +1405,16 @@ class _Fn:
         copy = None
         if st.init is not None and not isinstance(st.init, CInitList):
             copy = self.value(st.init, ty)
-        elif st.init is not None:
+        elif st.init is not None and not _is_zero(st.init):
             order = list(agg.members)
+            # Positional values go by declaration: not past an anonymous member, which
+            # this list of names does not follow, nor after a `.member =`.
+            declared = self.tr.declaration(ty.name)[1]
+            plain = next((i for i, f in enumerate(declared) if f.is_anonymous or not f.name), len(declared))
             for i, item in enumerate(st.init.items):
                 d = st.init.designators[i] if st.init.designators else None
+                if d is None and (i >= plain or any(st.init.designators[:i])) or d is not None and "[" in d:
+                    raise ZC64Error(f"this initializer of `{st.name}` is not supported yet")
                 stores.append((d.lstrip(".") if d else order[i], item))
         self.flush()
         self.scope[st.name] = ty
@@ -1373,12 +1423,28 @@ class _Fn:
         self.emit(f"{name} := as_ptr({name}_mem) as *{ty.name}")
         if copy is not None:
             self.emit(f"raw_write({name}, {copy})")
-        for field, item in stores:
-            if isinstance(item, CIntLit) and item.value == 0:
+        written: Set[str] = set()
+        for path, item in stores:
+            if _is_zero(item) and not written:
                 continue  # the memory is already zero
-            target = CMember(base=CIdent(name=st.name), field=field, is_arrow=False)
+            target: CExpr = CIdent(name=st.name)
+            owner = agg
+            *outer, last = path.split(".")
+            for field in outer:
+                target = CMember(base=target, field=field, is_arrow=False)
+                owner = self.tr.aggregate(self.tr.member_type(owner, field).name)
+            member = owner.members.get(last)
+            array = member is not None and member.ctype is not None and bool(member.ctype.array_dims)
+            if array and _is_zero(item) and path not in written:
+                continue
+            if member is None or array:
+                raise ZC64Error(f"initializing `{ty.name}.{path}` is not supported yet")
+            if isinstance(item, CInitList) and item.target_type is None:
+                item = replace(item, target_type=member.ctype)
+            target = CMember(base=target, field=last, is_arrow=False)
             self.effect(CAssign(op="=", target=target, value=item))
             self.flush()
+            written.add(path)
 
     def loop(self, cond: Optional[CExpr], body: CStmt, step: Optional[CExpr], test_first: bool) -> None:
         has_continue = any(isinstance(n, CContinue) for n in _walk(body))

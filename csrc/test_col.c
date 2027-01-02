@@ -73,8 +73,6 @@ static int check_chunks(ZcCol *c, int seed, int64_t t) {
         if (how == 0) CHECK(count == 0u);
         if (how == 1) CHECK(count == n);
         CHECK(zc_col_sum_chunk(c, first, n) == sum);
-        uint64_t both_bits = 0u;
-        CHECK(zc_col_sum_bits(c, first, n, &both_bits) == sum && both_bits == bits);
         /* every comparison, with a value taken from the chunk or its window */
         int64_t k_value = rng() % 4u == 0u ? (rng() % 2u ? INT64_MIN : INT64_MAX) : rng() % 2u ? lo : hi;
         for (int op = ZC_COL_EQ; op <= ZC_COL_GE; ++op) {

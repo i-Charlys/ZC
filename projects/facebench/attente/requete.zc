@@ -1,0 +1,42 @@
+import "std/io"
+import "std/env"
+import "std/bytes"
+import "std/fmt"
+import "std/string"
+
+fn run() -> i32 ! i32 {
+    arg := [0u8; 512]
+    n := i64(arg_copy(1i32, arg)?)
+    want_buf := [0u8; 64]
+    w := i64(arg_copy(2i32, want_buf)?)
+    want := want_buf[0..w]
+    text := bytes_map(arg[0..n])?
+    count := 0
+    sum := 0
+    field := 0
+    at := 0
+    wanted := false
+    for i in 0..text.len {
+        if text[i] == ',' {
+            if field == 1 { wanted = str_eq(text[at..i], want) }
+            field += 1
+            at = i + 1
+        } else if text[i] == '\n' {
+            if wanted {
+                count += 1
+                sum += str_parse_i64(text[at..i])?
+            }
+            field = 0
+            at = i + 1
+        }
+    }
+    out := fmt_new()
+    _a := fmt_push_i64(&out, count)
+    _b := fmt_push_byte(&out, ' ')
+    _c := fmt_push_i64(&out, sum)
+    _d := fmt_push_byte(&out, '\n')
+    stdout_write(out.data[0..out.len])?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

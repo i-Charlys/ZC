@@ -27,8 +27,10 @@
 #include "zc_boot_arena.h"
 #include "zc_vmem.h"
 #include "zc_col.h"
+#include "zc_ordered.h"
 #include "zc_nvme_ring.h"
 #include "zc_dma_uma.h"
+#include "zc_parse_f64.h"
 #ifndef ZC_SHIM_HAVE_URING_HEADER
 #  if !defined(__STDC_NO_ATOMICS__) && !defined(ZC_SHIM_FORCE_NO_URING_HEADER)
 #    define ZC_SHIM_HAVE_URING_HEADER 1
@@ -147,6 +149,7 @@ int64_t zc_std_mmap_write(void *h, uint64_t offset, const uint8_t *src, int64_t 
 int32_t zc_std_mmap_sync(void *h);
 void zc_std_mmap_close(void *h);
 const uint8_t *zc_std_mmap_static(const uint8_t *path, int64_t path_len, int64_t *out_len, int32_t *out_err);
+int64_t zc_std_read_file_into(const uint8_t *path, int64_t path_len, uint8_t *dst, int64_t cap);
 void *zc_std_vvec_open(uint64_t reserve_bytes, uint64_t commit_gran, int32_t *out_err);
 bool zc_std_vvec_is_valid(void *h);
 int32_t zc_std_vvec_push_u64(void *h, uint64_t v);
@@ -190,6 +193,30 @@ uint64_t zc_std_col_count_gt(void *h, int64_t t);
 int32_t zc_std_col_add_all(void *h, int64_t d);
 uint64_t zc_std_col_bytes(void *h);
 void zc_std_col_close(void *h);
+void *zc_std_ordset_open(uint64_t max_keys, int32_t *out_err);
+bool zc_std_ordset_is_valid(void *h);
+int32_t zc_std_ordset_insert(void *h, int64_t key);
+int32_t zc_std_ordset_remove(void *h, int64_t key);
+bool zc_std_ordset_contains(void *h, int64_t key);
+uint64_t zc_std_ordset_len(void *h);
+int64_t zc_std_ordset_ceil(void *h, int64_t key, int32_t *out_err);
+int64_t zc_std_ordset_floor(void *h, int64_t key, int32_t *out_err);
+uint64_t zc_std_ordset_range(void *h, int64_t lo, int64_t hi, int64_t *out, int64_t room);
+uint64_t zc_std_ordset_bytes(void *h);
+void zc_std_ordset_close(void *h);
+void *zc_std_ordmap_open(uint64_t max_keys, int32_t *out_err);
+bool zc_std_ordmap_is_valid(void *h);
+int32_t zc_std_ordmap_insert(void *h, int64_t key, int64_t value);
+int32_t zc_std_ordmap_remove(void *h, int64_t key);
+int32_t zc_std_ordmap_add(void *h, int64_t key, int64_t delta, int64_t *out_sum);
+int64_t zc_std_ordmap_get(void *h, int64_t key, int32_t *out_err);
+uint64_t zc_std_ordmap_len(void *h);
+int64_t zc_std_ordmap_ceil(void *h, int64_t key, int32_t *out_err);
+int64_t zc_std_ordmap_floor(void *h, int64_t key, int32_t *out_err);
+uint64_t zc_std_ordmap_range(void *h, int64_t lo, int64_t hi, int64_t *keys, int64_t *values,
+                             int64_t room);
+uint64_t zc_std_ordmap_bytes(void *h);
+void zc_std_ordmap_close(void *h);
 void *zc_std_nvme_open_ring(uint32_t qd, uint32_t slot_bytes, int32_t *out_err);
 bool zc_std_nvme_is_valid(void *h);
 bool zc_std_nvme_is_native_uring(void *h);
@@ -306,21 +333,97 @@ int64_t zc_std_stderr_write(uint8_t *data, int64_t len) {
     return (int64_t)written;
 }
 
-int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap) {
-    if (cap < 0) {
+#ifndef _WIN32
+/* Both stdin calls go through this buffer, so a program may use them in turn. */
+static uint8_t zc_stdin_held[65536];
+static size_t zc_stdin_at, zc_stdin_end;
+static bool zc_stdin_over; /* the end was seen: do not wait on a terminal again */
+
+/* What is held, or else what one read(2) brings. The caller holds the stdin lock. */
+static int64_t zc_stdin_take(uint8_t *buf, size_t cap) {
+    if (zc_stdin_at == zc_stdin_end) {
+        if (zc_stdin_over) {
+            return 0;
+        }
+        /* a large request is read in place, a small one through the buffer */
+        bool direct = cap >= sizeof zc_stdin_held;
+        ssize_t got;
+        do {
+            got = read(STDIN_FILENO, direct ? buf : zc_stdin_held,
+                       direct ? cap : sizeof zc_stdin_held);
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) {
+            return -5; /* -EIO */
+        }
+        if (got == 0) {
+            zc_stdin_over = true;
+            return 0;
+        }
+        if (direct) {
+            return (int64_t)got;
+        }
+        zc_stdin_at = 0;
+        zc_stdin_end = (size_t)got;
+    }
+    size_t n = zc_stdin_end - zc_stdin_at;
+    if (n > cap) {
+        n = cap;
+    }
+    memcpy(buf, zc_stdin_held + zc_stdin_at, n);
+    zc_stdin_at += n;
+    return (int64_t)n;
+}
+#endif
+
+static int64_t zc_stdin_checked(const uint8_t *buf, int64_t cap) {
+    if (cap < 0 || (cap > 0 && buf == NULL)) {
         return -22; /* -EINVAL */
     }
-    if (cap == 0) {
-        return 0;
+    return cap;
+}
+
+/* Fills `buf`, short only at the end of the input. */
+int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap) {
+    if (zc_stdin_checked(buf, cap) <= 0) {
+        return zc_stdin_checked(buf, cap);
     }
-    if (buf == NULL) {
-        return -22;
-    }
+#ifdef _WIN32
     size_t n = fread(buf, 1u, (size_t)cap, stdin);
     if (n == 0u && ferror(stdin)) {
         return -5; /* -EIO */
     }
     return (int64_t)n;
+#else
+    int64_t done = 0;
+    flockfile(stdin);
+    while (done < cap) {
+        int64_t got = zc_stdin_take(buf + done, (size_t)(cap - done));
+        if (got <= 0) {
+            if (done == 0) {
+                done = got;
+            }
+            break;
+        }
+        done += got;
+    }
+    funlockfile(stdin);
+    return done;
+#endif
+}
+
+/* Returns what has arrived without waiting to fill `buf`. Windows waits, as above. */
+int64_t zc_std_stdin_read_some(uint8_t *buf, int64_t cap) {
+#ifdef _WIN32
+    return zc_std_stdin_read(buf, cap);
+#else
+    if (zc_stdin_checked(buf, cap) <= 0) {
+        return zc_stdin_checked(buf, cap);
+    }
+    flockfile(stdin);
+    int64_t got = zc_stdin_take(buf, (size_t)cap);
+    funlockfile(stdin);
+    return got;
+#endif
 }
 
 /* =========================================================================
@@ -2179,6 +2282,80 @@ static void zc_mmap_release_slot(int idx) {
     }
 }
 
+/* The whole of a regular, non-empty file into `dst`: its length, or -errno (-ERANGE when it
+ * does not fit). read() rather than a mapping: for small files the mapping costs more. */
+int64_t zc_std_read_file_into(const uint8_t *path, int64_t path_len, uint8_t *dst, int64_t cap) {
+    char path_buf[1024];
+    int32_t rc = zc_std_copy_cpath(path, path_len, path_buf);
+    if (rc != 0) {
+        return rc;
+    }
+#ifdef _WIN32
+    /* CreateFile refuses a folder with "access denied"; say what the other systems say. */
+    const DWORD attrs = GetFileAttributesA(path_buf);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return -EINVAL;
+    }
+    ZcMappedFile mf;
+    rc = (int32_t)zc_mmap_open_ro(&mf, path_buf);
+    if (rc != 0) {
+        return rc;
+    }
+    int64_t len = (int64_t)mf.len <= cap ? (int64_t)mf.len : -ERANGE;
+    if (len > 0) {
+        memcpy(dst, mf.base, (size_t)len);
+    }
+    (void)zc_mmap_close(&mf);
+    return len;
+#else
+    int fd;
+    do {
+        fd = open(path_buf, O_RDONLY | O_CLOEXEC);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) {
+        return zc_dp_neg_errno(ENOENT);
+    }
+    struct stat st;
+    int64_t got = 0;
+    if (fstat(fd, &st) != 0) {
+        got = zc_dp_neg_errno(EIO);
+    } else if (!S_ISREG(st.st_mode) || st.st_size <= 0) {
+        got = -EINVAL;
+    } else if ((int64_t)st.st_size > cap) {
+        got = -ERANGE;
+    } else {
+        while (got < (int64_t)st.st_size) {
+            ssize_t n = read(fd, dst + got, (size_t)((int64_t)st.st_size - got));
+            if (n < 0 && errno == EINTR) {
+                continue;
+            }
+            if (n < 0) {
+                got = zc_dp_neg_errno(EIO);
+            }
+            if (n <= 0) {
+                break; /* shrunk since fstat: what is there */
+            }
+            got += n;
+        }
+    }
+    (void)close(fd);
+    return got;
+#endif
+}
+
+/* The number that starts at p[at]: its bytes, or 0 if there is none there. */
+int64_t zc_std_scan_f64(const uint8_t *p, int64_t len, int64_t at, double *out) {
+    uint64_t bits = 0u;
+    if (at < 0 || at >= len) {
+        return 0;
+    }
+    const int64_t used = zc_parse_f64(p + at, len - at, &bits);
+    if (used > 0) {
+        memcpy(out, &bits, sizeof bits);
+    }
+    return used;
+}
+
 /* Maps `path` read-only until the process ends, so a view of it never dangles. */
 const uint8_t *zc_std_mmap_static(const uint8_t *path, int64_t path_len, int64_t *out_len, int32_t *out_err) {
     char path_buf[1024];
@@ -2636,6 +2813,269 @@ void zc_std_col_close(void *h) {
     zc_spinlock_unlock(&g_zc_col_lock);
     zc_col_close(&tmp);
 }
+
+/* =========================================================================
+ * std/ordered.zc — ordered set and map of i64 keys (zc_ordered.h)
+ * ========================================================================= */
+
+#ifndef ZC_STD_MAX_ORD_SLOTS
+#define ZC_STD_MAX_ORD_SLOTS 64u
+#endif
+
+typedef struct {
+    uint8_t         in_use;
+    zc_slot_state_t state;
+    ZcOrd           tree;
+} ZcStdOrdSlot;
+
+static ZcStdOrdSlot g_zc_ord_pool[ZC_STD_MAX_ORD_SLOTS];
+static zc_spinlock_t g_zc_ord_lock = ZC_SPINLOCK_INIT;
+
+/* The slot of `handle` if it is a live tree with `cap` keys a leaf, held. */
+static ZcStdOrdSlot *zc_ord_lock_slot(const void *handle, uint32_t cap) {
+    int idx = zc_shim_ptr_to_slot_idx(handle, g_zc_ord_pool, sizeof(g_zc_ord_pool[0]), ZC_STD_MAX_ORD_SLOTS);
+    if (idx < 0 || !zc_slot_state_lock_excl(&g_zc_ord_pool[(unsigned)idx].state)) {
+        return NULL;
+    }
+    ZcStdOrdSlot *s = &g_zc_ord_pool[(unsigned)idx];
+    if (s->tree.cap != cap) {
+        zc_slot_state_unlock_excl(&s->state);
+        return NULL;
+    }
+    return s;
+}
+
+static void *zc_std_ord_open(uint64_t max_keys, bool with_values, int32_t *out_err) {
+    ZcOrd tmp;
+    int rc = zc_ord_open(&tmp, max_keys, with_values);
+    void *handle = NULL;
+    if (rc == ZC_ORD_OK) {
+        zc_spinlock_lock(&g_zc_ord_lock);
+        for (unsigned i = 0u; i < ZC_STD_MAX_ORD_SLOTS; ++i) {
+            if (!g_zc_ord_pool[i].in_use) {
+                g_zc_ord_pool[i].in_use = 1u;
+                g_zc_ord_pool[i].tree = tmp;
+                zc_slot_state_init(&g_zc_ord_pool[i].state, ZC_SLOT_READY_BIT);
+                handle = &g_zc_ord_pool[i];
+                break;
+            }
+        }
+        zc_spinlock_unlock(&g_zc_ord_lock);
+        if (handle == NULL) {
+            zc_ord_close(&tmp);
+            rc = -24; /* -EMFILE */
+        }
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return handle;
+}
+
+static bool zc_std_ord_is_valid(const void *h, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return false;
+    }
+    zc_slot_state_unlock_excl(&s->state);
+    return true;
+}
+
+static uint64_t zc_std_ord_len(const void *h, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = s->tree.len;
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+static uint64_t zc_std_ord_bytes(const void *h, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = zc_ord_bytes(&s->tree);
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+static void zc_std_ord_close(const void *h, uint32_t cap) {
+    ZcOrd tmp;
+    memset(&tmp, 0, sizeof(tmp));
+    zc_spinlock_lock(&g_zc_ord_lock);
+    int idx = zc_shim_ptr_to_slot_idx(h, g_zc_ord_pool, sizeof(g_zc_ord_pool[0]), ZC_STD_MAX_ORD_SLOTS);
+    if (idx >= 0 && g_zc_ord_pool[(unsigned)idx].in_use &&
+        g_zc_ord_pool[(unsigned)idx].tree.cap == cap) {
+        ZcStdOrdSlot *slot = &g_zc_ord_pool[(unsigned)idx];
+        zc_slot_state_close_drain(&slot->state);
+        tmp = slot->tree;
+        memset(&slot->tree, 0, sizeof(slot->tree));
+        slot->in_use = 0u;
+    }
+    zc_spinlock_unlock(&g_zc_ord_lock);
+    zc_ord_close(&tmp);
+}
+
+ZC_ORD_INLINE int32_t zc_std_ord_insert(void *h, int64_t key, int64_t value, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return -9; /* -EBADF */
+    }
+    int rc = zc_ord_insert_cap(&s->tree, key, value, cap);
+    zc_slot_state_unlock_excl(&s->state);
+    return rc;
+}
+
+ZC_ORD_INLINE int32_t zc_std_ord_remove(void *h, int64_t key, uint32_t cap) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return -9;
+    }
+    int rc = zc_ord_remove_cap(&s->tree, key, cap);
+    zc_slot_state_unlock_excl(&s->state);
+    return rc;
+}
+
+/* The key at or above `key`, or at or below it with `down`. */
+ZC_ORD_INLINE int64_t zc_std_ord_near(void *h, int64_t key, bool down, uint32_t cap,
+                                      int32_t *out_err) {
+    int64_t found = 0;
+    int rc = -9;
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s != NULL) {
+        uint32_t leaf = 0u, pos = 0u;
+        bool got = down ? zc_ord_floor_cap(&s->tree, key, cap, &leaf, &pos)
+                        : zc_ord_ceil_cap(&s->tree, key, cap, &leaf, &pos);
+        rc = got ? ZC_ORD_OK : ZC_ORD_ENOENT;
+        if (got) {
+            found = zc_ord_keys(&s->tree, leaf)[pos];
+        }
+        zc_slot_state_unlock_excl(&s->state);
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return found;
+}
+
+ZC_ORD_INLINE uint64_t zc_std_ord_range(void *h, int64_t lo, int64_t hi, int64_t *keys,
+                                        int64_t *values, int64_t room, uint32_t cap) {
+    if (keys == NULL || room <= 0) {
+        return 0u;
+    }
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, cap);
+    if (s == NULL) {
+        return 0u;
+    }
+    uint64_t n = zc_ord_range_cap(&s->tree, lo, hi, cap, keys, values, (uint64_t)room);
+    zc_slot_state_unlock_excl(&s->state);
+    return n;
+}
+
+void *zc_std_ordset_open(uint64_t max_keys, int32_t *out_err) {
+    return zc_std_ord_open(max_keys, false, out_err);
+}
+bool zc_std_ordset_is_valid(void *h) { return zc_std_ord_is_valid(h, ZC_ORD_SET_CAP); }
+int32_t zc_std_ordset_insert(void *h, int64_t key) {
+    return zc_std_ord_insert(h, key, 0, ZC_ORD_SET_CAP);
+}
+int32_t zc_std_ordset_remove(void *h, int64_t key) {
+    return zc_std_ord_remove(h, key, ZC_ORD_SET_CAP);
+}
+bool zc_std_ordset_contains(void *h, int64_t key) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, ZC_ORD_SET_CAP);
+    if (s == NULL) {
+        return false;
+    }
+    uint32_t leaf, pos;
+    bool found = zc_ord_find(&s->tree, key, ZC_ORD_SET_CAP, &leaf, &pos);
+    zc_slot_state_unlock_excl(&s->state);
+    return found;
+}
+uint64_t zc_std_ordset_len(void *h) { return zc_std_ord_len(h, ZC_ORD_SET_CAP); }
+int64_t zc_std_ordset_ceil(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, false, ZC_ORD_SET_CAP, out_err);
+}
+int64_t zc_std_ordset_floor(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, true, ZC_ORD_SET_CAP, out_err);
+}
+uint64_t zc_std_ordset_range(void *h, int64_t lo, int64_t hi, int64_t *out, int64_t room) {
+    return zc_std_ord_range(h, lo, hi, out, NULL, room, ZC_ORD_SET_CAP);
+}
+uint64_t zc_std_ordset_bytes(void *h) { return zc_std_ord_bytes(h, ZC_ORD_SET_CAP); }
+void zc_std_ordset_close(void *h) { zc_std_ord_close(h, ZC_ORD_SET_CAP); }
+
+void *zc_std_ordmap_open(uint64_t max_keys, int32_t *out_err) {
+    return zc_std_ord_open(max_keys, true, out_err);
+}
+bool zc_std_ordmap_is_valid(void *h) { return zc_std_ord_is_valid(h, ZC_ORD_MAP_CAP); }
+int32_t zc_std_ordmap_insert(void *h, int64_t key, int64_t value) {
+    return zc_std_ord_insert(h, key, value, ZC_ORD_MAP_CAP);
+}
+int32_t zc_std_ordmap_remove(void *h, int64_t key) {
+    return zc_std_ord_remove(h, key, ZC_ORD_MAP_CAP);
+}
+/* One search when the key is there. `*out_sum` is the new value. */
+int32_t zc_std_ordmap_add(void *h, int64_t key, int64_t delta, int64_t *out_sum) {
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, ZC_ORD_MAP_CAP);
+    if (s == NULL) {
+        return -9;
+    }
+    uint32_t leaf, pos;
+    int rc = ZC_ORD_OK;
+    int64_t sum = delta;
+    if (zc_ord_find(&s->tree, key, ZC_ORD_MAP_CAP, &leaf, &pos)) {
+        int64_t *value = &zc_ord_vals(&s->tree, leaf)[pos];
+        if ((delta > 0 && *value > INT64_MAX - delta) ||
+            (delta < 0 && *value < INT64_MIN - delta)) {
+            rc = -75; /* -EOVERFLOW */
+        } else {
+            *value += delta;
+            sum = *value;
+        }
+    } else {
+        int added = zc_ord_insert_cap(&s->tree, key, delta, ZC_ORD_MAP_CAP);
+        rc = added < 0 ? added : ZC_ORD_OK;
+    }
+    zc_slot_state_unlock_excl(&s->state);
+    if (rc == ZC_ORD_OK && out_sum != NULL) {
+        *out_sum = sum;
+    }
+    return rc;
+}
+int64_t zc_std_ordmap_get(void *h, int64_t key, int32_t *out_err) {
+    int64_t value = 0;
+    int rc = -9;
+    ZcStdOrdSlot *s = zc_ord_lock_slot(h, ZC_ORD_MAP_CAP);
+    if (s != NULL) {
+        uint32_t leaf, pos;
+        bool found = zc_ord_find(&s->tree, key, ZC_ORD_MAP_CAP, &leaf, &pos);
+        rc = found ? ZC_ORD_OK : ZC_ORD_ENOENT;
+        if (found) {
+            value = zc_ord_vals(&s->tree, leaf)[pos];
+        }
+        zc_slot_state_unlock_excl(&s->state);
+    }
+    if (out_err != NULL) {
+        *out_err = rc;
+    }
+    return value;
+}
+uint64_t zc_std_ordmap_len(void *h) { return zc_std_ord_len(h, ZC_ORD_MAP_CAP); }
+int64_t zc_std_ordmap_ceil(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, false, ZC_ORD_MAP_CAP, out_err);
+}
+int64_t zc_std_ordmap_floor(void *h, int64_t key, int32_t *out_err) {
+    return zc_std_ord_near(h, key, true, ZC_ORD_MAP_CAP, out_err);
+}
+uint64_t zc_std_ordmap_range(void *h, int64_t lo, int64_t hi, int64_t *keys, int64_t *values,
+                             int64_t room) {
+    return zc_std_ord_range(h, lo, hi, keys, values, room, ZC_ORD_MAP_CAP);
+}
+uint64_t zc_std_ordmap_bytes(void *h) { return zc_std_ord_bytes(h, ZC_ORD_MAP_CAP); }
+void zc_std_ordmap_close(void *h) { zc_std_ord_close(h, ZC_ORD_MAP_CAP); }
 
 /* =========================================================================
  * std/vmem.zc — MMU 64-bit Virtual-Reservation Memory & Pointerless Pools

@@ -55,7 +55,23 @@ fn main() -> i64 {{
         print(f"  [OK] n={n:4d}: int={outputs_i[0]} float_scaled={outputs_f[0]} (1T==2T==4T==8T)")
 
 
+def test_unsigned_index_with_no_subscript() -> None:
+    """gcc rejected the chunk bounds nothing read."""
+    out = _run_par_reduce_program("""
+import "std/io"
+
+fn main() -> i64 {
+    t := par reduce(+) i in 0..1000u64 { i }
+    print_i64("t", i64(t))
+    0
+}
+""")
+    assert out.split()[-1] == "499500", out
+
+
 if __name__ == "__main__":
     test_par_reduce_int_and_float_across_threads_and_boundaries()
     print("PASS test_par_reduce_int_and_float_across_threads_and_boundaries")
-    print("ALL 1/1 PASSED")
+    test_unsigned_index_with_no_subscript()
+    print("PASS test_unsigned_index_with_no_subscript")
+    print("ALL 2/2 PASSED")

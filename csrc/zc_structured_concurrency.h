@@ -560,6 +560,9 @@ typedef struct {
 } ZcFjPool;
 
 static inline void *zc_fj_worker_main(void *arg) {
+#ifdef ZC_STACK_GUARD_THREAD
+    ZC_STACK_GUARD_THREAD();
+#endif
     ZcFjWorkerSlot *slot = (ZcFjWorkerSlot *)arg;
     uint32_t spins = 0u;
     for (;;) {

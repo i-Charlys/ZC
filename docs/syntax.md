@@ -72,7 +72,7 @@ See [docs/README.md](README.md) for the full documentation index and common gotc
 Operated on directly with `+`, `-`, `*`, `&`, `|`, `^` and automatic scalar broadcast (`2.0f32 * x + 1.0f32`), or via `u8x16_*` / `f32x4_*` / `f32x8_*` intrinsics (compiles cleanly across x86-64 AVX2/SSE and ARM64 NEON, with portable scalar fallback via `--simd scalar`).
 For general `N`-lane permutation and bank-conflict-free / cache / crypto / DSP index mixing (using plain UFCS `(...)` — no extra bracket syntax): `v.swizzle(3, 1, 2, 0)` (compile-time checked lane indices `0..N`) and `idx.swizzle_xor(B, M, S)` (bijective XOR permutation `idx ^ (((idx >> M) & ((1 << B) - 1)) << S)`).
 
-Bytes are searched a vector at a time with `u8x32_eq(a, b)` (a lane is `0xFF` where equal) and `u8x32_movemask(v)` (one bit per lane), likewise for `u8x16`; `u64_trailing_zeros(x)` (64 for 0) gives the first set bit and `u64_mul_hi(a, b)` the high half of the 128-bit product. `std/bytes` packages them: `bytes_find`, `bytes_mismatch`, and `bytes_map(path)`, a whole file as a slice that `par for` can read.
+Bytes are searched a vector at a time with `u8x32_eq(a, b)` (a lane is `0xFF` where equal) and `u8x32_movemask(v)` (one bit per lane), likewise for `u8x16`; `u64_trailing_zeros(x)` (64 for 0) gives the first set bit and `u64_mul_hi(a, b)` the high half of the 128-bit product. `std/bytes` packages them: `bytes_find` (one byte), `bytes_search` (a byte string), `bytes_mismatch`, and `bytes_map(path)`, a whole file as a slice that `par for` can read.
 
 Inside `raw { ... }`, `xs: T[] := raw { raw_slice(p, n) }` views `n` elements at `p` (`*u8` or `*T`) as a slice; the caller vouches for their lifetime and alignment.
 
@@ -434,6 +434,8 @@ Inside `raw { ... }`, `raw_slice(ptr, len)` makes a slice over memory the progra
 
 `std/span` (Linux) holds lists on reserved virtual memory: `span_new(room)`, `span_file(path, extra)`, and `span_computed(len, rule, src)`, where a named `#[caps()] fn rule(out: u8[], at: u64, src: const u8[])` fills a block the first time it is read. Appending never moves a list.
 
+`std/flow` (Linux) reads a file, or the files of a folder in name order, with several requests in flight: `flow_open(path)`, `flow_read(f, buf)` (the next whole lines, 0 at the end), `flow_close(f)`. The bytes come in the order one `read()` pass gives them, so any loop is allowed; 32 requests for a folder, doubled up to 128 while that brings more bytes, and fewer for one file; halved if the bytes then come much slower. A read that fails, or a file changed or shortened while being read, is an error. A `flow_read` loop that only adds up is moved into the reading threads by the compiler, without a change to the program (`zclang/flow_loops.py`): `for … in 0..1000000 { n := flow_read(f, buf)?; if n == 0i64 => stop; total += g(buf[0..n]) }`. The body may loop and call functions; it must only add (`x += e` or `x = x +% e`) into `u64` locals of the function, read nothing else from outside the loop, use `buf` only as `buf[i]` or `buf[a..b]` and nowhere after, not leave the loop, reach no `table`, and be what a `#[caps()] fn` may do. Each reader then runs it on the lines it has just read, so the text is cut between lines at other places, which `flow_read` never promised. Otherwise the loop runs as written and warning `W5002` says which of these it broke. `flow_open_any(path)` is for a result that does not depend on which file comes first: it hands out a folder's files, whole, by inode number, which is often close to the order the disk holds them.
+
 ### 7.1 `assert` & Seeded Tests
 
 ```zc
@@ -495,7 +497,7 @@ fn sum_to(n: i64) -> i64
   - a condition that assigns a variable (`while (v := ch.try_recv())`) is accepted to drain a stream, with warning `W5001`; `#[may_not_end]` above the loop says this is intended;
   - `decreases(e)`: proved, or else checked at each iteration (`loop decreases failed`);
   - `decreases(_)`: no measure. Allowed when the loop changes only integer and `bool` variables, makes no call and has no inner `while`; it traps (`loop repeats a state`) exactly when it would never end, with no bound on how long that takes to notice. Memory the loop reads must not be written by another thread.
-- A function may call itself on an index it reads from a slice (a tree or a list stored by index) with no depth parameter, when it changes nothing but its own integers and booleans, passes every other argument unchanged, reads `S[p]` before each self-call and has no `#[memo]`. It then ends only if it never comes back to an index it is visiting, so it is at most `S.len` calls deep or stops there (`recursion comes back to an index it is visiting`). As with any linear recursion, a very deep one can exhaust the stack, and it is refused under a stack or RAM budget.
+- A function may call itself on an index it reads from a slice (a tree or a list stored by index) with no depth parameter, when it changes nothing but its own integers and booleans, passes every other argument unchanged, reads `S[p]` before each self-call and has no `#[memo]`. It then ends only if it never comes back to an index it is visiting, so it is at most `S.len` calls deep or stops there (`recursion comes back to an index it is visiting`). A function that also writes into a slice it was given, or into a `&` out argument, is accepted the same way when every self-call passes an index read from a slice, passes its other arguments unchanged or read from a slice, and stores back what a self-call returned (`S[t].left = insert(S, S[t].left, n)`). A `while` whose condition names a variable that every turn reloads from one slice (`t = S[t].next`) is accepted too, and stops after `S.len` turns (`a loop followed more stored indices than the slice holds`). A very deep recursion stops with `recursion too deep for the stack` (hosted Linux), and it is refused under a stack or RAM budget.
 - The solver knows integer constants, the range of a `for` variable whose bounds do not change in the body, what a callee's `ensures` says about its result, and unsigned `%`, `&`, `>>`, `/` by a constant and `min`. Constant bounds from `ensures` also remove array bounds checks at the caller.
 - **`ghost` statements (0 B runtime cost):** `ghost x := ...` and `ghost { ... }` are type-checked normally but completely erased from emitted C11 code.
 
@@ -729,8 +731,13 @@ widens by itself. Nothing changes in the program, only its memory and speed.
   arrays, because walking rows through blocks was measured up to 2.8 times slower.
 * Overflow is still checked: once for 512 rows when the block's range allows it,
   else row by row, so the program stops on the same row.
-* One case is still slower: a filtered sum over values spread beyond 2^32 inside a
-  block (8% to 30% in our measurements).
+* The same sums over plain columns are checked once for 1024 rows, and the C compiler
+  vectorizes them; blocks of 8 bytes a row are summed that way too.
+* On plain `i32` columns, `e.x += t` and `e.x -= t` (`t` a constant, a local or a column
+  the loop does not write, perhaps under an `if`) also go 1024 rows at a time: a chunk that
+  overflows is put back and run row by row, so it stops where it did.
+* One case is still slower in blocks than on a plain array: a filtered sum over values
+  spread beyond 2^32 (about 25% in our measurements).
 * `--dump-columns` says what was chosen and why. `--no-block-columns` turns it off, as
   do `--tiny`, `--ram-budget`, `--target`, CompCert and Windows. `zc build` keeps plain
   arrays for now.

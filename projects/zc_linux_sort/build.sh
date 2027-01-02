@@ -36,7 +36,7 @@ for file in "$@"; do
 		echo "#include \"$(basename "$file").orig\""
 		echo '#else'
 		echo '#include <linux/export.h>'
-		! grep -q '^NOKPROBE_SYMBOL' "$linux/$file.orig" || echo '#include <linux/kprobes.h>'
+		! grep -q '^NOKPROBE_SYMBOL' "$linux/$file.orig" || echo '#include <asm-generic/kprobes.h>'  # the macro alone: no prototypes
 		# ZC has one 64-bit type where C has "long" and "long long", so the
 		# headers cannot be included over the definitions: same ABI, other name.
 		# A file that only re-exports other files' symbols does need them.

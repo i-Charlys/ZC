@@ -1,0 +1,45 @@
+// The computation of the benchmark in ZC: over complete lines, add up every
+// "v": number and count the lines. out[0] gets the sum, out[1] the lines.
+import "std/succinct"
+
+fn number(s: const u8[], from: i64) -> u64 {
+    x := 0u64
+    for k in from..len(s) {
+        c := s[k]
+        if c < '0' or c > '9' => return x
+        x = x *% 10u64 +% u64(c - '0')
+    }
+    x
+}
+
+pub fn zc_kernel(s: const u8[], out: u64[]) {
+    n := i64(len(s))
+    quote := u8x32_splat('"')
+    vee := u8x32_splat('v')
+    newline := u8x32_splat('\n')
+    sum := 0u64
+    lines := 0u64
+    chunks := if n >= 34 { (n - 34) / 32 + 1 } else { 0 }
+    for b in 0..chunks {
+        i := b * 32
+        here := u8x32_load(s, i)
+        hit := u8x32_movemask(u8x32_eq(here, quote)) &
+        u8x32_movemask(u8x32_eq(u8x32_load(s, i + 1), vee)) &
+        u8x32_movemask(u8x32_eq(u8x32_load(s, i + 2), quote))
+        for _k in 0..32 {
+            if hit == 0u32 => stop
+            at := i + i64(u64_trailing_zeros(u64(hit)))
+            if at + 3 < n and s[at + 3] == ':' => sum = sum +% number(s, at + 4)
+            hit = hit & (hit -% 1u32)
+        }
+        lines += popcount64(u64(u8x32_movemask(u8x32_eq(here, newline))))
+    }
+    for i in chunks * 32..n {
+        if s[i] == '\n' => lines += 1u64
+        if i + 3 < n and s[i] == '"' and s[i + 1] == 'v' and s[i + 2] == '"' and s[i + 3] == ':' {
+            sum = sum +% number(s, i + 4)
+        }
+    }
+    out[0u64] = out[0u64] +% sum
+    out[1u64] = out[1u64] +% lines
+}

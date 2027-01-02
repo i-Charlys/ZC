@@ -904,18 +904,29 @@ int main(void)
 }
 """
 
-ELSE_IF_EFFECT_C = r"""
-int comma(int a) { int n = 0; if (a == 0) n = 1; else if ((n++, a > 2)) n += 5; return 10 * a + n; }
-int post(int a) { int n = 0; if (a == 0) n = 1; else if (n++ == a) n += 5; else if (n++ > 0) n += 100; return 10 * a + n; }
+SHORT_CIRCUIT_C = r"""
+static int bump(int *n, int v) { (*n)++; return v; }
+int both(int a, int b) { int n = 0; int r = a && (n = n + b) > 0; return 100 * r + n; }
+int either_(int a, int b) { int n = 0; if (a || n++ == b) n += 10; return n; }
+int chain(int a) { int i = 0, n = 0; while (i < 10 && (n += ++i) < a) ; return 1000 * i + n; }
+int elif_(int a) { int n = 0; if (a == 0) n = 1; else if (a > 1 && n++ == 0) n += 5; else n = 9; return n; }
+int pick(int a) { int i = 3, j = 7; int r = a ? i++ : j--; return 100 * r + 10 * i + j; }
+const char *either_end(const char *p, const char *q, int n) { return n ? p++ : ++q; }
+int statement(int a) { int n = 0; a > 2 && n++; a > 4 || (n += 10); a ? n++ : (n += 100); return n; }
+int calls(int a, int b) { int n = 0; int r = bump(&n, a) && bump(&n, b) && bump(&n, 1); return 10 * r + n; }
 """
 
-ELSE_IF_EFFECT_MAIN_C = r"""
+SHORT_CIRCUIT_MAIN_C = r"""
 #include <stdio.h>
-int comma(int), post(int);
+int both(int, int), either_(int, int), chain(int), elif_(int), pick(int), statement(int), calls(int, int);
+const char *either_end(const char *, const char *, int);
 int main(void)
 {
-	for (int a = 0; a < 5; a++)
-		printf("%d %d\n", comma(a), post(a));
+	static const char s[] = "abcdefgh";
+	for (int a = 0; a < 8; a++)
+		for (int b = 0; b < 3; b++)
+			printf("%d %d %d %d %d %d %d %c\n", both(a, b), either_(a, b), chain(a * 9), elif_(a),
+			       pick(a), statement(a), calls(a, b), *either_end(s + a % 4, s + 4, b));
 	return 0;
 }
 """
@@ -932,6 +943,44 @@ int main(void)
 {
 	for (int a = 0; a < 5; a++)
 		printf("%d %d\n", comma(a), post(a));
+	return 0;
+}
+"""
+
+COMPOUND_C = r"""
+struct inner { int x; int y; };
+struct box { int kind; struct inner in; unsigned long count; const char *name; union { int as_int; unsigned int as_uint; }; };
+struct pair { int a; int b; };
+static int next(int *n) { return ++*n; }
+void reset(struct box *b, int k) { *b = (struct box){ .kind = k, .in.y = k + 1, .count = 3, .name = "box", .as_uint = 7u }; }
+void braces(struct box *b) { struct box t = { 1, { 2 }, 0 }; *b = (struct box){ .in = { .x = t.in.x, .y = t.kind }, .kind = t.count }; }
+void swap(struct pair *p) { *p = (struct pair){ .a = p->b, .b = p->a }; }
+struct pair make(int a) { return (struct pair){ a, a * a }; }
+int pick(int a) { int n = 0; struct pair p = a ? (struct pair){ .a = next(&n) } : (struct pair){ .b = next(&n) + 5 }; return 100 * p.a + 10 * p.b + n; }
+void zero(struct box *b) { *b = (struct box){ 0 }; b->in = (struct inner){ }; }
+"""
+
+COMPOUND_MAIN_C = r"""
+#include <stdio.h>
+struct inner { int x; int y; };
+struct box { int kind; struct inner in; unsigned long count; const char *name; union { int as_int; unsigned int as_uint; }; };
+struct pair { int a; int b; };
+void reset(struct box *, int), braces(struct box *), swap(struct pair *), zero(struct box *);
+struct pair make(int);
+int pick(int);
+static void show(const struct box *b)
+{
+	printf("%d %d %d %lu %s %d\n", b->kind, b->in.x, b->in.y, b->count, b->name ? b->name : "-", b->as_int);
+}
+int main(void)
+{
+	struct box b = { 9, { 9, 9 }, 9, "x", { 9 } };
+	struct pair p = { 3, 4 };
+	reset(&b, 5); show(&b);
+	braces(&b); show(&b);
+	zero(&b); show(&b);
+	swap(&p);
+	printf("%d %d %d %d %d %d\n", p.a, p.b, make(6).a, make(6).b, pick(1), pick(0));
 	return 0;
 }
 """
@@ -1455,12 +1504,19 @@ class TestNative64Zc(unittest.TestCase):
         self.assertIn("fn record(a0: const *i8, ...) -> i32", zc)
 
     @unittest.skipUnless(CC, "no C compiler")
-    def test_else_if_condition_runs_its_side_effect_once(self) -> None:
-        self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+    def test_side_effects_under_short_circuit_happen_only_when_reached(self) -> None:
+        self._same_output(SHORT_CIRCUIT_C, SHORT_CIRCUIT_C, SHORT_CIRCUIT_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_condition_runs_its_side_effect_once(self) -> None:
         self._same_output(ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_C, ELSE_IF_EFFECT_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_struct_compound_literals(self) -> None:
+        self._same_output(COMPOUND_C, COMPOUND_C, COMPOUND_MAIN_C)
+        refused = "struct s { union { int a; float f; }; int c; }; void f(struct s *p, int v) { *p = (struct s){ v, 2 }; }"
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(refused), source=refused)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_value_of_an_assignment_moves_its_pointer_once(self) -> None:

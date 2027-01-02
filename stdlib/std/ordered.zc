@@ -1,0 +1,209 @@
+// std/ordered.zc — ordered set and ordered map of i64 keys.
+//
+// A B+tree whose nodes are eight cache lines: insert, remove and search in
+// O(log n), keys read in order or by interval. It holds up to `max_keys` keys;
+// only address space is taken at first, then the nodes it uses.
+// Figures: benchmarks/ensemble_ordonne/LISEZMOI.md.
+//
+// To walk an interval, read it in pieces: `ordset_range(s, lo, hi, out)` fills
+// `out` with the first keys of [lo, hi]; start the next piece one above the
+// last key read. Every call takes the tree's lock, so read large pieces.
+
+pub opaque OrdSet
+pub opaque OrdMap
+
+extern "C" {
+    fn zc_std_ordset_open(max_keys: u64, out_err: *i32) -> OrdSet
+    fn zc_std_ordset_is_valid(s: OrdSet) -> bool
+    fn zc_std_ordset_insert(s: OrdSet, key: i64) -> i32
+    fn zc_std_ordset_remove(s: OrdSet, key: i64) -> i32
+    fn zc_std_ordset_contains(s: OrdSet, key: i64) -> bool
+    fn zc_std_ordset_len(s: OrdSet) -> u64
+    fn zc_std_ordset_ceil(s: OrdSet, key: i64, out_err: *i32) -> i64
+    fn zc_std_ordset_floor(s: OrdSet, key: i64, out_err: *i32) -> i64
+    fn zc_std_ordset_range(s: OrdSet, lo: i64, hi: i64, out: *i64, room: i64) -> u64
+    fn zc_std_ordset_bytes(s: OrdSet) -> u64
+    fn zc_std_ordset_close(s: OrdSet)
+
+    fn zc_std_ordmap_open(max_keys: u64, out_err: *i32) -> OrdMap
+    fn zc_std_ordmap_is_valid(m: OrdMap) -> bool
+    fn zc_std_ordmap_insert(m: OrdMap, key: i64, value: i64) -> i32
+    fn zc_std_ordmap_remove(m: OrdMap, key: i64) -> i32
+    fn zc_std_ordmap_add(m: OrdMap, key: i64, delta: i64, out_sum: *i64) -> i32
+    fn zc_std_ordmap_get(m: OrdMap, key: i64, out_err: *i32) -> i64
+    fn zc_std_ordmap_len(m: OrdMap) -> u64
+    fn zc_std_ordmap_ceil(m: OrdMap, key: i64, out_err: *i32) -> i64
+    fn zc_std_ordmap_floor(m: OrdMap, key: i64, out_err: *i32) -> i64
+    fn zc_std_ordmap_range(
+        m: OrdMap,
+        lo: i64,
+        hi: i64,
+        keys: *i64,
+        values: *i64,
+        room: i64,
+    ) -> u64
+    fn zc_std_ordmap_bytes(m: OrdMap) -> u64
+    fn zc_std_ordmap_close(m: OrdMap)
+}
+
+/// An empty set that can hold `max_keys` keys.
+pub fn ordset_open(max_keys: u64) -> OrdSet ! i32 {
+    err_buf := [0i32; 1]
+    s := zc_std_ordset_open(max_keys, as_ptr(err_buf))
+    if zc_std_ordset_is_valid(s) {
+        Ok(s)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+/// True when the key was not there. Fails when the set is full.
+pub fn ordset_insert(s: OrdSet, key: i64) -> bool ! i32 {
+    rc := zc_std_ordset_insert(s, key)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc == 1i32)
+    }
+}
+
+/// True when the key was there.
+pub fn ordset_remove(s: OrdSet, key: i64) -> bool {
+    zc_std_ordset_remove(s, key) == 1i32
+}
+
+pub fn ordset_contains(s: OrdSet, key: i64) -> bool {
+    zc_std_ordset_contains(s, key)
+}
+
+pub fn ordset_len(s: OrdSet) -> u64 {
+    zc_std_ordset_len(s)
+}
+
+/// The least key at or above `key`, if there is one.
+pub fn ordset_ceil(s: OrdSet, key: i64) -> ?i64 {
+    err_buf := [0i32; 1]
+    k := zc_std_ordset_ceil(s, key, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        none
+    } else {
+        Some(k)
+    }
+}
+
+/// The greatest key at or below `key`, if there is one.
+pub fn ordset_floor(s: OrdSet, key: i64) -> ?i64 {
+    err_buf := [0i32; 1]
+    k := zc_std_ordset_floor(s, key, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        none
+    } else {
+        Some(k)
+    }
+}
+
+/// The keys of [lo, hi] in order, as many as `out` holds. Returns how many.
+pub fn ordset_range(s: OrdSet, lo: i64, hi: i64, out: i64[]) -> u64 {
+    zc_std_ordset_range(s, lo, hi, as_ptr(out), out.len)
+}
+
+/// Bytes of the nodes the set uses.
+pub fn ordset_bytes(s: OrdSet) -> u64 {
+    zc_std_ordset_bytes(s)
+}
+
+pub fn ordset_close(s: OrdSet) {
+    zc_std_ordset_close(s)
+}
+
+/// An empty map that can hold `max_keys` keys.
+pub fn ordmap_open(max_keys: u64) -> OrdMap ! i32 {
+    err_buf := [0i32; 1]
+    m := zc_std_ordmap_open(max_keys, as_ptr(err_buf))
+    if zc_std_ordmap_is_valid(m) {
+        Ok(m)
+    } else {
+        Err(err_buf[0])
+    }
+}
+
+/// Sets the value of `key`. True when the key was not there.
+pub fn ordmap_insert(m: OrdMap, key: i64, value: i64) -> bool ! i32 {
+    rc := zc_std_ordmap_insert(m, key, value)
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(rc == 1i32)
+    }
+}
+
+/// Adds `delta` to the value of `key`, which starts at zero, and returns the new
+/// value. It searches once: prefer it to `ordmap_get` then `ordmap_insert`.
+/// An overflow is an error and leaves the value as it was.
+pub fn ordmap_add(m: OrdMap, key: i64, delta: i64) -> i64 ! i32 {
+    sum := [0i64; 1]
+    rc := zc_std_ordmap_add(m, key, delta, as_ptr(sum))
+    if rc < 0i32 {
+        Err(rc)
+    } else {
+        Ok(sum[0])
+    }
+}
+
+/// True when the key was there.
+pub fn ordmap_remove(m: OrdMap, key: i64) -> bool {
+    zc_std_ordmap_remove(m, key) == 1i32
+}
+
+/// The value of `key`, if it is there.
+pub fn ordmap_get(m: OrdMap, key: i64) -> ?i64 {
+    err_buf := [0i32; 1]
+    v := zc_std_ordmap_get(m, key, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        none
+    } else {
+        Some(v)
+    }
+}
+
+pub fn ordmap_len(m: OrdMap) -> u64 {
+    zc_std_ordmap_len(m)
+}
+
+/// The least key at or above `key`, if there is one.
+pub fn ordmap_ceil(m: OrdMap, key: i64) -> ?i64 {
+    err_buf := [0i32; 1]
+    k := zc_std_ordmap_ceil(m, key, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        none
+    } else {
+        Some(k)
+    }
+}
+
+/// The greatest key at or below `key`, if there is one.
+pub fn ordmap_floor(m: OrdMap, key: i64) -> ?i64 {
+    err_buf := [0i32; 1]
+    k := zc_std_ordmap_floor(m, key, as_ptr(err_buf))
+    if err_buf[0] != 0i32 {
+        none
+    } else {
+        Some(k)
+    }
+}
+
+/// The pairs of [lo, hi] in key order, as many as both slices hold.
+/// Returns how many.
+pub fn ordmap_range(m: OrdMap, lo: i64, hi: i64, keys: i64[], values: i64[]) -> u64 {
+    room := keys.len < values.len ? keys.len : values.len
+    zc_std_ordmap_range(m, lo, hi, as_ptr(keys), as_ptr(values), room)
+}
+
+/// Bytes of the nodes the map uses.
+pub fn ordmap_bytes(m: OrdMap) -> u64 {
+    zc_std_ordmap_bytes(m)
+}
+
+pub fn ordmap_close(m: OrdMap) {
+    zc_std_ordmap_close(m)
+}

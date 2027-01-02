@@ -1,0 +1,42 @@
+// est_main on "data.json": time to a 1 % margin, then to the full count, then how often
+// the margin held over 200 other draws.
+import "estimate.zc"
+import "std/span"
+import "std/io"
+import "std/time"
+
+fn run() -> u32 ! i32 {
+    f := span_file("data.json", 0u64)?
+    s := span_bytes(f)
+    out := [0u64; 1]
+    start := now_ns()
+    a := estimate(s, 100u64, 200u64, 1u64, false, out)
+    print_i64(c"estimate", i64(a.count))
+    print_i64(c"margin", i64(a.margin))
+    print_i64(c"pieces", i64(a.pieces))
+    print_i64(c"of", i64(a.of))
+    print_i64(c"us_margin", i64((now_ns() - start) / 1000u64))
+    _ := estimate(s, 100u64, 200u64, 1u64, true, out)
+    print_i64(c"full", i64(out[0]))
+    print_i64(c"us_full", i64((now_ns() - start) / 1000u64))
+    held := 0u64
+    worst := 0u64
+    for seed in 0u64..200u64 {
+        e := estimate(s, 100u64, 200u64, seed * 7919u64 + 3u64, false, out)
+        off := if e.count > out[0] { e.count - out[0] } else { out[0] - e.count }
+        if off <= e.margin => held += 1u64
+        if out[0] > 0u64 => worst = max(worst, off * 1000u64 / out[0])
+    }
+    print_i64(c"held", i64(held))
+    print_i64(c"worst_permille", i64(worst))
+    span_close(f)
+    Ok(0u32)
+}
+
+#[caps(fs, ffi, time, stdout)]
+fn main() -> i32 {
+    match run() {
+        Ok(_) => 0,
+        Err(e) => e,
+    }
+}

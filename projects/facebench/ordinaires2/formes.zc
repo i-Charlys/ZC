@@ -1,0 +1,134 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+enum Kind {
+    Circle(f64),
+    Rect(f64, f64),
+    Triangle(f64),
+    Rocket(f64),
+}
+
+struct Shape {
+    x: f64
+    y: f64
+    vx: f64
+    vy: f64
+    kind: Kind
+}
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn coord(rng: &u64) -> f64 { f64(i64(next(&rng) % 1000000u64)) / 1000.0 }
+
+fn step(s: Shape) -> Shape {
+    x := s.x
+    y := s.y
+    vx := s.vx
+    vy := s.vy
+    kind := s.kind
+    switch s.kind {
+        Kind.Circle(radius) => {
+            x += vx
+            y += vy
+            if x < radius || x > 1000.0 - radius { vx = -vx }
+            if y < radius || y > 1000.0 - radius { vy = -vy }
+        }
+        Kind.Rect(w, h) => {
+            x += vx
+            y += vy
+            if x < 0.0 || x + w > 1000.0 { vx = -vx }
+            if y < 0.0 || y + h > 1000.0 { vy = -vy }
+        }
+        Kind.Triangle(_) => {
+            vy -= 0.25
+            x += vx
+            y += vy
+            if x < 0.0 || x > 1000.0 { vx = -vx }
+            if y < 0.0 {
+                y = -y
+                vy = -vy
+            }
+        }
+        Kind.Rocket(fuel) => {
+            left := fuel
+            if left > 0.0 {
+                vy += 0.5
+                left -= 1.0
+            } else {
+                vy -= 0.25
+            }
+            x += vx
+            y += vy
+            if x < 0.0 || x > 1000.0 { vx = -vx }
+            if y < 0.0 {
+                y = 0.0
+                vy = 0.0
+                left = 20.0
+            }
+            kind = Kind.Rocket(left)
+        }
+    }
+    Shape { x: x, y: y, vx: vx, vy: vy, kind: kind }
+}
+
+fn area(s: Shape) -> f64 {
+    switch s.kind {
+        Kind.Circle(radius) => 3.0 * radius * radius,
+        Kind.Rect(w, h) => w * h,
+        Kind.Triangle(side) => 0.5 * side * side,
+        Kind.Rocket(_) => 2.0,
+    }
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, steps: i64) -> i32 ! i32 {
+    p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Shape)), 64u64)?
+    all: Shape[] := raw { raw_slice(p, n) }
+    // a loop that builds an enum value needs a constant bound (E5001)
+    for i in 0..min(all.len, 2000000) {
+        tag := next(&rng) % 4u64
+        x := coord(&rng)
+        y := coord(&rng)
+        vx := f64(i64(next(&rng) % 17u64)) - 8.0
+        vy := f64(i64(next(&rng) % 17u64)) - 8.0
+        kind := if tag == 0u64 {
+            Kind.Circle(f64(i64(1u64 + next(&rng) % 10u64)))
+        } else if tag == 1u64 {
+            w := f64(i64(1u64 + next(&rng) % 20u64))
+            h := f64(i64(1u64 + next(&rng) % 20u64))
+            Kind.Rect(w, h)
+        } else if tag == 2u64 {
+            Kind.Triangle(f64(i64(1u64 + next(&rng) % 20u64)))
+        } else {
+            Kind.Rocket(f64(i64(next(&rng) % 40u64)))
+        }
+        all[i] = Shape { x: x, y: y, vx: vx, vy: vy, kind: kind }
+    }
+    t := now_ns()
+    for k in 0..20000 {
+        if k >= steps { stop }
+        for i in 0..min(all.len, 2000000) { all[i] = step(all[i]) }
+    }
+    sum := 0.0
+    for i in 0..all.len { sum += all[i].x + all[i].y + area(all[i]) }
+    report(name, msname, t, i64(sum))
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 28u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"formes_petit", c"formes_petit_ms", 1000, 20000)?
+    _b := one(arena, &rng, c"formes_grand", c"formes_grand_ms", 2000000, 10)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

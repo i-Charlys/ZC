@@ -1,0 +1,67 @@
+// std/flow.zc — a file or a folder read with several requests in flight (Linux).
+//
+//   f := flow_open(path)?        a file, or the files of a folder, in name order
+//   f := flow_open_any(path)?    the files of a folder, whole, by inode number, often the order
+//                                the disk holds them: only for a result that does not depend
+//                                on which comes first
+//   n := flow_read(f, buf)?      the next whole lines, as many as `buf` holds; 0 at the end
+//   flow_requests(f)             requests in flight now (set by what is read: 32 for a folder, fewer for one file)
+//   flow_close(f)
+//
+// A `flow_read` loop that only adds up is run by the reading threads (see docs/syntax.md).
+//
+// The bytes come in the order a single read() pass gives them, so a loop need not prove
+// anything; in a folder a file that does not end with a newline gets one. A read that
+// fails, or a file that is no longer the one opened, is an error (`FLOW_CHANGED`,
+// `FLOW_SHORTER`, or -errno), and the flow stays in error. A line holds up to 1 MiB.
+
+csource "zc_flow.c"
+
+pub const FLOW_CHANGED: i32 := -116i32 // -ESTALE: modified or replaced while read
+pub const FLOW_SHORTER: i32 := -61i32 // -ENODATA: shorter than when opened
+
+pub opaque Flow
+
+extern "C" {
+    fn zc_flow_open(path: cstr, any_order: bool, out_err: *i32) -> Flow
+    // `flow_sum`, which the compiler writes for such a loop, calls zc_flow_sum.
+    fn zc_flow_ok(f: Flow) -> bool
+    fn zc_flow_read(f: Flow, out: *u8, room: u64) -> i64
+    fn zc_flow_requests(f: Flow) -> u32
+    fn zc_flow_close(f: Flow)
+}
+
+fn open_as(path: cstr, any_order: bool) -> Flow ! i32 {
+    err := [0i32; 1]
+    f := zc_flow_open(path, any_order, as_ptr(err))
+    if zc_flow_ok(f) {
+        Ok(f)
+    } else {
+        Err(err[0])
+    }
+}
+
+pub fn flow_open(path: cstr) -> Flow ! i32 {
+    open_as(path, false)
+}
+
+pub fn flow_open_any(path: cstr) -> Flow ! i32 {
+    open_as(path, true)
+}
+
+pub fn flow_read(f: Flow, buf: u8[]) -> i64 ! i32 {
+    n := zc_flow_read(f, as_mut_bytes_ptr(buf), u64(len(buf)))
+    if n < 0i64 {
+        Err(i32(n))
+    } else {
+        Ok(n)
+    }
+}
+
+pub fn flow_requests(f: Flow) -> u32 {
+    zc_flow_requests(f)
+}
+
+pub fn flow_close(f: Flow) {
+    zc_flow_close(f)
+}

@@ -11,6 +11,9 @@ The signature of a rule says what it does:
   fn change(input: const u8[], out: u8[]) -> i64 rewrite whole lines
   fn byte(c: u8) -> u8                           change each byte: same size,
                                                  so only what is read is computed
+Nothing is prepared while a file is written: a question does its work when asked.
+ZCFS_AHEAD=1 prepares answers in the background instead.
+
 Every rule is `#[caps()]` and `#[deterministic]`: the compiler then checks that
 its answer depends on its arguments only, so it may be reused.
 """
@@ -18,6 +21,7 @@ its answer depends on its arguments only, so it may be reused.
 import hashlib
 import os
 import re
+import shutil
 import signal
 import socket
 import subprocess
@@ -53,7 +57,7 @@ def find_rules(path: Path):
         if type(item).__name__ != "FnDef" or not getattr(item, "is_pub", False):
             continue
         kind = KINDS.get(signature(source, item.name))
-        if item.name in ("in", "find", "fingerprint"):
+        if item.name in ("in", "find", "json", "fingerprint", "col", "grp"):
             sys.exit(f"zcfs: `{item.name}` names a directory of its own")
         if kind is None:
             sys.exit(f"zcfs: `{item.name}` has no rule signature (see `zcfs.py --help`)")
@@ -168,11 +172,28 @@ def main(argv):
     # The rules, the compiler and its flags are all in the program: its hash
     # names the cache, so a changed rule never answers with an old result.
     identity = hashlib.sha256(daemon.read_bytes()).hexdigest()[:32]
+    # Answers are renamed into place but not forced to the disk one by one. A mount
+    # cut by a crash of the machine therefore leaves a cache that is not trusted.
+    # (A killed daemon loses nothing: the system still holds what it wrote.)
+    boot = Path("/proc/sys/kernel/random/boot_id").read_text()
+    open_mark = store / "open"
+    if open_mark.exists() and open_mark.read_text() != boot:
+        shutil.rmtree(store / "cache", ignore_errors=True)
     for d in (store / "in", store / "cache" / identity, mountpoint):
         d.mkdir(parents=True, exist_ok=True)
     os.chmod(store / "cache", 0o700)
-    command = [str(daemon), str(store), identity, os.environ.get("ZCFS_CACHE_MB", "4096")]
-    sys.exit(serve(command, mountpoint))
+    with open_mark.open("w") as f:
+        f.write(boot)
+        f.flush()
+        os.fsync(f.fileno())
+    # ZCFS_AHEAD=1: prepare answers while files are written, instead of when asked.
+    ahead = "1" if os.environ.get("ZCFS_AHEAD") == "1" else "0"
+    command = [str(daemon), str(store), identity, os.environ.get("ZCFS_CACHE_MB", "4096"), ahead]
+    status = serve(command, mountpoint)
+    if status == 0:
+        os.sync()
+        open_mark.unlink()
+    sys.exit(status)
 
 
 if __name__ == "__main__":

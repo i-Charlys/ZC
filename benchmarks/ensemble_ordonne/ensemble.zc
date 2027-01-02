@@ -1,0 +1,81 @@
+// Same work as ensemble.rs and ensemble.c. mesure.py sets KEYS and OPS.
+import "std/io"
+import "std/time"
+import "std/ordered"
+
+const KEYS: i64 := 1000000
+const OPS: i64 := 3000000
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn draw(rng: &u64) -> i64 { i64(next(&rng) % u64(2 * KEYS)) }
+
+fn walk(s: OrdSet, h: &u64) {
+    buf := [0i64; 256]
+    lo := -1
+    for _piece in 0..KEYS {
+        n := ordset_range(s, lo + 1, 9223372036854775807, buf)
+        if n == 0u64 { stop }
+        for i in 0..i64(n) {
+            h = h *% 31u64 +% u64(buf[i])
+        }
+        lo = buf[i64(n) - 1]
+    }
+}
+
+fn run() -> i64 ! i32 {
+    rng := 1u64
+    s := ordset_open(u64(2 * KEYS))?
+    defer ordset_close(s)
+
+    // the key is removed if it is there, added if not
+    t := now_ns()
+    removed := 0
+    for _i in 0..OPS {
+        key := draw(&rng)
+        if ordset_remove(s, key) {
+            removed += 1
+        } else {
+            _new := ordset_insert(s, key)?
+        }
+    }
+    h := ordset_len(s) *% 1000003u64 +% u64(removed)
+    walk(s, &h)
+    print_i64(c"melange_ms", i64(elapsed_ms(t)))
+    print_i64(c"melange", i64(h))
+
+    t = now_ns()
+    hits := 0
+    for _i in 0..OPS {
+        if ordset_contains(s, draw(&rng)) { hits += 1 }
+    }
+    print_i64(c"cherche_ms", i64(elapsed_ms(t)))
+    print_i64(c"cherche", hits)
+
+    t = now_ns()
+    h = 0u64
+    for _turn in 0..(2 * OPS / KEYS + 1) {
+        walk(s, &h)
+    }
+    print_i64(c"parcours_ms", i64(elapsed_ms(t)))
+    print_i64(c"parcours", i64(h))
+
+    t = now_ns()
+    h = 0u64
+    for _turn in 0..(OPS / KEYS) {
+        f := ordset_open(u64(KEYS))?
+        defer ordset_close(f)
+        for i in 0..KEYS {
+            _new := ordset_insert(f, i)?
+        }
+        h = h *% 31u64 +% ordset_len(f)
+    }
+    print_i64(c"croissant_ms", i64(elapsed_ms(t)))
+    print_i64(c"croissant", i64(h))
+    Ok(0)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

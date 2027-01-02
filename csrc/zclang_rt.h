@@ -117,6 +117,19 @@
 #  endif
 #endif
 
+/* Copy one whole struct between a byte buffer and a local. Safe at any
+   alignment and under any alias, like memcpy, but gcc splits it into the
+   struct's fields, where a memcpy is kept whole and stalls on reload. */
+#if defined(__GNUC__) || defined(__clang__)
+#  define ZC_RT_LOAD(out, addr) \
+    ((out) = ((const struct __attribute__((packed, may_alias)) { __typeof__(out) v; } *)(const void *)(addr))->v)
+#  define ZC_RT_STORE(addr, val) \
+    (((struct __attribute__((packed, may_alias)) { __typeof__(val) v; } *)(void *)(addr))->v = (val))
+#else
+#  define ZC_RT_LOAD(out, addr)  memcpy(&(out), (addr), sizeof(out))
+#  define ZC_RT_STORE(addr, val) memcpy((addr), &(val), sizeof(val))
+#endif
+
 #ifndef ZC_RT_HAVE_STRUCTURED_CONCURRENCY
 #  if defined(_MSC_VER) || defined(__STDC_NO_ATOMICS__)
 #    define ZC_RT_HAVE_STRUCTURED_CONCURRENCY 0
@@ -180,6 +193,60 @@ _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_trap(const char *msg, 
     abort();
 }
 
+/* A recursion deeper than its thread's stack stops with a message, not a bare
+ * crash. The handler runs on its own stack; a fault anywhere else goes on to the
+ * handler that was there before. Nothing is done per call. */
+#if defined(__linux__) && __STDC_HOSTED__ && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static __thread uintptr_t zc_rt_stack_top, zc_rt_stack_span;
+static __thread unsigned char zc_rt_stack_alt[16384] __attribute__((aligned(16)));
+static struct sigaction zc_rt_stack_prev;
+
+static ZC_RT_UNUSED void zc_rt_stack_fault(int sig, siginfo_t *info, void *context) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    (void)context;
+    if (at < zc_rt_stack_top && zc_rt_stack_top - at <= zc_rt_stack_span) {
+        static const char msg[] = "zclang runtime trap: recursion too deep for the stack\n";
+        if (write(2, msg, sizeof(msg) - 1u) < 0) {
+        }
+        abort();
+    }
+    sigaction(sig, &zc_rt_stack_prev, NULL); /* not ours: it faults again */
+}
+
+/* Called first by each thread that runs ZC code. */
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_stack_guard_thread(void) {
+    struct rlimit limit;
+    stack_t alt;
+    unsigned char here = 0;
+    size_t size = (size_t)8 << 20;
+    if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < ((rlim_t)1 << 30))
+        size = (size_t)limit.rlim_cur;
+    memset(&alt, 0, sizeof(alt));
+    alt.ss_sp = zc_rt_stack_alt;
+    alt.ss_size = sizeof(zc_rt_stack_alt);
+    if (sigaltstack(&alt, NULL) != 0)
+        return;
+    zc_rt_stack_top = (uintptr_t)&here + ((uintptr_t)1 << 16);
+    zc_rt_stack_span = size + ((uintptr_t)1 << 20);
+}
+
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_stack_guard(void) {
+    struct sigaction action;
+    zc_rt_stack_guard_thread();
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = zc_rt_stack_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(SIGSEGV, &action, &zc_rt_stack_prev);
+}
+#define ZC_STACK_GUARD_THREAD() zc_rt_stack_guard_thread()
+#else
+static inline void zc_rt_stack_guard(void) {}
+#endif
+
 /* `assert(cond[, "msg"])` failures: source location, then both operands when the
  * condition is a scalar comparison. */
 static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_head(const char *where, const char *msg) {
@@ -235,6 +302,13 @@ static inline void zc_rt_check_idx(uint64_t idx, uint64_t len, const char *msg) 
 static inline void zc_rt_check_slice(uint64_t off, uint64_t width, uint64_t len, const char *msg) {
     if (ZC_RT_UNLIKELY(width > len || off > len - width)) {
         zc_rt_trap(msg, off, len);
+    }
+}
+
+// `width` elements from `start` fit in `len`; one branch, and no sum that could wrap.
+static inline void zc_rt_check_span(uint64_t start, uint64_t width, uint64_t len, const char *msg) {
+    if (ZC_RT_UNLIKELY((width > len) | (start > len - width))) {
+        zc_rt_trap(msg, start, width);
     }
 }
 
@@ -1717,12 +1791,34 @@ static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p
     return (int64_t)k;
 }
 
+/* Whether `for i in start..end { if a[i + ka] != b[i + kb] .. }` would find
+ * nothing: both spans inside their slices and holding the same bytes. */
+static inline bool zc_rt_spans_equal(const void *a, uint64_t alen, int64_t ka, const void *b, uint64_t blen,
+                                     int64_t kb, int64_t start, int64_t end, size_t size) {
+    if (start >= end)
+        return true;
+    int64_t alo, ahi, blo, bhi;
+    if (__builtin_add_overflow(start, ka, &alo) || __builtin_add_overflow(end, ka, &ahi) ||
+        __builtin_add_overflow(start, kb, &blo) || __builtin_add_overflow(end, kb, &bhi))
+        return false;
+    if (alo < 0 || (uint64_t)ahi > alen || blo < 0 || (uint64_t)bhi > blen)
+        return false;
+    return memcmp((const char *)a + (size_t)alo * size, (const char *)b + (size_t)blo * size,
+                  (size_t)(end - start) * size) == 0;
+}
+
 static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 /* A recursion that follows indices stored in a slice nests at most once per element:
  * going deeper means an index came back, and the calls would repeat for ever. */
 static inline uint64_t zc_rt_walk_step(uint64_t left) {
     if (left == 0u) zc_rt_trap("recursion comes back to an index it is visiting", 0u, 0u);
+    return left - 1u;
+}
+
+/* The same bound for a loop that follows stored indices: one turn per element. */
+static inline uint64_t zc_rt_link_step(uint64_t left) {
+    if (left == 0u) zc_rt_trap("a loop followed more stored indices than the slice holds", 0u, 0u);
     return left - 1u;
 }
 
@@ -1854,6 +1950,16 @@ static inline int64_t zc_rt_i64_mul_chk(int64_t a, int64_t b) {
     return out;
 }
 
+/* `a * k + b` for a constant k > 0 and a byte b. While |a| <= (MAX - 255) / k
+ * neither step can overflow, so reading a number costs one comparison a digit. */
+static inline int64_t zc_rt_i64_mul_add_u8_chk(int64_t a, int64_t k, uint8_t b) {
+    const uint64_t m = (uint64_t)((INT64_MAX - 255) / k);
+    if (ZC_RT_LIKELY((uint64_t)a + m <= 2u * m)) {
+        return a * k + (int64_t)b;
+    }
+    return zc_rt_i64_add_chk(zc_rt_i64_mul_chk(a, k), (int64_t)b);
+}
+
 static inline int64_t zc_rt_i64_div_chk(int64_t a, int64_t b) {
     if (ZC_RT_UNLIKELY(b == 0)) {
         zc_rt_trap("signed division by zero", (uint64_t)a, (uint64_t)b);
@@ -1882,27 +1988,51 @@ static inline int64_t zc_rt_i64_neg_chk(int64_t a) {
 }
 
 static inline int32_t zc_rt_i32_add_chk(int32_t a, int32_t b) {
+    int32_t out;
+#if defined(__GNUC__) || defined(__clang__)
+    /* the CPU's own overflow flag, not a widening and two compares */
+    bool over = __builtin_add_overflow(a, b, &out);
+#else
     int64_t s = (int64_t)a + (int64_t)b;
-    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+    bool over = s < INT32_MIN || s > INT32_MAX;
+    out = (int32_t)s;
+#endif
+    if (ZC_RT_UNLIKELY(over)) {
         zc_rt_trap("signed i32 overflow in +", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
-    return (int32_t)s;
+    return out;
 }
 
 static inline int32_t zc_rt_i32_sub_chk(int32_t a, int32_t b) {
+    int32_t out;
+#if defined(__GNUC__) || defined(__clang__)
+    /* the CPU's own overflow flag, not a widening and two compares */
+    bool over = __builtin_sub_overflow(a, b, &out);
+#else
     int64_t s = (int64_t)a - (int64_t)b;
-    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+    bool over = s < INT32_MIN || s > INT32_MAX;
+    out = (int32_t)s;
+#endif
+    if (ZC_RT_UNLIKELY(over)) {
         zc_rt_trap("signed i32 overflow in -", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
-    return (int32_t)s;
+    return out;
 }
 
 static inline int32_t zc_rt_i32_mul_chk(int32_t a, int32_t b) {
+    int32_t out;
+#if defined(__GNUC__) || defined(__clang__)
+    /* the CPU's own overflow flag, not a widening and two compares */
+    bool over = __builtin_mul_overflow(a, b, &out);
+#else
     int64_t s = (int64_t)a * (int64_t)b;
-    if (ZC_RT_UNLIKELY(s < INT32_MIN || s > INT32_MAX)) {
+    bool over = s < INT32_MIN || s > INT32_MAX;
+    out = (int32_t)s;
+#endif
+    if (ZC_RT_UNLIKELY(over)) {
         zc_rt_trap("signed i32 overflow in *", (uint64_t)(int64_t)a, (uint64_t)(int64_t)b);
     }
-    return (int32_t)s;
+    return out;
 }
 
 /* Unsigned `/` and `%` wrap nothing, but a zero divisor is C undefined behaviour: trap like signed.
@@ -3520,6 +3650,15 @@ static inline void zc_rt_f32x4_store_u(void *p, zc_f32x4 v) {
 #  define ZC_IVDEP _Pragma("GCC ivdep")
 #else
 #  define ZC_IVDEP
+#endif
+
+/* A short loop that stops on the byte it reads: four bytes a turn. */
+#if defined(__clang__)
+#  define ZC_UNROLL_SCAN _Pragma("unroll 4")
+#elif defined(__GNUC__) && __GNUC__ >= 8
+#  define ZC_UNROLL_SCAN _Pragma("GCC unroll 4")
+#else
+#  define ZC_UNROLL_SCAN
 #endif
 
 /* True when `acc` plus or minus `n` products `x*y` cannot leave int64 at any step (n <= 1024).
@@ -5943,10 +6082,25 @@ static inline zc_u8x32 zc_rt_u8x32_cmpgt(zc_u8x32 a, zc_u8x32 b) {
     return ZC_RT_PACK256(zc_u8x32, zc_rt_u8x16_cmpgt(ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
                                    zc_rt_u8x16_cmpgt(ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
 }
+#if defined(ZC_RT_SIMD256_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+/* One fold of both halves: three pairwise adds and one move to a general register.
+ * Two 16-lane movemasks cost four across-vector adds and four moves. */
+static inline uint32_t zc_rt_u8x32_movemask(zc_u8x32 a) {
+    static const uint8_t weights[16] = { 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u };
+    uint8x16_t w = vld1q_u8(weights);
+    uint8x16_t lo = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(a.lo), 7)), w);
+    uint8x16_t hi = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(a.hi), 7)), w);
+    uint8x16_t p = vpaddq_u8(lo, hi);
+    p = vpaddq_u8(p, p);
+    p = vpaddq_u8(p, p);
+    return vgetq_lane_u32(vreinterpretq_u32_u8(p), 0);
+}
+#else
 static inline uint32_t zc_rt_u8x32_movemask(zc_u8x32 a) {
     return zc_rt_u8x16_movemask(ZC_RT_LO128(zc_u8x16, a)) |
            (zc_rt_u8x16_movemask(ZC_RT_HI128(zc_u8x16, a)) << 16u);
 }
+#endif
 static inline zc_u8x32 zc_rt_u8x32_select(zc_u8x32 mask, zc_u8x32 a, zc_u8x32 b) {
     return ZC_RT_PACK256(zc_u8x32,
                          zc_rt_u8x16_select(ZC_RT_LO128(zc_u8x16, mask), ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
