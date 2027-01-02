@@ -353,7 +353,11 @@ def find_stored_walk(tc: Any, fn_defs: Dict[str, FnDef], fdef: FnDef) -> Tuple[s
 
     * every call to itself passes at least one value read from a slice `S`
       (`S[t].left`, or a variable bound to it and never assigned),
-    * `S` is a parameter, passed on unchanged in every such call.
+    * `S` is a parameter, passed on unchanged, and so is every argument that is
+      not read from a slice (`key`, `&out`),
+    * no condition reads a parameter the function assigns, and
+    * a function that writes into a slice stores back what a call to itself
+      returned (`S[t].left = insert(S, S[t].left, n)`).
 
     Nothing shows that the stored indices form a tree, and the function may change
     them, so this is a limit checked at run time and not a proof: the run stops
@@ -368,15 +372,31 @@ def find_stored_walk(tc: Any, fn_defs: Dict[str, FnDef], fdef: FnDef) -> Tuple[s
     slices = {p.name for p in finfo.params if isinstance(p.ty, (SliceTy, FixedArrayTy))}
     lets: Dict[str, Optional[Expr]] = {}  # None once bound twice or assigned
     calls: List[CallExpr] = []
+    assigned: Set[str] = set()
+    tested: Set[str] = set()
+    written: List[Expr] = []  # values stored into a slice
+    returned: List[Tuple[str, Expr]] = []  # every `name := value`
     stack: List[Any] = [fdef.body]
     while stack:
         node = stack.pop()
         if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
             name = node.bind.name
             lets[name] = None if name in lets or name in names else node.init
-        elif isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr):
-            lets[node.target.name] = None
-        elif isinstance(node, ForStmt):
+            returned.append((name, node.init))
+        elif isinstance(node, AssignStmt):
+            root = node.target
+            while isinstance(root, (IndexExpr, FieldExpr)):
+                root = root.target
+            if isinstance(node.target, IdentExpr):
+                lets[node.target.name] = None
+                assigned.add(node.target.name)
+            elif isinstance(root, IdentExpr) and root.name in slices:
+                written.append(node.value)
+        elif isinstance(node, (IfExpr, TernaryExpr, WhileStmt)):
+            tested |= _names_used(node.cond)
+        elif isinstance(node, MatchExpr):
+            tested |= _names_used(node.scrutinee)
+        if isinstance(node, ForStmt):
             lets[node.var] = None
         elif isinstance(node, CallExpr):
             target, _ = walk.callee(node)
@@ -385,6 +405,21 @@ def find_stored_walk(tc: Any, fn_defs: Dict[str, FnDef], fdef: FnDef) -> Tuple[s
             elif target is not None and _reaches(walk, fn_defs, target, fdef.name, set()):
                 return ()
         stack.extend(_children(node))
+    if tested & assigned & set(names):
+        return ()
+
+    def _from_self(e: Any) -> bool:
+        while isinstance(e, (CastExpr, FieldExpr, TupleIndexExpr)):
+            e = e.expr if isinstance(e, CastExpr) else e.target
+        if isinstance(e, IdentExpr):  # any branch may bind the name
+            return any(name == e.name and _is_self(value) for name, value in returned)
+        return _is_self(e)
+
+    def _is_self(e: Any) -> bool:
+        return isinstance(e, CallExpr) and walk.callee(e)[0] == fdef.name
+
+    if written and not any(_from_self(v) for v in written):
+        return ()
 
     def _stored_in(e: Optional[Expr]) -> Optional[str]:
         """The slice parameter whose element `e` is, or None."""
@@ -410,11 +445,12 @@ def find_stored_walk(tc: Any, fn_defs: Dict[str, FnDef], fdef: FnDef) -> Tuple[s
         if len(args) != len(names):
             return ()
         kept = {n for a, n in zip(args, names) if isinstance(a, IdentExpr) and a.name == n}
-        read = {
-            _stored_in(a)
-            for a, p in zip(args, finfo.params)
-            if is_int_type(p.ty)
-        } & kept
+        found = [_stored_in(a) for a in args]
+        for a, n, src in zip(args, names, found):
+            same = a.operand if isinstance(a, UnaryExpr) and a.op in ("&", "&mut") else a
+            if src is None and not (isinstance(same, IdentExpr) and same.name == n):
+                return ()  # a growing depth or budget could make coming back correct
+        read = {src for src, p in zip(found, finfo.params) if is_int_type(p.ty)} & kept
         if not read:
             return ()
         used.add(min(read))
@@ -514,9 +550,9 @@ class _Mutual(Exception):
     pass
 
 
-def _names_used(block: Block) -> Set[str]:
+def _names_used(root: Any) -> Set[str]:
     out: Set[str] = set()
-    stack: List[Any] = [block]
+    stack: List[Any] = [root]
     while stack:
         node = stack.pop()
         if isinstance(node, IdentExpr):
