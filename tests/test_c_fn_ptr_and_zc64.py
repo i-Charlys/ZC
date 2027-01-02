@@ -831,6 +831,48 @@ int main(void)
 }
 """
 
+VARIADIC_C = r"""
+extern int record(const char *fmt, ...);
+void report(unsigned long big, unsigned char small, short neg, _Bool flag, const char *name)
+{
+	record("%lu %d %d %d %s|", big, small, neg, flag, name);
+	record("none|");
+	record("%c %d %u %ld %s\n", 'x', -1, 4000000000u, 1L << 40, "lit");
+}
+"""
+
+VARIADIC_MAIN_C = r"""
+#include <stdarg.h>
+#include <stdio.h>
+int record(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); return 0; }
+void report(unsigned long, unsigned char, short, _Bool, const char *);
+int main(void)
+{
+	report(1UL << 40, 200, -3, 1, "abc");
+	report(0, 0, 32767, 0, "");
+	return 0;
+}
+"""
+
+BITS_C = r"""
+int bits(unsigned int a, unsigned long b)
+{
+	return __builtin_clz(a | 1) + 64 * __builtin_ctzl(b | 8) + 4096 * __builtin_popcountll(b)
+		+ 262144 * __builtin_ffs(a) + (int)sizeof(struct { _Static_assert(1, "x"); });
+}
+"""
+
+BITS_MAIN_C = r"""
+#include <stdio.h>
+int bits(unsigned int, unsigned long);
+int main(void)
+{
+	for (unsigned long i = 0; i < 70; i += 7)
+		printf("%d\n", bits((unsigned)(i * 2654435761u), i * 0x9e3779b97f4a7c15ul));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1315,6 +1357,33 @@ class TestNative64Zc(unittest.TestCase):
         self._same_output(STATIC_LOCAL_C, STATIC_LOCAL_C, STATIC_LOCAL_MAIN_C)
         zc = translate_unit(parse_c_source(STATIC_LOCAL_C), source=STATIC_LOCAL_C)
         self.assertIn('#[link_section(section = ".data..once")]\nstatic mut once__done: bool', zc)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_variadic_calls_pass_the_promoted_types(self) -> None:
+        self._same_output(VARIADIC_C, VARIADIC_C, VARIADIC_MAIN_C)
+        zc = translate_unit(parse_c_source(VARIADIC_C), source=VARIADIC_C)
+        self.assertIn("fn record(a0: const *i8, ...) -> i32", zc)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_bit_builtins_and_empty_structs(self) -> None:
+        self._same_output(BITS_C, BITS_C, BITS_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_variadic_extern_in_zc(self) -> None:
+        source = (
+            'extern "C" {\n    fn printf(fmt: cstr, ...) -> i32\n}\n'
+            "fn main() {\n    small: u8 := 200u8\n"
+            '    raw { _ := printf("%d %s %d %ld\\n", small, "abc", 7, 1i64 << 40) }\n}\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            (work / "m.zc").write_text(source, encoding="utf-8")
+            res = _zc([str(work / "m.zc"), "--run"])
+            self.assertEqual(res.stdout, "200 abc 7 1099511627776\n", res.stderr)
+            bad = source.replace("small: u8 := 200u8", "small := S { a: 1u64 }").replace("fn main", "struct S { a: u64 }\nfn main")
+            (work / "bad.zc").write_text(bad, encoding="utf-8")
+            res = _zc([str(work / "bad.zc"), "--check-only"])
+            self.assertIn("cannot be passed to the variadic function", res.stdout + res.stderr)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:

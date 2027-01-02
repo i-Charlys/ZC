@@ -116,6 +116,11 @@ _BUILTINS: Dict[str, Tuple[Tuple[Ty, ...], Ty]] = {
     "__builtin_memcmp": ((_IN, _IN, U64), INT),
     "__builtin_prefetch": ((_IN,), VOID),
     "__builtin_isdigit": ((INT,), INT),
+    **{f"__builtin_{op}{size}": ((ty,), INT)
+       for op in ("clz", "ctz", "popcount")
+       for size, ty in (("", Ty("u32")), ("l", U64), ("ll", U64))},
+    **{f"__builtin_ffs{size}": ((ty,), INT)
+       for size, ty in (("", INT), ("l", Ty("i64")), ("ll", Ty("i64")))},
 }
 _OVERFLOW_BUILTINS = {f"__builtin_{op}_overflow": op for op in ("add", "sub", "mul")}
 
@@ -490,6 +495,9 @@ class _Fn:
         if e.target_type is not None:
             if e.target_type.array_dims:
                 raise ZC64Error(f"`sizeof` of an array is not supported yet (in `{self.fn.name}`)")
+            ct = e.target_type
+            if ct.kind == "struct" and not (ct.name or ct.inline_fields or ct.ptr_depth):
+                return 0  # GNU C: an empty struct, as in the kernel's `__must_be_array`
             ty = self.ctype(e.target_type)
         else:
             named = e.expr
@@ -1067,8 +1075,10 @@ class _Fn:
             if target is None:
                 target = self.tr.prototypes.get(callee.name)
                 _require_symbol(callee.name)
-                if target is None or callee.name.startswith("__builtin_") or target.is_variadic:
+                if target is None or callee.name.startswith("__builtin_"):
                     raise ZC64Error(f"call to `{callee.name}`, which is not defined in this file, is not supported yet")
+                if target.is_variadic:
+                    self.tr.variadic.add(callee.name)
                 self.tr.externs[callee.name] = (
                     [self.tr.by_value(self.tr.ty(p.type)) for p in target.params],
                     self.tr.by_value(self.tr.ty(target.ret_type)),
@@ -1076,6 +1086,7 @@ class _Fn:
             params = [self.tr.ty(p.type) for p in target.params]
             ret = self.tr.ty(target.ret_type)
             head = _ident(callee.name)
+            variadic = target.is_variadic
         else:
             s, t, _ = self.expr(callee)
             if not t.is_fnptr:
@@ -1083,10 +1094,19 @@ class _Fn:
             self.unchecked = True  # a bare `f(x)` does not show that it is a pointer
             params, ret = list(t.params), t.ret or VOID
             head = s if re.fullmatch(r"\w+", s) else f"({s})"
-        if len(params) != len(e.args):
+            variadic = False
+        if len(params) != len(e.args) and not (variadic and len(e.args) > len(params)):
             raise ZC64Error(f"argument count mismatch calling `{head}`")
-        args = ", ".join(self.value(a, p) for a, p in zip(e.args, params))
-        return f"{head}({args})", ret, None
+        args = [self.value(a, p) for a, p in zip(e.args, params)]
+        args += [self.variadic_value(a, head) for a in e.args[len(params) :]]
+        return f"{head}({', '.join(args)})", ret, None
+
+    def variadic_value(self, e: CExpr, callee: str) -> str:
+        """An argument passed through `...`, in the type C's default promotions give it."""
+        s, t, lit = self.expr(e)
+        if t.is_fnptr or (t.base == "struct" and not t.ptr) or not (t.ptr or t.base == "bool" or t.is_int):
+            raise ZC64Error(f"cannot pass `{t.zc()}` to the variadic `{callee}` in `{self.fn.name}` yet")
+        return self.cast(s, t, _promote(t), lit)
 
     def builtin(self, name: str, params: Tuple[Ty, ...], ret: Ty, args) -> Tuple[str, Ty, None]:
         """A call to a GCC builtin: declared with its own signature, GCC still expands it."""
@@ -1841,6 +1861,7 @@ class Translator:
             self.enum_types[enum.name] = base
         # External functions this module calls, declared once at the top.
         self.externs: Dict[str, Tuple[List[Ty], Ty]] = {}
+        self.variadic: Set[str] = set()  # externs whose prototype ends in `, ...`
         self.used_globals: Dict[str, _Global] = {}
         self.needed: Set[str] = set()  # functions the output has to hold
         self.packed: Dict[tuple, str] = {}
@@ -2374,6 +2395,8 @@ class Translator:
             head.append('extern "C" {')
             for name, (params, ret) in self.externs.items():
                 args = ", ".join(f"a{i}: {ty.zc()}" for i, ty in enumerate(params))
+                if name in self.variadic:
+                    args += ", ..."
                 suffix = "" if ret.base == "void" and not ret.ptr else f" -> {ret.zc()}"
                 head.append(f"    fn {_ident(name)}({args}){suffix}")
             head.append("}")
