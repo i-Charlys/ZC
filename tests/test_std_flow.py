@@ -2,6 +2,7 @@
 gives, and a file that fails, shrinks or changes under it is an error, never data."""
 from __future__ import annotations
 
+import os
 import pathlib
 import random
 import subprocess
@@ -69,6 +70,29 @@ fn main() -> i32 {
     print_i64(c"added", i64(out[3]))
     print_i64(c"words", i64(out[4]))
     0
+}
+"""
+
+
+# A disk where every read takes 20 ms, slower than the program, so that more requests pay; says the most
+# there were.
+SLOW = r"""#define _GNU_SOURCE
+#include <dlfcn.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <unistd.h>
+static atomic_int now, most;
+static void report(void) { fprintf(stderr, "%d\n", atomic_load(&most)); }
+__attribute__((constructor)) static void start(void) { atexit(report); }
+ssize_t pread(int fd, void *buf, size_t n, off_t off) {
+    ssize_t (*real)(int, void *, size_t, off_t) = (ssize_t(*)(int, void *, size_t, off_t))dlsym(RTLD_NEXT, "pread");
+    int k = atomic_fetch_add(&now, 1) + 1, m = atomic_load(&most);
+    while (k > m && !atomic_compare_exchange_weak(&most, &m, k)) {}
+    usleep(20000);
+    ssize_t r = real(fd, buf, n, off);
+    atomic_fetch_sub(&now, 1);
+    return r;
 }
 """
 
@@ -160,6 +184,19 @@ def test_std_flow() -> None:
         (d / "more" / "f199").write_bytes(b"a\n")
         got = build(d, "more", 65536, "more/f199", "b\\n")
         assert got[3] == "-116", got
+
+        # a folder on a disk where more requests pay: more than the 32 it begins with
+        (d / "wide").mkdir()
+        part = (b"w" * 99 + b"\n") * 3000  # a piece of its own
+        for i in range(700):
+            (d / "wide" / f"f{i:03d}").write_bytes(part)
+        (d / "slow.c").write_text(SLOW)
+        subprocess.run(["cc", "-shared", "-fPIC", "slow.c", "-o", "slow.so", "-ldl"], cwd=str(d), check=True)
+        got = build(d, "wide", 1 << 20)
+        assert int(got[0]) == 700 * len(part) and got[3] == "0", got
+        ran = subprocess.run([str(d / "t")], capture_output=True, text=True, cwd=str(d), timeout=120,
+                             env={**os.environ, "LD_PRELOAD": str(d / "slow.so")})
+        assert ran.returncode == 0 and int(ran.stderr.split()[-1]) > 32, (ran.returncode, ran.stderr)
 
         # a line longer than the buffer, and a path that is not there
         (d / "long").write_bytes(b"z" * 100_000 + b"\n")
