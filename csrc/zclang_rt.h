@@ -180,6 +180,60 @@ _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_trap(const char *msg, 
     abort();
 }
 
+/* A recursion deeper than its thread's stack stops with a message, not a bare
+ * crash. The handler runs on its own stack; a fault anywhere else goes on to the
+ * handler that was there before. Nothing is done per call. */
+#if defined(__linux__) && __STDC_HOSTED__ && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static __thread uintptr_t zc_rt_stack_top, zc_rt_stack_span;
+static __thread unsigned char zc_rt_stack_alt[16384] __attribute__((aligned(16)));
+static struct sigaction zc_rt_stack_prev;
+
+static ZC_RT_UNUSED void zc_rt_stack_fault(int sig, siginfo_t *info, void *context) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    (void)context;
+    if (at < zc_rt_stack_top && zc_rt_stack_top - at <= zc_rt_stack_span) {
+        static const char msg[] = "zclang runtime trap: recursion too deep for the stack\n";
+        if (write(2, msg, sizeof(msg) - 1u) < 0) {
+        }
+        abort();
+    }
+    sigaction(sig, &zc_rt_stack_prev, NULL); /* not ours: it faults again */
+}
+
+/* Called first by each thread that runs ZC code. */
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_stack_guard_thread(void) {
+    struct rlimit limit;
+    stack_t alt;
+    unsigned char here = 0;
+    size_t size = (size_t)8 << 20;
+    if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < ((rlim_t)1 << 30))
+        size = (size_t)limit.rlim_cur;
+    memset(&alt, 0, sizeof(alt));
+    alt.ss_sp = zc_rt_stack_alt;
+    alt.ss_size = sizeof(zc_rt_stack_alt);
+    if (sigaltstack(&alt, NULL) != 0)
+        return;
+    zc_rt_stack_top = (uintptr_t)&here + ((uintptr_t)1 << 16);
+    zc_rt_stack_span = size + ((uintptr_t)1 << 20);
+}
+
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_stack_guard(void) {
+    struct sigaction action;
+    zc_rt_stack_guard_thread();
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = zc_rt_stack_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(SIGSEGV, &action, &zc_rt_stack_prev);
+}
+#define ZC_STACK_GUARD_THREAD() zc_rt_stack_guard_thread()
+#else
+static inline void zc_rt_stack_guard(void) {}
+#endif
+
 /* `assert(cond[, "msg"])` failures: source location, then both operands when the
  * condition is a scalar comparison. */
 static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_head(const char *where, const char *msg) {
@@ -1717,12 +1771,34 @@ static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p
     return (int64_t)k;
 }
 
+/* Whether `for i in start..end { if a[i + ka] != b[i + kb] .. }` would find
+ * nothing: both spans inside their slices and holding the same bytes. */
+static inline bool zc_rt_spans_equal(const void *a, uint64_t alen, int64_t ka, const void *b, uint64_t blen,
+                                     int64_t kb, int64_t start, int64_t end, size_t size) {
+    if (start >= end)
+        return true;
+    int64_t alo, ahi, blo, bhi;
+    if (__builtin_add_overflow(start, ka, &alo) || __builtin_add_overflow(end, ka, &ahi) ||
+        __builtin_add_overflow(start, kb, &blo) || __builtin_add_overflow(end, kb, &bhi))
+        return false;
+    if (alo < 0 || (uint64_t)ahi > alen || blo < 0 || (uint64_t)bhi > blen)
+        return false;
+    return memcmp((const char *)a + (size_t)alo * size, (const char *)b + (size_t)blo * size,
+                  (size_t)(end - start) * size) == 0;
+}
+
 static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 /* A recursion that follows indices stored in a slice nests at most once per element:
  * going deeper means an index came back, and the calls would repeat for ever. */
 static inline uint64_t zc_rt_walk_step(uint64_t left) {
     if (left == 0u) zc_rt_trap("recursion comes back to an index it is visiting", 0u, 0u);
+    return left - 1u;
+}
+
+/* The same bound for a loop that follows stored indices: one turn per element. */
+static inline uint64_t zc_rt_link_step(uint64_t left) {
+    if (left == 0u) zc_rt_trap("a loop followed more stored indices than the slice holds", 0u, 0u);
     return left - 1u;
 }
 

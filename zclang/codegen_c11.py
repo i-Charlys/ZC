@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Seq
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
-from zclang.byte_search import match_byte_search
+from zclang.byte_search import match_byte_search, match_span_compare
 from zclang.contract_verifier import _extract_lvalue_base_names, _walk_nodes, proofs_without_unchecked_clauses
 from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
 from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param, may_evaluate_twice
@@ -1005,6 +1005,9 @@ class _C11Codegen:
                         for cand in fn_qr.fbip_candidates:
                             if cand.match_expr_id == arm.match_expr_id:
                                 self.fbip_enums.add(cand.enum_name)
+
+        # A recursive enum lives in the slab even when no binding ever holds one.
+        self.uses_fbip_slab = self.uses_fbip_slab or bool(self.fbip_enums)
 
         self.fbip_variant_layouts: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.uses_fbip_aux_tuples = False
@@ -4776,6 +4779,8 @@ class _C11Codegen:
             lines.append("    zc_std_env_init(argc, argv);")
         else:
             lines.append("int main(void) {")
+        if any(isinstance(i, FnDef) and self._fn_is_recursive(i) for i in self.prog.items):
+            lines.append("    zc_rt_stack_guard();")
         sandbox = self._sandbox_mask()
         if sandbox is not None:
             lines.append(f"    zc_sandbox_enter({sandbox}u);")
@@ -7069,7 +7074,7 @@ class _C11Codegen:
             return
 
         if isinstance(stmt, ForStmt):
-            if not self._try_emit_byte_search(stmt):
+            if not (self._try_emit_byte_search(stmt) or self._try_emit_span_compare(stmt)):
                 self._emit_for_stmt(stmt)
             return
 
@@ -7235,6 +7240,59 @@ class _C11Codegen:
                     self._emit_line(f"(void)({v});")
             return
 
+    def _element_can_be_borrowed(self, stmt: LetStmt, ty: Any, mult: Mult) -> bool:
+        """`x := S[i]`, a struct read from a slice parameter, in a function that
+        writes only into its own arrays and scalars and calls nothing: the
+        element cannot change while `x` is in scope, so no copy is needed."""
+        if not isinstance(ty, StructTy) or mult != Mult.MANY:
+            return False
+        init = stmt.init
+        if not isinstance(init, IndexExpr) or not isinstance(init.target, IdentExpr):
+            return False
+        fn = self._cur_fn
+        source = self._lookup_var(init.target.name)
+        if fn is None or fn.body is None or source is None or not isinstance(source.ty, SliceTy):
+            return False
+        info = self.tc.structs.get(ty.name)
+        if info is None or info.layout == "soa" or c_size_estimate(ty, self.tc.enums, self.tc.structs) <= 8:
+            return False
+        if init.target.name not in {p.name for p in fn.params}:
+            return False
+        return self._writes_only_its_own(fn, init.target.name)
+
+    def _writes_only_its_own(self, fn: FnDef, source: str) -> bool:
+        own: Dict[str, Any] = {}
+        nodes = list(_walk_nodes(fn.body))
+        for node in nodes:
+            if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+                bound = node.bind.name
+                if bound == source:
+                    return False
+                ty = self.tc.bind_types.get(id(node.bind))
+                plain = isinstance(ty, FixedArrayTy) or ty == BOOL_TY or (ty is not None and is_int_type(ty))
+                own[bound] = ty if plain and own.get(bound, ty) == ty else None
+        for node in nodes:
+            if isinstance(node, AssignStmt):
+                root = node.target
+                while isinstance(root, IndexExpr):
+                    if not isinstance(self.tc.type_of(root.target), FixedArrayTy):
+                        return False
+                    root = root.target
+                if not isinstance(root, IdentExpr) or own.get(root.name) is None:
+                    return False
+            elif isinstance(node, CallExpr):
+                ct = self.tc.call_targets.get(id(node))
+                if ct is None or ct.kind != "builtin" or ct.name not in ("min", "max", "abs", "len", "i64", "u64"):
+                    return False
+            elif isinstance(node, UnaryExpr) and node.op in ("&", "&mut"):
+                return False
+            elif type(node).__name__ in (
+                "RawBlockExpr", "ParForStmt", "ForEachStmt", "ParallelExpr", "ParReduceExpr",
+                "ClosureExpr", "DeferStmt", "RegionExpr", "StateTransitionExpr",
+            ):
+                return False
+        return True
+
     def _emit_let_stmt(self, stmt: LetStmt) -> None:
         is_uninit_decl = stmt.init is None or stmt.is_uninit or isinstance(stmt.init, UninitExpr)
         if is_uninit_decl:
@@ -7313,6 +7371,27 @@ class _C11Codegen:
                     _VarBinding(
                         zc_name=stmt.bind.name, c_name=c_name, ty=ty, mult=mult,
                         storage=dec, is_mut=stmt.bind.is_mut,
+                    )
+                )
+                return
+
+            if self._element_can_be_borrowed(stmt, ty, mult):
+                # Point at the element: nothing in this function can change it,
+                # and gcc reads only the fields each path uses.
+                value = self._emit_expr(stmt.init)
+                ref = self._fresh_tmp("ref")
+                ref_ty = f"const {self._c_val_type(ty)} *"
+                # The read just emitted, checks and all, ends with the copy out.
+                copy = re.fullmatch(rf"\s*memcpy\(&{value}, (.+), sizeof\([^()]+\)\);", self._stmts[-1]) if value.isidentifier() else None
+                if copy and self._stmts[-2].strip() == f"{self._c_val_type(ty)} {value};":
+                    del self._stmts[-2:]
+                    self._emit_line(f"{ref_ty}{ref} = ({ref_ty})({copy.group(1)});")
+                else:
+                    self._emit_line(f"{ref_ty}{ref} = &({value});")
+                self._bind_var(
+                    _VarBinding(
+                        zc_name=stmt.bind.name, c_name=f"(*{ref})", ty=ty, mult=mult,
+                        storage=dec, is_mut=False,
                     )
                 )
                 return
@@ -10380,11 +10459,19 @@ class _C11Codegen:
         dec_state = None
         repeat = getattr(stmt, "repeat_state", ())
         counter = getattr(stmt, "wrap_guard", None)
-        scoped = dec is not None or bool(repeat) or counter is not None
+        links = getattr(stmt, "walk_slice", None)
+        links_left = None
+        scoped = dec is not None or bool(repeat) or counter is not None or links is not None
         if scoped:
             self._emit_line("{")
             self._indent += 1
             dec_state = self._declare_decreases(dec)
+            if links is not None:
+                vb = self._lookup_var(links)
+                base = f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
+                size = f"UINT64_C({vb.ty.size})" if isinstance(vb.ty, FixedArrayTy) else f"(uint64_t){base}.len"
+                links_left = self._fresh_tmp("links")
+                self._emit_line(f"uint64_t {links_left} = {size};")
         repeat_state = self._declare_repeat_check(repeat)
         counter_state = self._declare_counter_check(counter)
 
@@ -10474,6 +10561,8 @@ class _C11Codegen:
             self._emit_repeat_check(repeat_state)
         if counter_state is not None:
             self._emit_counter_check(counter_state)
+        if links_left is not None:
+            self._emit_line(f"{links_left} = zc_rt_link_step({links_left});")
         self._loop_frames.append(frame)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
@@ -10753,7 +10842,7 @@ class _C11Codegen:
     def _has_loop_checks(self, node: Any) -> bool:
         return any(
             isinstance(n, (WhileStmt, ForStmt)) and self._loop_checks(n) != ((), None)
-            or isinstance(n, WhileStmt) and (n.repeat_guard or getattr(n, "wrap_guard", None) is not None)
+            or isinstance(n, WhileStmt) and (n.repeat_guard or getattr(n, "wrap_guard", None) is not None or getattr(n, "walk_slice", None))
             for n in _walk_nodes(node)
         )
 
@@ -10957,7 +11046,7 @@ class _C11Codegen:
         for cn in preserve_inductive_nonneg_c:
             loop_entry_gs.nonneg_invariants.add(cn)
 
-        if self._loop_checks(stmt) != ((), None) or stmt.repeat_guard or getattr(stmt, "wrap_guard", None):
+        if self._loop_checks(stmt) != ((), None) or stmt.repeat_guard or getattr(stmt, "wrap_guard", None) or getattr(stmt, "walk_slice", None):
             # No unroller, no hoisting: one iteration at a time, checked.
             self._emit_while_body_raw(stmt, loop_entry_gs)
             return
@@ -12855,6 +12944,36 @@ class _C11Codegen:
         self._emit_line(f"{pos.c_name} += {found};")
         self._indent -= 1
         self._emit_line("} else {")
+        self._indent += 1
+        self._emit_for_stmt(stmt)
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
+    def _try_emit_span_compare(self, stmt: ForStmt) -> bool:
+        """Equal spans are told by one `memcmp`; the loop as written only runs
+        when they differ or leave their slices (see `zclang.byte_search`)."""
+        cmp = match_span_compare(stmt)
+        if cmp is None or self.tc.type_of(stmt.start) != I64_TY:
+            return False
+        vbs = [self._lookup_var(name) for name in cmp.names]
+        if not all(vb is not None and isinstance(vb.ty, SliceTy) for vb in vbs):
+            return False
+        a, b = vbs
+        info = parse_int_prim_name(a.ty.elem.name) if isinstance(a.ty.elem, PrimTy) else None
+        if info is None or info[1] not in (8, 16, 32, 64) or b.ty.elem != a.ty.elem:
+            return False
+        if any(off is not None and self.tc.type_of(off) != I64_TY for off in cmp.offsets):
+            return False
+        spans = []
+        for vb, off in zip(vbs, cmp.offsets):
+            name = f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
+            shift = "INT64_C(0)" if off is None else self._emit_expr(off)
+            spans.append(f"{name}.data, (uint64_t){name}.len, {shift}")
+        start, end = self._emit_expr(stmt.start), self._emit_expr(stmt.end)
+        self._emit_line(
+            f"if (!zc_rt_spans_equal({spans[0]}, {spans[1]}, {start}, {end}, {info[1] // 8}u)) {{"
+        )
         self._indent += 1
         self._emit_for_stmt(stmt)
         self._indent -= 1
@@ -20424,6 +20543,9 @@ class _C11Codegen:
             "    }",
             "}",
             "static ZC_RT_UNUSED void *zc_par_pool_worker(void *arg) {",
+            "#ifdef ZC_STACK_GUARD_THREAD",
+            "    ZC_STACK_GUARD_THREAD();",
+            "#endif",
             "    uint32_t tid = *(const uint32_t *)arg;",
             "    ZcParCgPool *p = &g_zc_par_cg_pool;",
             "    uint64_t my_gen = 0u;",
@@ -20592,6 +20714,9 @@ class _C11Codegen:
             "}",
             "#else",
             "static ZC_RT_UNUSED void *zc_par_posix_trampoline(void *arg) {",
+            "#ifdef ZC_STACK_GUARD_THREAD",
+            "    ZC_STACK_GUARD_THREAD();",
+            "#endif",
             "    ZcParChunkTask *t = (ZcParChunkTask *)arg;",
             "    t->fn(t->lo, t->hi, t->tid, t->uctx);",
             "    return NULL;",

@@ -83,7 +83,7 @@ from zclang.ast import (
     WhileStmt,
 )
 from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
-from zclang.index_walk import find_index_walk
+from zclang.index_walk import find_index_walk, find_stored_walk, stored_walk_loop
 from zclang.qtt_regions import QttRegionReport
 from zclang.phase_cycle import PHASE_FN_PREFIX, with_phase_fns
 from zclang.typesys import (
@@ -2308,9 +2308,15 @@ class _AaraVerifier:
             # No argument decreases. A walk over a slice is still bounded by its length.
             if not data.rec_calls or not self._walk_allowed(fdef):
                 raise
-            data.walk_slices = find_index_walk(self.tc, self.fn_defs, fdef)
+            data.walk_slices = find_index_walk(self.tc, self.fn_defs, fdef) or find_stored_walk(
+                self.tc, self.fn_defs, fdef
+            )
             if not data.walk_slices:
                 raise
+            # The depth follows the slice, not an argument. When no level holds
+            # region memory across its calls, a caller has nothing to scale.
+            if all(rc.frame_overhead.is_zero() for rc in data.rec_calls):
+                data.degree, data.size_param = 0, None
             return self._build_and_solve_lp(fdef, data)
 
     def _walk_allowed(self, fdef: FnDef) -> bool:
@@ -2849,8 +2855,7 @@ class _AaraVerifier:
             for rc in data.rec_calls:
                 frame += rc.frame_overhead.const_val() or 0
             row = [0] * num_cols
-            if deg > 0:
-                row[1] = 1
+            row[1 if deg > 0 else 0] = 1
             add_row(row, frame)
             return
 
@@ -3559,6 +3564,113 @@ def _variant_candidates(cond: Expr) -> List[Expr]:
     return [_diff(rhs, lhs), _diff(lhs, rhs)]
 
 
+def _shape(node: Any) -> Any:
+    """An expression without its source positions, to compare two of them."""
+    if is_dataclass(node):
+        return (type(node).__name__, *(_shape(getattr(node, f.name)) for f in fields(node) if f.name != "span"))
+    if isinstance(node, (tuple, list)):
+        return tuple(_shape(v) for v in node)
+    return node
+
+
+def _reads_only(expr: Expr) -> bool:
+    return all(
+        isinstance(n, (IdentExpr, LitExpr, BinExpr, FieldExpr, IndexExpr, CastExpr))
+        or (isinstance(n, UnaryExpr) and n.op in ("!", "-", "~"))
+        for n in _nodes(expr)
+        if isinstance(n, Expr)
+    )
+
+
+def _known_true(tc: Any, cond: Expr, holds: bool) -> List[Expr]:
+    """The comparisons that are true when `cond` evaluates to `holds`."""
+    if isinstance(cond, BinExpr) and cond.op == ("&&" if holds else "||"):
+        return _known_true(tc, cond.left, holds) + _known_true(tc, cond.right, holds)
+    if holds:
+        return [cond]
+    opposite = {"==": "!=", "!=": "==", "<": ">=", ">=": "<", ">": "<=", "<=": ">"}.get(
+        cond.op if isinstance(cond, BinExpr) else ""
+    )
+    if opposite is None:
+        return []
+    ty = tc.type_of(cond.left)
+    if opposite not in ("==", "!=") and (ty is None or not is_int_type(ty)):
+        return []  # a NaN is on neither side of an ordering
+    return [replace(cond, op=opposite)]
+
+
+def _entered_loops(tc: Any, cond: Expr, body: Block) -> Set[int]:
+    """The `while` loops of `body` that are sure to run at least once: each part
+    of their condition was tested on the way to them, by the outer condition or
+    by an `if` that leaves (`continue`, `break`, `return`), and only new
+    variables have been bound since."""
+    entered: Set[int] = set()
+    known = {_shape(c): c for c in _known_true(tc, cond, True)} if _reads_only(cond) else {}
+    for st in body.stmts:
+        branch = st.expr if isinstance(st, ExprStmt) else None
+        if isinstance(st, WhileStmt):
+            if not st.cond_inits and _reads_only(st.cond):
+                if all(_shape(c) in known for c in _known_true(tc, st.cond, True)):
+                    entered.add(id(st))
+            known = {}
+        elif isinstance(st, LetStmt) and st.init is not None and _reads_only(st.init):
+            new = {n.name for n in _nodes(st.bind) if isinstance(n, IdentBind)}
+            known = {
+                k: c for k, c in known.items()
+                if not any(isinstance(n, IdentExpr) and n.name in new for n in _nodes(c))
+            }
+        elif (
+            isinstance(branch, IfExpr)
+            and branch.else_branch is None
+            and not branch.cond_inits
+            and _reads_only(branch.cond)
+            and branch.then_block.stmts
+            and isinstance(branch.then_block.stmts[-1], (ContinueStmt, BreakStmt, ReturnStmt))
+            and branch.then_block.tail_expr is None
+        ):
+            known.update((_shape(c), c) for c in _known_true(tc, branch.cond, False))
+        else:
+            known = {}
+    return entered
+
+
+def _never_negative(tc: Any, e: Expr) -> bool:
+    """`e` cannot be below zero: an unsigned value that a cast keeps whole, a mask,
+    a remainder of an unsigned value, or a sum of such."""
+    if isinstance(e, LitExpr):
+        return e.kind == "int" and isinstance(e.value, int) and e.value >= 0
+    ty = tc.type_of(e)
+    if ty is None or not is_int_type(ty):
+        return False
+    low, high = int_type_bounds(ty)
+    if isinstance(e, CastExpr):
+        inner: Optional[Expr] = e.expr
+    elif isinstance(e, CallExpr) and len(e.args) == 1 and getattr(tc.call_targets.get(id(e)), "kind", "") == "builtin":
+        inner = e.args[0] if isinstance(e.callee, IdentExpr) and e.callee.name in ("i32", "i64", "u32", "u64") else None
+        if inner is None:
+            return False
+    else:
+        inner = None
+    if inner is not None:
+        it = tc.type_of(inner)
+        if it is None or not is_int_type(it):
+            return False
+        if is_unsigned_int_type(it) and int_type_bounds(it)[1] <= high:
+            return True
+        if isinstance(inner, BinExpr) and inner.op in ("&", "%"):
+            mask = inner.right
+            if isinstance(mask, LitExpr) and isinstance(mask.value, int) and 0 <= mask.value <= high:
+                return inner.op == "&" or is_unsigned_int_type(it)
+        return False
+    if low == 0:
+        return True
+    if isinstance(e, BinExpr) and e.op == "&":
+        return any(_never_negative(tc, side) for side in (e.left, e.right) if isinstance(side, LitExpr))
+    if isinstance(e, BinExpr) and e.op == "+":
+        return _never_negative(tc, e.left) and _never_negative(tc, e.right)
+    return False
+
+
 class _FnBodyWalker:
     """Walks a function body to extract symbolic stack traces, loop bounds, and recursive calls."""
 
@@ -3587,6 +3699,7 @@ class _FnBodyWalker:
         self.pos_vars: Set[str] = set()
         self.rel_guards: Set[Tuple[str, str, str]] = set()
         self.midpoints: Dict[str, Tuple[str, str]] = {}
+        self._entered: Set[int] = set()  # inner loops of the `while` being checked
         self.var_offsets: Dict[str, Tuple[str, int]] = {}
         self.arr_caps: Dict[str, _SymPoly] = {}
         self.struct_sizes: Dict[str, _SymPoly] = {}
@@ -5118,6 +5231,12 @@ class _FnBodyWalker:
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if zero_net_body and stmt.decreases is None and self._can_infer_decreases(stmt):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+            if zero_net_body and stmt.decreases is None and not self._runs_on_gpu():
+                links = stored_walk_loop(self.tc, stmt)
+                if links is not None:
+                    # Following stored indices: the code generator counts the turns.
+                    object.__setattr__(stmt, "walk_slice", links)
+                    return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if self.unbounded_loop_span is None:
                 cond_str = _format_expr_short(stmt.cond)
                 why = (
@@ -5411,6 +5530,7 @@ class _FnBodyWalker:
         if not candidates:
             return None
 
+        self._entered = _entered_loops(self.tc, cond, body)
         for vname, direction, bpoly in candidates:
             # Verify `vname` is strictly moved in `direction` on ALL non-returning paths of `body`
             res = self._verify_var_progress_block(
@@ -6202,6 +6322,8 @@ class _FnBodyWalker:
                     st.value, vname, direction, op=st.op, pos_step_vars=pos_step_vars
                 )
                 if kind is None:
+                    if self._holds_ground(st, direction):
+                        continue
                     return "BAD"
                 progress = kind
             elif isinstance(st, AssignStmt):
@@ -6243,6 +6365,17 @@ class _FnBodyWalker:
                     )
                 ):
                     return "BAD"
+                if (
+                    progress is None
+                    and id(st) in self._entered
+                    and not any(isinstance(n, (BreakStmt, ContinueStmt)) for n in _nodes(st.body))
+                ):
+                    # It runs at least once: what each of its turns does, the loop does.
+                    inner = self._verify_var_progress_block(
+                        st.body, vname, direction, pos_step_vars=pos_step_vars
+                    )
+                    if inner != "BAD":
+                        progress = inner
             elif isinstance(st, ExprStmt) and isinstance(st.expr, IfExpr):
                 p_if = self._verify_if_progress(
                     st.expr,
@@ -6419,7 +6552,7 @@ class _FnBodyWalker:
             if p == "BAD":
                 return "BAD"
             if p is None and (
-                self._mentions_assign(arm.body, vname)
+                self._may_set_back(arm.body, vname, direction, pos_step_vars)
                 or (
                     not already_progressed
                     and self._contains_continue(arm.body, target_label=loop_label)
@@ -6510,6 +6643,16 @@ class _FnBodyWalker:
             )
         return False
 
+    def _holds_ground(self, st: AssignStmt, direction: str) -> bool:
+        """`pc += i64(x & 3u64)`: no progress, but nothing undone either. A signed
+        counter that overflows traps."""
+        return (
+            direction == "up"
+            and st.op == "+"
+            and _never_negative(self.tc, st.value)
+            and not is_unsigned_int_type(self.tc.type_of(st.target))
+        )
+
     def _may_set_back(self, node: Any, vname: str, direction: str, pos_step_vars: Optional[Set[str]]) -> bool:
         """True unless every write to `vname` under `node` is a step in `direction`.
 
@@ -6522,7 +6665,7 @@ class _FnBodyWalker:
             if isinstance(n, AssignStmt) and isinstance(n.target, IdentExpr) and n.target.name == vname:
                 if self._classify_assign_progress(
                     n.value, vname, direction, op=n.op, pos_step_vars=pos_step_vars
-                ) is None:
+                ) is None and not self._holds_ground(n, direction):
                     return True
             if any(not ci.is_decl and ci.name == vname for ci in getattr(n, "cond_inits", ())):
                 return True
@@ -7388,13 +7531,10 @@ class _FnBodyWalker:
         return _SymPoly(tuple(b_list), cH, cB)
 
     def _ctor_alloc_trace(self, ty: Type, span: SourceSpan) -> _SymTrace:
-        if isinstance(ty, EnumTy) and ty.name in self.tc.enums:
-            einfo = self.tc.enums[ty.name]
-            if einfo.is_recursive:
-                return _SymTrace.alloc(_SymPoly.const(ZC_IM_CELL_BYTES))
-            return _SymTrace.alloc(
-                _SymPoly.const(c_size_estimate(ty, self.tc.enums, self.tc.structs))
-            )
+        """Only a recursive enum takes a cell of region memory; any other one is a
+        plain value, as a struct is."""
+        if isinstance(ty, EnumTy) and ty.name in self.tc.enums and self.tc.enums[ty.name].is_recursive:
+            return _SymTrace.alloc(_SymPoly.const(ZC_IM_CELL_BYTES))
         return _SymTrace.empty()
 
     def _bind_pattern_subterms(self, pat: Pattern, root_param: str) -> None:

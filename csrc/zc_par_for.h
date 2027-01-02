@@ -167,6 +167,9 @@ static ZcParPool g_zc_par_pool = {
 
 ZC_PAR_UNUSED
 static void *zc_par_pool_worker_main(void *arg) {
+#ifdef ZC_STACK_GUARD_THREAD
+    ZC_STACK_GUARD_THREAD();
+#endif
     ZcParPoolWorkerArg *wa = (ZcParPoolWorkerArg *)arg;
     uint32_t wid = wa->worker_id;
     ZcParPool *pool = wa->pool;
@@ -311,6 +314,9 @@ static inline void zc_par_pool_destroy(ZcParPool *pool) {
 }
 
 static inline void *zc_par_pthread_trampoline(void *arg) {
+#ifdef ZC_STACK_GUARD_THREAD
+    ZC_STACK_GUARD_THREAD();
+#endif
     ZcParTaskSlot *slot = (ZcParTaskSlot *)arg;
     slot->fn(slot->chunk_lo, slot->chunk_hi, slot->worker_id, slot->ctx);
     return NULL;

@@ -13,6 +13,9 @@ Then what a call does depends on `p` alone, and a call that recurses has `p` in
 `0..S.len`. Two such calls with the same `p` inside one another would repeat for
 ever. So a run that ends never nests more than `S.len` of them, and a run that
 nests more never ends: trapping there refuses no terminating execution.
+
+A recursion that also changes the slice, as inserting into a tree does, is
+bounded the same way by `find_stored_walk`: see there.
 """
 
 from __future__ import annotations
@@ -265,26 +268,10 @@ def find_index_walk(tc: Any, fn_defs: Dict[str, FnDef], fdef: FnDef) -> Tuple[st
             target, _ = walk.callee(node)
             if target == fdef.name:
                 calls.append(node)
-            elif target is not None and _reaches(target, fdef.name, set()):
+            elif target is not None and _reaches(walk, fn_defs, target, fdef.name, set()):
                 raise _Mutual()
         for c in _children(node):
             _scan(c)
-
-    def _reaches(start: str, goal: str, seen: Set[str]) -> bool:
-        if start == goal:
-            return True
-        if start in seen:
-            return False
-        seen.add(start)
-        stack: List[Any] = [fn_defs[start].body]
-        while stack:
-            node = stack.pop()
-            if isinstance(node, CallExpr):
-                target, _ = walk.callee(node)
-                if target is not None and _reaches(target, goal, seen):
-                    return True
-            stack.extend(_children(node))
-        return False
 
     try:
         _scan(fdef.body)
@@ -360,13 +347,212 @@ def find_index_walk(tc: Any, fn_defs: Dict[str, FnDef], fdef: FnDef) -> Tuple[st
     return tuple(n for n in names if n in used)
 
 
+def find_stored_walk(tc: Any, fn_defs: Dict[str, FnDef], fdef: FnDef) -> Tuple[str, ...]:
+    """The slices that limit a self-recursion which follows indices stored in
+    them, such as inserting into or removing from a tree kept in an array:
+
+    * every call to itself passes at least one value read from a slice `S`
+      (`S[t].left`, or a variable bound to it and never assigned),
+    * `S` is a parameter, passed on unchanged, and so is every argument that is
+      not read from a slice (`key`, `&out`),
+    * no condition reads a parameter the function assigns, and
+    * a function that writes into a slice stores back what a call to itself
+      returned (`S[t].left = insert(S, S[t].left, n)`).
+
+    Nothing shows that the stored indices form a tree, and the function may change
+    them, so this is a limit checked at run time and not a proof: the run stops
+    with a message when the calls nest more than `S.len` deep, which a well
+    formed tree never does. Either way the run ends.
+    """
+    finfo = tc.fns.get(fdef.name)
+    if finfo is None or fdef.body is None or any(a.name in ("memo", "memo_ring") for a in fdef.attrs):
+        return ()
+    walk = _Walk(tc, fn_defs, {})
+    names = [p.name for p in finfo.params]
+    slices = {p.name for p in finfo.params if isinstance(p.ty, (SliceTy, FixedArrayTy))}
+    lets: Dict[str, Optional[Expr]] = {}  # None once bound twice or assigned
+    calls: List[CallExpr] = []
+    assigned: Set[str] = set()
+    tested: Set[str] = set()
+    written: List[Expr] = []  # values stored into a slice
+    returned: List[Tuple[str, Expr]] = []  # every `name := value`
+    stack: List[Any] = [fdef.body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+            name = node.bind.name
+            lets[name] = None if name in lets or name in names else node.init
+            returned.append((name, node.init))
+        elif isinstance(node, AssignStmt):
+            root = node.target
+            while isinstance(root, (IndexExpr, FieldExpr)):
+                root = root.target
+            if isinstance(node.target, IdentExpr):
+                lets[node.target.name] = None
+                assigned.add(node.target.name)
+            elif isinstance(root, IdentExpr) and root.name in slices:
+                written.append(node.value)
+        elif isinstance(node, (IfExpr, TernaryExpr, WhileStmt)):
+            tested |= _names_used(node.cond)
+        elif isinstance(node, MatchExpr):
+            tested |= _names_used(node.scrutinee)
+        if isinstance(node, ForStmt):
+            lets[node.var] = None
+        elif isinstance(node, CallExpr):
+            target, _ = walk.callee(node)
+            if target == fdef.name:
+                calls.append(node)
+            elif target is not None and _reaches(walk, fn_defs, target, fdef.name, set()):
+                return ()
+        stack.extend(_children(node))
+    if tested & assigned & set(names):
+        return ()
+
+    def _from_self(e: Any) -> bool:
+        while isinstance(e, (CastExpr, FieldExpr, TupleIndexExpr)):
+            e = e.expr if isinstance(e, CastExpr) else e.target
+        if isinstance(e, IdentExpr):  # any branch may bind the name
+            return any(name == e.name and _is_self(value) for name, value in returned)
+        return _is_self(e)
+
+    def _is_self(e: Any) -> bool:
+        return isinstance(e, CallExpr) and walk.callee(e)[0] == fdef.name
+
+    if written and not any(_from_self(v) for v in written):
+        return ()
+
+    def _stored_in(e: Optional[Expr]) -> Optional[str]:
+        """The slice parameter whose element `e` is, or None."""
+        while isinstance(e, (CastExpr, FieldExpr, TupleIndexExpr)):
+            e = e.expr if isinstance(e, CastExpr) else e.target
+        if isinstance(e, IdentExpr):
+            bound_to = lets.get(e.name)
+            lets[e.name] = None  # a binding that names itself ends here
+            found = _stored_in(bound_to)
+            lets[e.name] = bound_to
+            return found
+        if isinstance(e, IndexExpr):
+            root = e.target
+            while isinstance(root, (IndexExpr, FieldExpr)):
+                root = root.target
+            if isinstance(root, IdentExpr) and root.name in slices:
+                return root.name
+        return None
+
+    used: Set[str] = set()
+    for call in calls:
+        _, args = walk.callee(call)
+        if len(args) != len(names):
+            return ()
+        kept = {n for a, n in zip(args, names) if isinstance(a, IdentExpr) and a.name == n}
+        found = [_stored_in(a) for a in args]
+        for a, n, src in zip(args, names, found):
+            same = a.operand if isinstance(a, UnaryExpr) and a.op in ("&", "&mut") else a
+            if src is None and not (isinstance(same, IdentExpr) and same.name == n):
+                return ()  # a growing depth or budget could make coming back correct
+        read = {src for src, p in zip(found, finfo.params) if is_int_type(p.ty)} & kept
+        if not read:
+            return ()
+        used.add(min(read))
+    return tuple(n for n in names if n in used)
+
+
+def stored_walk_loop(tc: Any, stmt: WhileStmt) -> Optional[str]:
+    """The slice whose stored indices `while` follows, or None:
+
+        while t >= 0 { .. t = if key < S[t].key { S[t].left } else { S[t].right } }
+
+    A statement of the body, reached on every turn, sets the one variable of the
+    condition that the loop changes to a value read from `S`, and `S` is not
+    assigned in the loop. As
+    for a recursion, the generated code stops after `S.len` turns.
+    """
+    inside: List[Any] = [stmt.body]
+    assigned: Set[str] = set()
+    while inside:
+        node = inside.pop()
+        if isinstance(node, AssignStmt) and isinstance(node.target, IdentExpr):
+            assigned.add(node.target.name)
+        elif isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+            assigned.add(node.bind.name)
+        inside.extend(_children(node))
+    tested: Set[str] = set()
+    inside = [stmt.cond]
+    while inside:
+        node = inside.pop()
+        if isinstance(node, IdentExpr):
+            tested.add(node.name)
+        inside.extend(_children(node))
+
+    def _leaves(e: Any) -> List[Any]:
+        if isinstance(e, Block):
+            return _leaves(e.tail_expr) if e.tail_expr is not None else [None]
+        if isinstance(e, IfExpr):
+            return _leaves(e.then_block) + _leaves(e.else_branch)
+        if isinstance(e, TernaryExpr):
+            return _leaves(e.then_expr) + _leaves(e.else_expr)
+        if isinstance(e, MatchExpr):
+            return [leaf for arm in e.arms for leaf in _leaves(arm.body)]
+        return [e]
+
+    def _source(e: Any) -> Optional[str]:
+        while isinstance(e, (CastExpr, FieldExpr, TupleIndexExpr)):
+            e = e.expr if isinstance(e, CastExpr) else e.target
+        if not isinstance(e, IndexExpr):
+            return None
+        root = e.target
+        while isinstance(root, (IndexExpr, FieldExpr)):
+            root = root.target
+        if not isinstance(root, IdentExpr) or root.name in assigned:
+            return None
+        return root.name if isinstance(tc.type_of(root), (SliceTy, FixedArrayTy)) else None
+
+    for st in stmt.body.stmts:
+        if isinstance(st, ContinueStmt) or any(isinstance(n, ContinueStmt) for n in _all(st)):
+            return None  # a turn could skip the step
+        if isinstance(st, AssignStmt) and st.op is None and isinstance(st.target, IdentExpr):
+            # Another tested counter could make coming back to an index correct.
+            if tested & assigned == {st.target.name}:
+                found = {_source(leaf) for leaf in _leaves(st.value)}
+                if len(found) == 1 and None not in found:
+                    return found.pop()
+    return None
+
+
+def _all(node: Any) -> List[Any]:
+    out, stack = [], [node]
+    while stack:
+        n = stack.pop()
+        out.append(n)
+        stack.extend(_children(n))
+    return out
+
+
+def _reaches(walk: "_Walk", fn_defs: Dict[str, FnDef], start: str, goal: str, seen: Set[str]) -> bool:
+    """Whether `start` can call `goal`, directly or through others."""
+    if start == goal:
+        return True
+    if start in seen:
+        return False
+    seen.add(start)
+    stack: List[Any] = [fn_defs[start].body]
+    while stack:
+        node = stack.pop()
+        if isinstance(node, CallExpr):
+            target, _ = walk.callee(node)
+            if target is not None and _reaches(walk, fn_defs, target, goal, seen):
+                return True
+        stack.extend(_children(node))
+    return False
+
+
 class _Mutual(Exception):
     pass
 
 
-def _names_used(block: Block) -> Set[str]:
+def _names_used(root: Any) -> Set[str]:
     out: Set[str] = set()
-    stack: List[Any] = [block]
+    stack: List[Any] = [root]
     while stack:
         node = stack.pop()
         if isinstance(node, IdentExpr):

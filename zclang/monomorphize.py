@@ -338,6 +338,8 @@ def _subst_type_expr(
         new_sz: Union[int, str] = te.size
         if isinstance(te.size, str) and te.size in const_subst:
             new_sz = const_subst[te.size]
+        elif isinstance(te.size, Expr):
+            new_sz = _const_size(te.size, const_subst)
         return FixedArrayType(elem=new_elem, size=new_sz, span=te.span)
     if isinstance(te, VarArrayType):
         new_cap: Optional[Union[int, str]] = te.cap
@@ -1089,6 +1091,17 @@ _UFCS_BUILTIN_METHODS = frozenset(
 )
 
 
+def _const_size(expr: Expr, const_ints: Dict[str, int]) -> int:
+    value = _eval_const_int(expr, const_ints)
+    if value is None or value <= 0:
+        raise ZcError.single(
+            code="E1005",
+            message="an array size must be a positive constant: literals and named `const`s",
+            span=expr.span,
+        )
+    return value
+
+
 def _eval_const_int(expr: Expr, const_ints: Dict[str, int]) -> Optional[int]:
     if isinstance(expr, LitExpr) and expr.kind in ("int", "byte") and isinstance(expr.value, int):
         return expr.value
@@ -1260,8 +1273,6 @@ class _Monomorphizer:
                     self._check_type_expr_const_visibility(a)
 
     def _subst_global_const_te(self, te: TypeExpr) -> TypeExpr:
-        if not self.const_ints:
-            return te
         self._check_type_expr_const_visibility(te)
         return _subst_type_expr(te, {}, self.const_ints, None)
 
@@ -2937,6 +2948,8 @@ class _Monomorphizer:
             if isinstance(cnt, str) and cnt in self.const_ints:
                 self._check_const_visibility(cnt, expr.span)
                 cnt = self.const_ints[cnt]
+            elif isinstance(cnt, Expr):
+                cnt = _const_size(cnt, self.const_ints)
             rt = (
                 FixedArrayTy(vt, cnt)
                 if (isinstance(cnt, int) and vt != UNKNOWN_TY)
