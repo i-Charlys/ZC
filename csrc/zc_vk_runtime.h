@@ -172,6 +172,9 @@ typedef struct {
 } ZcVkTeamPick;
 
 /* One shader. The compiler emits one static instance per loop. */
+/* The program's own `par for` dispatcher, as a build without --vulkan runs it. */
+typedef void (*ZcVkHostRun)(int64_t lo, int64_t hi, ZcParRangeFn fn, void *ctx, uint32_t *chunks);
+
 typedef struct ZcVkKernel_ {
     const uint32_t *words;
     size_t bytes;
@@ -192,6 +195,7 @@ typedef struct ZcVkKernel_ {
     uint64_t seen_rows;     /* the size and time of the last run waited for */
     uint64_t seen_ns;
     ZcVkTeamPick team;
+    ZcVkHostRun host; /* NULL: the threads below take every run */
     ZcSplitGroup split[48]; /* what auto mode learned, per amount of work (power of two) */
     int warm; /* set up on the side: 0 not asked, 1 under way, 2 ready, -1 not usable */
     uint64_t warm_bytes[ZC_VK_MAX_ARGS]; /* buffer sizes to prepare */
@@ -559,10 +563,21 @@ static inline void zc_vk_team_timed(ZcVkTeamPick *p, int kept, uint64_t ns) {
 }
 #endif
 
+/* Whether `host` takes a run of `rows` on the CPU: a loop that does not use the
+ * device then costs what it costs without --vulkan. Under 128 rows `par for`
+ * runs on one thread, however long a row is. */
+static inline int zc_vk_as_host(ZcVkHostRun host, int64_t rows) {
+    return host != NULL && rows >= 128 && getenv("ZC_VK_TEAM") == NULL && getenv("ZC_VK_THREADS") == NULL;
+}
+
 /* Threads take small runs of rows as they finish, so that slow cores do not
  * hold back the fast ones. */
 static inline void zc_vk_cpu_run(int64_t lo, int64_t hi, ZcParRangeFn fn, void *ctx, uint64_t cost,
-                                 ZcVkTeamPick *pick) {
+                                 ZcVkTeamPick *pick, ZcVkHostRun host) {
+    if (zc_vk_as_host(host, hi - lo)) {
+        host(lo, hi, fn, ctx, NULL);
+        return;
+    }
     const uint32_t nthreads = zc_vk_threads();
 #ifdef ZC_VK_AVAILABLE
     if (nthreads > 1 && hi - lo > zc_vk_grain(cost)) {
@@ -594,15 +609,16 @@ static inline void zc_vk_trace_cpu(int64_t lo, int64_t hi, const char *why) {
 }
 
 /* A loop with no shader. */
-static inline void zc_vk_all_cpu(int64_t lo, int64_t hi, ZcParRangeFn fn, void *ctx, const char *why) {
+static inline void zc_vk_all_cpu(int64_t lo, int64_t hi, ZcParRangeFn fn, void *ctx, const char *why,
+                                 ZcVkHostRun host) {
     zc_vk_trace_cpu(lo, hi, why);
-    zc_vk_cpu_run(lo, hi, fn, ctx, 1u, NULL);
+    zc_vk_cpu_run(lo, hi, fn, ctx, 1u, NULL, host);
 }
 
 static inline void zc_vk_kernel_on_cpu(ZcVkKernel *k, int64_t lo, int64_t hi, ZcParRangeFn fn, void *ctx,
                                        const char *why) {
     zc_vk_trace_cpu(lo, hi, why);
-    zc_vk_cpu_run(lo, hi, fn, ctx, zc_vk_cost(k), &k->team);
+    zc_vk_cpu_run(lo, hi, fn, ctx, zc_vk_cost(k), &k->team, k->host);
 }
 
 #ifdef ZC_VK_AVAILABLE
@@ -1692,6 +1708,14 @@ static inline void zc_vk_cold_lead(ZcVkRows *rows, void *arg) {
 }
 
 static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi, int hand_over) {
+    /* Unless the device may join this very call (ZC_VK_LONG), the rows run as
+     * without --vulkan while the device is set up beside them. */
+    if (zc_vk_as_host(l->k->host, hi - lo) && !(hand_over && zc_vk_env("ZC_VK_LONG", 0) != 0)) {
+        zc_vk_start_setup(l->k, l->args, l->push, lo, hi, 0);
+        l->k->host(lo, hi, l->fn, l->ctx, NULL);
+        zc_vk_trace_cpu(lo, hi, zc_vk_warm(l->k) == -1 ? "no usable Vulkan device" : "the device is being set up");
+        return;
+    }
     ZcVkRows rows;
     zc_vk_rows_open(&rows, lo, hi, l->fn, l->ctx, zc_vk_cost(l->k));
     ZcVkColdStart cold = {l, lo, hi, hi, hand_over};
@@ -2004,7 +2028,7 @@ static inline void zc_vk_race_run(ZcVkLoop *l, int64_t lo, int64_t hi) {
     int64_t first = (lo + local - 1) / local * local;
     first = first < hi ? first : hi;
     if (first > lo) {
-        zc_vk_cpu_run(lo, first, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team);
+        zc_vk_cpu_run(lo, first, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team, l->k->host);
     }
     if (first >= hi) {
         return;
@@ -2021,12 +2045,13 @@ static inline void zc_vk_race_run(ZcVkLoop *l, int64_t lo, int64_t hi) {
             return;
         }
     }
-    zc_vk_cpu_run(first, hi, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team);
+    zc_vk_cpu_run(first, hi, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team, l->k->host);
 }
 
 static inline void zc_vk_split_cpu(void *ctx, uint64_t first, uint64_t count) {
     ZcVkLoop *l = (ZcVkLoop *)ctx;
-    zc_vk_cpu_run((int64_t)first, (int64_t)(first + count), l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team);
+    zc_vk_cpu_run((int64_t)first, (int64_t)(first + count), l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team,
+                  l->k->host);
 }
 
 static inline uint64_t zc_vk_split_submit(void *ctx, uint32_t group, uint64_t first, uint64_t count) {
@@ -2045,7 +2070,7 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
     int64_t first = (lo + local - 1) / local * local;
     first = first < hi ? first : hi;
     if (first > lo) {
-        zc_vk_cpu_run(lo, first, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team);
+        zc_vk_cpu_run(lo, first, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team, l->k->host);
     }
     if (first >= hi) {
         return;
@@ -2053,7 +2078,7 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
     /* What was learned belongs to one loop at a time. */
     static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
     if (pthread_mutex_trylock(&lock) != 0) {
-        zc_vk_cpu_run(first, hi, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team); /* the device is taken */
+        zc_vk_cpu_run(first, hi, l->fn, l->ctx, zc_vk_cost(l->k), &l->k->team, l->k->host); /* the device is taken */
         return;
     }
     /* learned per size of the whole loop, even when setup let the CPU start it */

@@ -20700,7 +20700,9 @@ class _C11Codegen:
             and all(f.name in scalars for f in bundle.spirv_push_constants if f.offset != 0)
         )
         if not ready:
-            self._emit_line(f"zc_vk_all_cpu({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, \"loop not eligible\");")
+            self._emit_line(
+                f"zc_vk_all_cpu({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, \"loop not eligible\", zc_par_dispatch_4);"
+            )
             return
         words = f"zc_gpu_src_zc_gpu_for_{pid}_spirv_words"
         from zclang.gpu_vulkan import cost_c, reach_c
@@ -20732,7 +20734,7 @@ class _C11Codegen:
         push_var = self._fresh_tmp("vk_push")
         self._emit_line(
             f"static ZcVkKernel {kern} = {{.words = (const uint32_t *){words}, .bytes = sizeof({words}), "
-            f".local = {local}u, .nargs = {len(bindings)}u, .push_words = {push_words}u}};"
+            f".local = {local}u, .nargs = {len(bindings)}u, .push_words = {push_words}u, .host = zc_par_dispatch_4}};"
         )
         self._emit_line(f"ZcVkArg {args_var}[] = {{{', '.join(args)}}};")
         self._emit_line(f"uint32_t {push_var}[] = {{{', '.join(push)}}};")
