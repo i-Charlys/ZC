@@ -203,7 +203,8 @@ jobs:
 
           python -B scripts/zc_ci_verify.py --zero-malloc-audit --check-docs-truth
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B scripts/zc_ci_verify.py --run-tests-dir --portable-only
+          # test_ai_oracle_cli.py alone takes 130 to over 180 seconds on this runner.
+          python -B scripts/zc_ci_verify.py --run-tests-dir --portable-only --timeout 420
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B python/test_zc_lsp_and_fmt.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

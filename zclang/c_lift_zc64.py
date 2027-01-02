@@ -645,7 +645,7 @@ class _Fn:
         if isinstance(e, CUnaryOp):
             return self.unary(e)
         if isinstance(e, CAssign):
-            return self.assign(e), self.expr(e.target)[1], None
+            return self.assign(e), self.peek(e.target)[1], None  # typing it must not run it again
         if isinstance(e, CCast):
             if e.target_type.kind == "void" and not e.target_type.ptr_depth:
                 s, _, _ = self.expr(e.expr)
@@ -1727,7 +1727,7 @@ class _Fn:
             self.emit("}")
             return
         if isinstance(other, CIf):
-            mark, saved = len(self.out), self.pre
+            mark, saved = len(self.out), list(self.pre)
             self.if_chain(other, "} else if")
             # A side effect in the nested condition cannot sit between `}` and `else`.
             if not self.out[mark].lstrip().startswith("} else if"):

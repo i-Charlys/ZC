@@ -17,8 +17,10 @@ import re
 from typing import List, Optional
 
 _MACROS = r"""
+/* MinGW GCC does not align the stack for 32 and 64 byte vectors (GCC bug 54412). */
 #if defined(__x86_64__) && defined(__GNUC__) && !defined(__TINYC__) && \
-    defined(__OPTIMIZE__) && !defined(ZC_NO_SIMD_CLONES)
+    defined(__OPTIMIZE__) && !defined(ZC_NO_SIMD_CLONES) && \
+    !(defined(_WIN32) && !defined(__clang__))
 #define ZC_DOT_CPU __builtin_cpu_supports("avx2")
 typedef unsigned long long zc_dot_y __attribute__((vector_size(32)));
 typedef unsigned long long zc_dot_z __attribute__((vector_size(64)));
