@@ -3778,6 +3778,8 @@ class _C11Codegen:
                     f"{self._c_type(p.ty)} zv_{_mangle_ident(p.name)}"
                     for p in ext.params
                 )
+                if ext.is_variadic:
+                    p_str += ", ..."
             extern_protos.append(f"extern {ret_c} {ext.name}({p_str});")
 
         for item in self.prog.items:

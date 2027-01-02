@@ -89,6 +89,7 @@ class TokenKind(str, Enum):
     FAT_ARROW = "=>"
     ARROW = "->"
     DOT_DOT_EQ = "..="
+    ELLIPSIS = "..."
     DOT_DOT = ".."
     EQ_EQ = "=="
     BANG_EQ = "!="
@@ -235,6 +236,7 @@ _THREE_CHAR_TOKENS: Dict[str, TokenKind] = {
     "<<=": TokenKind.SHL_EQ,
     ">>=": TokenKind.SHR_EQ,
     "..=": TokenKind.DOT_DOT_EQ,
+    "...": TokenKind.ELLIPSIS,
 }
 
 _TWO_CHAR_TOKENS: Dict[str, TokenKind] = {
