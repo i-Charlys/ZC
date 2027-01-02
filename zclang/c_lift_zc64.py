@@ -261,6 +261,13 @@ def _zc_bytes(text: str) -> str:
     return '"' + "".join(out) + '"'
 
 
+def _is_zero(e: CExpr) -> bool:
+    """`0`, or braces that only hold zeros."""
+    if isinstance(e, CInitList):
+        return all(_is_zero(item) for item in e.items)
+    return isinstance(e, CIntLit) and e.value == 0
+
+
 def _is_test(e: CExpr) -> bool:
     """True if C gives `e` the type `int` for being a truth value."""
     if isinstance(e, CBinOp):
@@ -692,7 +699,7 @@ class _Fn:
             c = self.cond(e.cond)
             _, t1, l1 = self.peek(e.then_expr)
             _, t2, l2 = self.peek(e.else_expr)
-            if t1.is_address:
+            if t1.is_address or t1.base == "struct":
                 dst = t1
             elif t2.is_address:
                 dst = t2
@@ -711,6 +718,10 @@ class _Fn:
             for sub in e.exprs[:-1]:
                 self.effect(sub)
             return self.expr(e.exprs[-1])
+        if isinstance(e, CInitList) and e.target_type is not None and not e.target_type.array_dims:
+            ty = self.ctype(e.target_type)
+            if ty.base == "struct" and not ty.ptr:
+                return self.compound(e, ty), ty, None
         raise ZC64Error(f"unsupported C expression {type(e).__name__} in `{self.fn.name}`")
 
     def peek(self, e: CExpr) -> Tuple[str, Ty, Optional[int]]:
@@ -1274,6 +1285,17 @@ class _Fn:
         self.scope[st.name] = ty
         self.emit(f"{name}: {ty.zc()} := {init}")
 
+    def compound(self, e: CInitList, ty: Ty) -> str:
+        """`(struct T){ ... }`: a zeroed temporary, filled, then read as a value."""
+        out, depth, earlier = self.out, self.depth, self.pre
+        self.out, self.pre, self.depth = [], [], 0
+        name = self.tr.fresh("_lit")
+        self.declare_struct(CVarDecl(name=name, type=e.target_type, init=e), ty)
+        self.flush()
+        built = self.out
+        self.out, self.depth, self.pre = out, depth, earlier + built
+        return f"raw_read({name})"
+
     def declare_inferred(self, st: CVarDecl) -> None:
         """`__auto_type x = e;`: the type of `e`, as a value."""
         if st.init is None or isinstance(st.init, CInitList):
@@ -1383,10 +1405,16 @@ class _Fn:
         copy = None
         if st.init is not None and not isinstance(st.init, CInitList):
             copy = self.value(st.init, ty)
-        elif st.init is not None:
+        elif st.init is not None and not _is_zero(st.init):
             order = list(agg.members)
+            # Positional values go by declaration: not past an anonymous member, which
+            # this list of names does not follow, nor after a `.member =`.
+            declared = self.tr.declaration(ty.name)[1]
+            plain = next((i for i, f in enumerate(declared) if f.is_anonymous or not f.name), len(declared))
             for i, item in enumerate(st.init.items):
                 d = st.init.designators[i] if st.init.designators else None
+                if d is None and (i >= plain or any(st.init.designators[:i])) or d is not None and "[" in d:
+                    raise ZC64Error(f"this initializer of `{st.name}` is not supported yet")
                 stores.append((d.lstrip(".") if d else order[i], item))
         self.flush()
         self.scope[st.name] = ty
@@ -1395,12 +1423,28 @@ class _Fn:
         self.emit(f"{name} := as_ptr({name}_mem) as *{ty.name}")
         if copy is not None:
             self.emit(f"raw_write({name}, {copy})")
-        for field, item in stores:
-            if isinstance(item, CIntLit) and item.value == 0:
+        written: Set[str] = set()
+        for path, item in stores:
+            if _is_zero(item) and not written:
                 continue  # the memory is already zero
-            target = CMember(base=CIdent(name=st.name), field=field, is_arrow=False)
+            target: CExpr = CIdent(name=st.name)
+            owner = agg
+            *outer, last = path.split(".")
+            for field in outer:
+                target = CMember(base=target, field=field, is_arrow=False)
+                owner = self.tr.aggregate(self.tr.member_type(owner, field).name)
+            member = owner.members.get(last)
+            array = member is not None and member.ctype is not None and bool(member.ctype.array_dims)
+            if array and _is_zero(item) and path not in written:
+                continue
+            if member is None or array:
+                raise ZC64Error(f"initializing `{ty.name}.{path}` is not supported yet")
+            if isinstance(item, CInitList) and item.target_type is None:
+                item = replace(item, target_type=member.ctype)
+            target = CMember(base=target, field=last, is_arrow=False)
             self.effect(CAssign(op="=", target=target, value=item))
             self.flush()
+            written.add(path)
 
     def loop(self, cond: Optional[CExpr], body: CStmt, step: Optional[CExpr], test_first: bool) -> None:
         has_continue = any(isinstance(n, CContinue) for n in _walk(body))

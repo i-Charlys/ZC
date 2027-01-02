@@ -74,6 +74,12 @@ ORIG(errseq_set); ORIG(errseq_sample); ORIG(errseq_check); ORIG(errseq_check_and
 ORIG(minmax_running_max); ORIG(minmax_running_min);
 ORIG(get_option); ORIG(get_options); ORIG(memparse); ORIG(parse_option_str); ORIG(next_arg);
 ORIG(argv_split); ORIG(argv_free); ORIG(__memcat_p);
+extern char *stpcpy(char *__restrict__ dest, const char *__restrict__ src);
+ORIG(bcmp); ORIG(memchr); ORIG(memchr_inv); ORIG(memcmp); ORIG(memscan); ORIG(sized_strscpy);
+ORIG(stpcpy); ORIG(strcasecmp); ORIG(strcat); ORIG(strchr); ORIG(strchrnul); ORIG(strcmp);
+ORIG(strcpy); ORIG(strcspn); ORIG(strlcat); ORIG(strlen); ORIG(strncasecmp); ORIG(strncat);
+ORIG(strnchr); ORIG(strnchrnul); ORIG(strncmp); ORIG(strncpy); ORIG(strnlen); ORIG(strnstr);
+ORIG(strpbrk); ORIG(strrchr); ORIG(strsep); ORIG(strspn); ORIG(strstr);
 ORIG(hex_to_bin); ORIG(hex2bin); ORIG(bin2hex); ORIG(hex_dump_to_buffer);
 ORIG(LZ4_decompress_safe); ORIG(LZ4_decompress_safe_partial); ORIG(LZ4_decompress_fast);
 ORIG(LZ4_decompress_safe_usingDict); ORIG(LZ4_decompress_fast_usingDict);
@@ -1057,6 +1063,60 @@ static void diff_lz4(struct kunit *test)
 	}
 }
 
+static void diff_string(struct kunit *test)
+{
+	static const char letters[] = "aAbB \xe9,";
+	static char x[128], y[128], d1[256], d2[256];
+	int i;
+
+	for (i = 0; i < 20000; i++) {
+		int n = below(20), c = below(4) ? letters[below(sizeof(letters) - 1)] : 0;
+		int off = below(8), len = below(100);
+		char *p1, *p2, *q1, *q2;
+
+		text(x, 40, letters);
+		text(y, below(2) ? 4 : 40, letters);
+#define STR(f, ...) SAME((long)f(__VA_ARGS__), (long)zcorig_##f(__VA_ARGS__))
+		STR(strlen, x); STR(strnlen, x, n); STR(strcmp, x, y); STR(strncmp, x, y, n);
+		STR(strcasecmp, x, y); STR(strncasecmp, x, y, n); STR(memcmp, x, y, n);
+		STR(bcmp, x, y, n); STR(strchr, x, c); STR(strchrnul, x, c); STR(strrchr, x, c);
+		STR(strnchr, x, n, c); STR(strnchrnul, x, n, c); STR(strstr, x, y);
+		STR(strnstr, x, y, n); STR(strpbrk, x, y); STR(strspn, x, y); STR(strcspn, x, y);
+		STR(memchr, x, c, n); STR(memscan, x, c, n); STR(memchr_inv, x, c, n);
+		STR(memchr_inv, x + off, x[0], len);
+		memset(d1, 'q', 128);
+		d1[below(128)] ^= 1;
+		STR(memchr_inv, d1 + off, 'q', len);
+/* The same destination for both: the result and every byte written must agree. */
+#define STR_WRITE(f, ...) do {						\
+	long r1, r2;							\
+	memset(d1, 'z', sizeof(d1));					\
+	memcpy(d1, y, strlen(y) + 1);					\
+	memcpy(d2, d1, sizeof(d1));					\
+	{ char *d = d1; r1 = (long)f(__VA_ARGS__); if ((unsigned long)(r1 - (long)d1) < sizeof(d1)) r1 -= (long)d1; }	\
+	{ char *d = d2; r2 = (long)zcorig_##f(__VA_ARGS__); if ((unsigned long)(r2 - (long)d2) < sizeof(d2)) r2 -= (long)d2; } \
+	SAME(r1, r2);							\
+	SAME_MEM(d1, d2, sizeof(d1));					\
+} while (0)
+		STR_WRITE(strcpy, d, x);
+		STR_WRITE(stpcpy, d, x);
+		STR_WRITE(strncpy, d, x, n);
+		STR_WRITE(strcat, d, x);
+		STR_WRITE(strncat, d, x, n);
+		STR_WRITE(strlcat, d, x, n + 40);
+		STR_WRITE(sized_strscpy, d, x, n);
+		STR_WRITE(sized_strscpy, d + off, x + off, n + 20);
+		strcpy(d1, x);
+		strcpy(d2, x);
+		p1 = d1;
+		p2 = d2;
+		q1 = strsep(&p1, y);
+		q2 = zcorig_strsep(&p2, y);
+		SAME(q1 ? q1 - d1 : -1, q2 ? q2 - d2 : -1);
+		SAME(p1 ? p1 - d1 : -1, p2 ? p2 - d2 : -1);
+	}
+}
+
 static int zcdiff_init(struct kunit *test)
 {
 	seed = 0x9e3779b97f4a7c15ULL;
@@ -1084,6 +1144,7 @@ static struct kunit_case zcdiff_cases[] = {
 	KUNIT_CASE(diff_timerqueue),
 	KUNIT_CASE(diff_states),
 	KUNIT_CASE(diff_lz4),
+	KUNIT_CASE(diff_string),
 	{}
 };
 
