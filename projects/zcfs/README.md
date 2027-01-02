@@ -130,6 +130,19 @@ bytes are still read once, from memory, by the process that makes the columns. A
 arrives behind the mount's back is read when first asked. `./check_json.py`
 compares every answer with a full pass while it changes the files.
 
+## A full disk, a power cut
+
+Columns are kept beside the bytes, not instead of them. Once the disk is 80 %
+full they are no longer made, and questions are answered from the bytes. An
+answer that could not be written whole is not kept. A power cut in the middle
+loses nothing of the files; the cache, whose pieces are not forced to the disk
+one by one, is emptied at the next mount.
+
+Columns made later were tried (1 GiB, 4 cores): the copy takes 0.8 s with
+nothing done during it, 3.0 s with the fingerprints only, against 3.65 s now; the
+question asked right after it then takes 4.9 s or 2.8 s instead of 0.25 s. The
+work only moves, and cores that were idle during the copy are lost.
+
 ## Limits
 
 - A file changed in the store, not through the mount, is computed in full at the

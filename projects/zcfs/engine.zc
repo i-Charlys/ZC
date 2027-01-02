@@ -30,6 +30,7 @@ extern "C" {
     fn write(fd: i32, buf: const *void, n: u64) -> i64
     fn ftruncate(fd: i32, size: i64) -> i32
     fn lseek(fd: i32, off: i64, whence: i32) -> i64
+    fn statvfs(path: const *void, out: *void) -> i32
     fn close(fd: i32) -> i32
     fn unlink(path: cstr) -> i32
     fn rename(a: cstr, b: cstr) -> i32
@@ -805,8 +806,8 @@ fn keep(m: u8[], rule: u64, hash_at: u64, size: u64) -> bool {
     if out < 0 => return false
     whole := write(out, as_ptr(m[OUT..OUT + size]), size) == i64(size)
     _ := close(out)
-    ok := move_at(m, tmp, final) == 0
-    if not whole or not ok {
+    // Half an answer, as a full disk leaves, is never put under the name.
+    if not whole or move_at(m, tmp, final) != 0 {
         _ := remove_at(m, tmp)
         return false
     }
@@ -953,6 +954,17 @@ fn work_ahead(m: u8[], i: u64, from: u64, count: u64, worth: u64) {
     }
 }
 
+// The disk that holds the cache is more than 80 % full, as `df` counts it:
+// columns, which are kept beside the bytes and not instead of them, are no longer
+// made.
+fn nearly_full(m: u8[]) -> bool {
+    p := path_cache_dir(m, 7u64)
+    st: u8[256] := [..0]
+    if statvfs(as_ptr(m[p..p + 4096u64]), as_ptr(st)) != 0 => return false
+    used := read_u64_le(st, 16) - read_u64_le(st, 24) // f_blocks - f_bfree
+    used > 4u64 * read_u64_le(st, 32) // f_bavail
+}
+
 // Do the rules' work on what has arrived, before anyone asks. The first new
 // block is answered here, to learn how much the rule keeps; the rest in a
 // process of its own, while the writing goes on.
@@ -962,7 +974,7 @@ fn ahead(m: u8[], i: u64, last: bool) {
     from := g64(m, a + I_FRESH)
     count := g64(m, a + I_COUNT)
     s64(m, a + I_FRESH, count)
-    if from >= count => return
+    if from >= count or nearly_full(m) => return
     worth := 0u64 // one bit per rule
     if g64(m, a + I_JSON) != 0u64 => worth = 1u64 << col_rule()
     for rule in 0u64..rule_count() {
@@ -1921,13 +1933,18 @@ fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32) -> u32 {
     name_len := name_end - name
     count := g64(m, a + I_COUNT)
     base := BLOCKS + i * BLOCKS_STRIDE
+    p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
+    input := open_at(m, p, 0, 0u32)
+    if input < 0 => return errno()
+    if nearly_full(m) {
+        e := scan_records(m, input, fd, kind, name, name_len, want_tag, want_int, want_len)
+        _ := close(input)
+        return e
+    }
     answer_all(m, col_rule(), i, 0u64)
     total := 0u64
     found := 0u64
     b := 0u64
-    p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
-    input := open_at(m, p, 0, 0u32)
-    if input < 0 => return errno()
     for _group in 0u64..MAX_BLOCKS {
         if b >= count => stop
         if not load_block(m, i, b) {
