@@ -136,6 +136,24 @@ les lectures ; `e.x += 1` en tableau simple coute 0,29 en `i32` (teste) et 0,14 
 | `e.x += 1` | 0,004 | 0,006 | 0,005 | 0,29 |
 | `e.x = e.x +% 1500000000` | 0,15 | 0,13 | 0,14 | 0,14 |
 
+## Face au C simple
+
+Memes boucles, 2^20 lignes, valeurs 0..199, ms par passe (gcc 13.3 et clang 18 en `-O3`,
+meme machine). Le C garde des tableaux `int64_t` (ou `uint8_t` ecrits a la main), sans
+test de depassement, sauf la ligne « verifie » ; ZC les verifie toujours.
+
+| boucle | C `int64_t` gcc / clang | C `uint8_t` gcc / clang | ZC blocs | ZC tableau |
+|---|---|---|---|---|
+| `s += x` | 0,29 / 0,29 | 0,14 / 0,14 | 0,03 | 0,45 |
+| compter `x > 100` | 0,36 / 0,46 | 0,15 / 0,39 | 0,06 | 0,52 |
+| somme filtree par une autre colonne | 0,75 / 0,57 | 0,70 / 0,32 | 0,27 | 1,47 |
+| la meme, verifiee | 0,93 / 0,58 | | | |
+| `x += 1` | 0,29 / 0,29 | 0,017 / 0,017 | 0,004 | 0,34 |
+
+Les blocs passent sous le C 8 bits ecrit sans intrinseques : leur somme d'octets emploie
+`psadbw`, et leur `+=` ne change qu'une base (le C 8 bits enroule a 255, ZC non). Les
+tableaux simples de ZC restent derriere le C, surtout sur la somme filtree.
+
 Dans une phase, reglages par defaut : 1 M lignes, 2000 tours de `e.age += 1; e.hp += 2`,
 3 ms en blocs contre 1505 ms en tableaux simples.
 
