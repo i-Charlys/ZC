@@ -17,7 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass, replace
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_layout import DataObject, LayoutError, ask as ask_layout, compile_data, read_object, string_at
@@ -259,6 +259,13 @@ def _zc_bytes(text: str) -> str:
         else:
             out.append(f"\\x{ord(ch):02x}")
     return '"' + "".join(out) + '"'
+
+
+def _is_test(e: CExpr) -> bool:
+    """True if C gives `e` the type `int` for being a truth value."""
+    if isinstance(e, CBinOp):
+        return e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||")
+    return isinstance(e, CUnaryOp) and e.op == "!"
 
 
 def _renamed(node, old: str, new: str):
@@ -1224,8 +1231,11 @@ class _Fn:
         if st.type.array_dims:
             self.declare_array(st)
             return
+        if st.type.kind == "struct" and st.type.name == "__auto_type" and not st.type.ptr_depth:
+            self.declare_inferred(st)
+            return
         if st.type.kind == "struct" and not st.type.name and st.type.inline_fields:
-            ty = self.tr.anonymous_struct(st.type, st.span.line)
+            ty = self.tr.anonymous_struct(st.type, st.span.line, self.ctype)
         else:
             ty = self.ctype(st.type)
         name = _ident(st.name)
@@ -1241,6 +1251,20 @@ class _Fn:
         self.flush()
         self.scope[st.name] = ty
         self.emit(f"{name}: {ty.zc()} := {init}")
+
+    def declare_inferred(self, st: CVarDecl) -> None:
+        """`__auto_type x = e;`: the type of `e`, as a value."""
+        if st.init is None or isinstance(st.init, CInitList):
+            raise ZC64Error(f"`__auto_type {st.name}` without a value in `{self.fn.name}`")
+        s, t, lit = self.expr(st.init)
+        if t.base == "struct" and not t.ptr:
+            raise ZC64Error(f"`__auto_type` of a struct is not supported yet (`{st.name}`)")
+        # ZC types a comparison `bool`; in C it is an `int`.
+        dst = INT if t.base == "bool" and not t.ptr and _is_test(st.init) else replace(t, count=None)
+        value = self.cast(s, t, dst, lit)
+        self.flush()
+        self.scope[st.name] = dst
+        self.emit(f"{_ident(st.name)}: {dst.zc()} := {value}")
 
     def declare_array(self, st: CVarDecl) -> None:
         dims = st.type.array_dims
@@ -1884,7 +1908,7 @@ class Translator:
             todo += [*t.params, *([t.ret] if t.ret else [])]
         return result
 
-    def anonymous_struct(self, ct: CType, line: int) -> Ty:
+    def anonymous_struct(self, ct: CType, line: int, resolve: Callable[[CType], Ty]) -> Ty:
         """`struct { T x; } __packed *`: how the kernel reads unaligned memory."""
         if not 0 < line <= len(self.source_lines) or "packed" not in self.source_lines[line - 1]:
             raise ZC64Error("anonymous struct types are only supported when packed")
@@ -1893,7 +1917,7 @@ class Translator:
         members: Dict[str, _Member] = {}
         offset = 0
         for f in ct.inline_fields:
-            ty = self.ty(f.type)
+            ty = resolve(f.type)  # `typeof(*ptr) x`, as `get_unaligned` writes it
             if ty.base == "struct" and not ty.ptr:
                 raise ZC64Error("nested struct in an anonymous struct is not supported yet")
             size = 8 if ty.is_address else 1 if ty.base == "bool" else _INT_BITS[ty.base][0] // 8

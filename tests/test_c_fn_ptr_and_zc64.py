@@ -873,6 +873,37 @@ int main(void)
 }
 """
 
+AUTO_TYPE_C = r"""
+int pick(int a, const unsigned char *p)
+{
+	__auto_type x = a + 1;
+	__auto_type q = p + 1;
+	__auto_type c = *q;
+	__auto_type same = (c == 200);
+	__auto_type big = 1UL << 40;
+	c += 100;
+	same -= 3;
+	return x + c + same + (int)(big >> 38);
+}
+unsigned int load(const unsigned char *p)
+{
+	const struct { typeof(*(const unsigned int *)p) x; } __attribute__((packed)) *w = (typeof(w))(p + 1);
+	return w->x;
+}
+"""
+
+AUTO_TYPE_MAIN_C = r"""
+#include <stdio.h>
+int pick(int, const unsigned char *); unsigned int load(const unsigned char *);
+int main(void)
+{
+	unsigned char b[12] = { 7, 200, 3, 4, 250, 6, 7, 8, 9, 10, 11, 12 };
+	for (int i = 0; i < 6; i++)
+		printf("%d %u\n", pick(i, b + i), load(b + i));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1363,6 +1394,10 @@ class TestNative64Zc(unittest.TestCase):
         self._same_output(VARIADIC_C, VARIADIC_C, VARIADIC_MAIN_C)
         zc = translate_unit(parse_c_source(VARIADIC_C), source=VARIADIC_C)
         self.assertIn("fn record(a0: const *i8, ...) -> i32", zc)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_auto_type_and_unaligned_loads(self) -> None:
+        self._same_output(AUTO_TYPE_C, AUTO_TYPE_C, AUTO_TYPE_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_bit_builtins_and_empty_structs(self) -> None:
