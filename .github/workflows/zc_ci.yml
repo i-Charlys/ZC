@@ -299,4 +299,5 @@ jobs:
           python3 -B python/test_magic_div_gen.py
 
       - name: Run ALL auto-discovered tests/test_*.py suites (0 skips on Linux)
-        run: python3 -B scripts/zc_ci_verify.py --run-tests-dir
+        # test_block_loops.py builds some hundred programs: six to eight minutes alone.
+        run: python3 -B scripts/zc_ci_verify.py --run-tests-dir --timeout 900
