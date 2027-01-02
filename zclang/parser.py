@@ -2098,25 +2098,44 @@ class Parser:
     # Types
     # ------------------------------------------------------------------
 
-    def _parse_type_dim(self, context: str) -> Union[int, str]:
-        sz_tok = self._cur()
-        if sz_tok.kind == TokenKind.INT_LIT:
-            self._advance()
-            if sz_tok.int_suffix is not None or sz_tok.int_value is None or sz_tok.int_value <= 0:
-                raise ZcError.single(
-                    code="E1005",
-                    message=f"size `N` in `{context}` must be a positive unsuffixed integer literal",
-                    span=sz_tok.span,
-                )
-            return sz_tok.int_value
-        if self._is_ident_like(sz_tok):
-            self._advance()
-            return sz_tok.lexeme
-        raise ZcError.single(
+    def _parse_type_dim(self, context: str) -> Union[int, str, Expr]:
+        """A size: `12`, `N`, or constant arithmetic (`512 * 12`, `W * H`). Arithmetic
+        on literals is done here; on named constants, by `monomorphize`."""
+        from zclang.monomorphize import _eval_const_int
+
+        tok = self._cur()
+        if not (tok.kind in (TokenKind.INT_LIT, TokenKind.LPAREN) or self._is_ident_like(tok)):
+            raise ZcError.single(
+                code="E1005",
+                message=f"expected positive integer or const identifier in `{context}`",
+                span=tok.span,
+            )
+        expr = self._parse_expr_with_struct_lit(False)
+        if isinstance(expr, IdentExpr):
+            return expr.name
+        bad = ZcError.single(
             code="E1005",
-            message=f"expected positive integer or const identifier in `{context}`",
-            span=sz_tok.span,
+            message=f"size `N` in `{context}` must be a positive unsuffixed integer literal",
+            span=tok.span,
         )
+        names = False
+        stack: List[Expr] = [expr]
+        while stack:
+            node = stack.pop()
+            if isinstance(node, BinExpr):
+                stack += (node.left, node.right)
+            elif isinstance(node, UnaryExpr):
+                stack.append(node.operand)
+            elif isinstance(node, IdentExpr):
+                names = True
+            elif not (isinstance(node, LitExpr) and node.kind == "int" and node.suffix is None):
+                raise bad
+        if names:
+            return expr
+        value = _eval_const_int(expr, {})
+        if value is None or value <= 0:
+            raise bad
+        return value
 
     def _parse_type(self) -> TypeExpr:
         left = self._parse_prefix_type()
@@ -5085,26 +5104,7 @@ class Parser:
                             fill=first,
                             span=lb.span.merge(rb.span),
                         )
-                    cnt_tok = self._cur()
-                    rep_count: Union[int, str]
-                    if cnt_tok.kind == TokenKind.INT_LIT:
-                        self._advance()
-                        if cnt_tok.int_suffix is not None or cnt_tok.int_value is None or cnt_tok.int_value <= 0:
-                            raise ZcError.single(
-                                code="E1005",
-                                message="array repeat count `N` in `[val; N]` must be a positive unsuffixed integer literal",
-                                span=cnt_tok.span,
-                            )
-                        rep_count = cnt_tok.int_value
-                    elif self._is_ident_like(cnt_tok):
-                        self._advance()
-                        rep_count = cnt_tok.lexeme
-                    else:
-                        raise ZcError.single(
-                            code="E1005",
-                            message="expected positive integer, const generic parameter, or `..` in `[val; N]`",
-                            span=cnt_tok.span,
-                        )
+                    rep_count = self._parse_type_dim("[val; N]")
                     rb = self._expect(TokenKind.RBRACKET, "expected `]` to close `[val; N]`")
                     return ArrayRepeatExpr(
                         value=first,

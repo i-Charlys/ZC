@@ -1006,6 +1006,9 @@ class _C11Codegen:
                             if cand.match_expr_id == arm.match_expr_id:
                                 self.fbip_enums.add(cand.enum_name)
 
+        # A recursive enum lives in the slab even when no binding ever holds one.
+        self.uses_fbip_slab = self.uses_fbip_slab or bool(self.fbip_enums)
+
         self.fbip_variant_layouts: Dict[str, Dict[str, Dict[str, Any]]] = {}
         self.uses_fbip_aux_tuples = False
         self.max_fbip_aux_fields = 4
@@ -4772,6 +4775,8 @@ class _C11Codegen:
             lines.append("    zc_std_env_init(argc, argv);")
         else:
             lines.append("int main(void) {")
+        if any(isinstance(i, FnDef) and self._fn_is_recursive(i) for i in self.prog.items):
+            lines.append("    zc_rt_stack_guard();")
         sandbox = self._sandbox_mask()
         if sandbox is not None:
             lines.append(f"    zc_sandbox_enter({sandbox}u);")
@@ -10375,11 +10380,19 @@ class _C11Codegen:
         dec_state = None
         repeat = getattr(stmt, "repeat_state", ())
         counter = getattr(stmt, "wrap_guard", None)
-        scoped = dec is not None or bool(repeat) or counter is not None
+        links = getattr(stmt, "walk_slice", None)
+        links_left = None
+        scoped = dec is not None or bool(repeat) or counter is not None or links is not None
         if scoped:
             self._emit_line("{")
             self._indent += 1
             dec_state = self._declare_decreases(dec)
+            if links is not None:
+                vb = self._lookup_var(links)
+                base = f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
+                size = f"UINT64_C({vb.ty.size})" if isinstance(vb.ty, FixedArrayTy) else f"(uint64_t){base}.len"
+                links_left = self._fresh_tmp("links")
+                self._emit_line(f"uint64_t {links_left} = {size};")
         repeat_state = self._declare_repeat_check(repeat)
         counter_state = self._declare_counter_check(counter)
 
@@ -10469,6 +10482,8 @@ class _C11Codegen:
             self._emit_repeat_check(repeat_state)
         if counter_state is not None:
             self._emit_counter_check(counter_state)
+        if links_left is not None:
+            self._emit_line(f"{links_left} = zc_rt_link_step({links_left});")
         self._loop_frames.append(frame)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
@@ -10748,7 +10763,7 @@ class _C11Codegen:
     def _has_loop_checks(self, node: Any) -> bool:
         return any(
             isinstance(n, (WhileStmt, ForStmt)) and self._loop_checks(n) != ((), None)
-            or isinstance(n, WhileStmt) and (n.repeat_guard or getattr(n, "wrap_guard", None) is not None)
+            or isinstance(n, WhileStmt) and (n.repeat_guard or getattr(n, "wrap_guard", None) is not None or getattr(n, "walk_slice", None))
             for n in _walk_nodes(node)
         )
 
@@ -10952,7 +10967,7 @@ class _C11Codegen:
         for cn in preserve_inductive_nonneg_c:
             loop_entry_gs.nonneg_invariants.add(cn)
 
-        if self._loop_checks(stmt) != ((), None) or stmt.repeat_guard or getattr(stmt, "wrap_guard", None):
+        if self._loop_checks(stmt) != ((), None) or stmt.repeat_guard or getattr(stmt, "wrap_guard", None) or getattr(stmt, "walk_slice", None):
             # No unroller, no hoisting: one iteration at a time, checked.
             self._emit_while_body_raw(stmt, loop_entry_gs)
             return
@@ -20401,6 +20416,9 @@ class _C11Codegen:
             "    }",
             "}",
             "static ZC_RT_UNUSED void *zc_par_pool_worker(void *arg) {",
+            "#ifdef ZC_STACK_GUARD_THREAD",
+            "    ZC_STACK_GUARD_THREAD();",
+            "#endif",
             "    uint32_t tid = *(const uint32_t *)arg;",
             "    ZcParCgPool *p = &g_zc_par_cg_pool;",
             "    uint64_t my_gen = 0u;",
@@ -20569,6 +20587,9 @@ class _C11Codegen:
             "}",
             "#else",
             "static ZC_RT_UNUSED void *zc_par_posix_trampoline(void *arg) {",
+            "#ifdef ZC_STACK_GUARD_THREAD",
+            "    ZC_STACK_GUARD_THREAD();",
+            "#endif",
             "    ZcParChunkTask *t = (ZcParChunkTask *)arg;",
             "    t->fn(t->lo, t->hi, t->tid, t->uctx);",
             "    return NULL;",

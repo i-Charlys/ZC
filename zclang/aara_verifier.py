@@ -83,7 +83,7 @@ from zclang.ast import (
     WhileStmt,
 )
 from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
-from zclang.index_walk import find_index_walk
+from zclang.index_walk import find_index_walk, find_stored_walk, stored_walk_loop
 from zclang.qtt_regions import QttRegionReport
 from zclang.phase_cycle import PHASE_FN_PREFIX, with_phase_fns
 from zclang.typesys import (
@@ -2308,9 +2308,15 @@ class _AaraVerifier:
             # No argument decreases. A walk over a slice is still bounded by its length.
             if not data.rec_calls or not self._walk_allowed(fdef):
                 raise
-            data.walk_slices = find_index_walk(self.tc, self.fn_defs, fdef)
+            data.walk_slices = find_index_walk(self.tc, self.fn_defs, fdef) or find_stored_walk(
+                self.tc, self.fn_defs, fdef
+            )
             if not data.walk_slices:
                 raise
+            # The depth follows the slice, not an argument. When no level holds
+            # region memory across its calls, a caller has nothing to scale.
+            if all(rc.frame_overhead.is_zero() for rc in data.rec_calls):
+                data.degree, data.size_param = 0, None
             return self._build_and_solve_lp(fdef, data)
 
     def _walk_allowed(self, fdef: FnDef) -> bool:
@@ -2849,8 +2855,7 @@ class _AaraVerifier:
             for rc in data.rec_calls:
                 frame += rc.frame_overhead.const_val() or 0
             row = [0] * num_cols
-            if deg > 0:
-                row[1] = 1
+            row[1 if deg > 0 else 0] = 1
             add_row(row, frame)
             return
 
@@ -3627,6 +3632,43 @@ def _entered_loops(tc: Any, cond: Expr, body: Block) -> Set[int]:
         else:
             known = {}
     return entered
+
+
+def _never_negative(tc: Any, e: Expr) -> bool:
+    """`e` cannot be below zero: an unsigned value that a cast keeps whole, a mask,
+    a remainder of an unsigned value, or a sum of such."""
+    if isinstance(e, LitExpr):
+        return e.kind == "int" and isinstance(e.value, int) and e.value >= 0
+    ty = tc.type_of(e)
+    if ty is None or not is_int_type(ty):
+        return False
+    low, high = int_type_bounds(ty)
+    if isinstance(e, CastExpr):
+        inner: Optional[Expr] = e.expr
+    elif isinstance(e, CallExpr) and len(e.args) == 1 and getattr(tc.call_targets.get(id(e)), "kind", "") == "builtin":
+        inner = e.args[0] if isinstance(e.callee, IdentExpr) and e.callee.name in ("i32", "i64", "u32", "u64") else None
+        if inner is None:
+            return False
+    else:
+        inner = None
+    if inner is not None:
+        it = tc.type_of(inner)
+        if it is None or not is_int_type(it):
+            return False
+        if is_unsigned_int_type(it) and int_type_bounds(it)[1] <= high:
+            return True
+        if isinstance(inner, BinExpr) and inner.op in ("&", "%"):
+            mask = inner.right
+            if isinstance(mask, LitExpr) and isinstance(mask.value, int) and 0 <= mask.value <= high:
+                return inner.op == "&" or is_unsigned_int_type(it)
+        return False
+    if low == 0:
+        return True
+    if isinstance(e, BinExpr) and e.op == "&":
+        return any(_never_negative(tc, side) for side in (e.left, e.right) if isinstance(side, LitExpr))
+    if isinstance(e, BinExpr) and e.op == "+":
+        return _never_negative(tc, e.left) and _never_negative(tc, e.right)
+    return False
 
 
 class _FnBodyWalker:
@@ -5189,6 +5231,12 @@ class _FnBodyWalker:
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if zero_net_body and stmt.decreases is None and self._can_infer_decreases(stmt):
                 return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
+            if zero_net_body and stmt.decreases is None and not self._runs_on_gpu():
+                links = stored_walk_loop(self.tc, stmt)
+                if links is not None:
+                    # Following stored indices: the code generator counts the turns.
+                    object.__setattr__(stmt, "walk_slice", links)
+                    return t_cond.seq(_SymTrace(_dedup_polys(t_body.hwm_reqs), [_SymPoly.zero()]))
             if self.unbounded_loop_span is None:
                 cond_str = _format_expr_short(stmt.cond)
                 why = (
@@ -6274,6 +6322,8 @@ class _FnBodyWalker:
                     st.value, vname, direction, op=st.op, pos_step_vars=pos_step_vars
                 )
                 if kind is None:
+                    if self._holds_ground(st, direction):
+                        continue
                     return "BAD"
                 progress = kind
             elif isinstance(st, AssignStmt):
@@ -6502,7 +6552,7 @@ class _FnBodyWalker:
             if p == "BAD":
                 return "BAD"
             if p is None and (
-                self._mentions_assign(arm.body, vname)
+                self._may_set_back(arm.body, vname, direction, pos_step_vars)
                 or (
                     not already_progressed
                     and self._contains_continue(arm.body, target_label=loop_label)
@@ -6593,6 +6643,16 @@ class _FnBodyWalker:
             )
         return False
 
+    def _holds_ground(self, st: AssignStmt, direction: str) -> bool:
+        """`pc += i64(x & 3u64)`: no progress, but nothing undone either. A signed
+        counter that overflows traps."""
+        return (
+            direction == "up"
+            and st.op == "+"
+            and _never_negative(self.tc, st.value)
+            and not is_unsigned_int_type(self.tc.type_of(st.target))
+        )
+
     def _may_set_back(self, node: Any, vname: str, direction: str, pos_step_vars: Optional[Set[str]]) -> bool:
         """True unless every write to `vname` under `node` is a step in `direction`.
 
@@ -6605,7 +6665,7 @@ class _FnBodyWalker:
             if isinstance(n, AssignStmt) and isinstance(n.target, IdentExpr) and n.target.name == vname:
                 if self._classify_assign_progress(
                     n.value, vname, direction, op=n.op, pos_step_vars=pos_step_vars
-                ) is None:
+                ) is None and not self._holds_ground(n, direction):
                     return True
             if any(not ci.is_decl and ci.name == vname for ci in getattr(n, "cond_inits", ())):
                 return True
@@ -7471,13 +7531,10 @@ class _FnBodyWalker:
         return _SymPoly(tuple(b_list), cH, cB)
 
     def _ctor_alloc_trace(self, ty: Type, span: SourceSpan) -> _SymTrace:
-        if isinstance(ty, EnumTy) and ty.name in self.tc.enums:
-            einfo = self.tc.enums[ty.name]
-            if einfo.is_recursive:
-                return _SymTrace.alloc(_SymPoly.const(ZC_IM_CELL_BYTES))
-            return _SymTrace.alloc(
-                _SymPoly.const(c_size_estimate(ty, self.tc.enums, self.tc.structs))
-            )
+        """Only a recursive enum takes a cell of region memory; any other one is a
+        plain value, as a struct is."""
+        if isinstance(ty, EnumTy) and ty.name in self.tc.enums and self.tc.enums[ty.name].is_recursive:
+            return _SymTrace.alloc(_SymPoly.const(ZC_IM_CELL_BYTES))
         return _SymTrace.empty()
 
     def _bind_pattern_subterms(self, pat: Pattern, root_param: str) -> None:

@@ -1573,6 +1573,9 @@ ZC_NUMA_UNUSED static DWORD WINAPI zc_numa_win32_worker_main(LPVOID arg) {
 }
 #else
 ZC_NUMA_UNUSED static void *zc_numa_pthread_worker_main(void *arg) {
+#ifdef ZC_STACK_GUARD_THREAD
+    ZC_STACK_GUARD_THREAD();
+#endif
     ZcNumaPoolWorkerArg *wa = (ZcNumaPoolWorkerArg *)arg;
     uint32_t wid = wa->worker_id;
     ZcNumaPool *pool = (wa->pool != NULL) ? wa->pool : &g_zc_numa_pool;

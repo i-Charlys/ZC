@@ -228,6 +228,9 @@ static DWORD WINAPI zc_sc_win32_thread_entry(LPVOID raw) {
 }
 #else
 static void *zc_sc_posix_thread_entry(void *raw) {
+#ifdef ZC_STACK_GUARD_THREAD
+    ZC_STACK_GUARD_THREAD();
+#endif
     ZcScThread *t = (ZcScThread *)raw;
     t->fn(t->arg);
     return NULL;

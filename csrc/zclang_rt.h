@@ -163,6 +163,60 @@ _Noreturn static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_trap(const char *msg, 
     abort();
 }
 
+/* A recursion deeper than its thread's stack stops with a message, not a bare
+ * crash. The handler runs on its own stack; a fault anywhere else goes on to the
+ * handler that was there before. Nothing is done per call. */
+#if defined(__linux__) && __STDC_HOSTED__ && !defined(__SANITIZE_ADDRESS__) && !defined(__SANITIZE_THREAD__)
+#include <signal.h>
+#include <sys/resource.h>
+#include <unistd.h>
+static __thread uintptr_t zc_rt_stack_top, zc_rt_stack_span;
+static __thread unsigned char zc_rt_stack_alt[16384] __attribute__((aligned(16)));
+static struct sigaction zc_rt_stack_prev;
+
+static ZC_RT_UNUSED void zc_rt_stack_fault(int sig, siginfo_t *info, void *context) {
+    uintptr_t at = (uintptr_t)info->si_addr;
+    (void)context;
+    if (at < zc_rt_stack_top && zc_rt_stack_top - at <= zc_rt_stack_span) {
+        static const char msg[] = "zclang runtime trap: recursion too deep for the stack\n";
+        if (write(2, msg, sizeof(msg) - 1u) < 0) {
+        }
+        abort();
+    }
+    sigaction(sig, &zc_rt_stack_prev, NULL); /* not ours: it faults again */
+}
+
+/* Called first by each thread that runs ZC code. */
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_stack_guard_thread(void) {
+    struct rlimit limit;
+    stack_t alt;
+    unsigned char here = 0;
+    size_t size = (size_t)8 << 20;
+    if (getrlimit(RLIMIT_STACK, &limit) == 0 && limit.rlim_cur != RLIM_INFINITY && limit.rlim_cur < ((rlim_t)1 << 30))
+        size = (size_t)limit.rlim_cur;
+    memset(&alt, 0, sizeof(alt));
+    alt.ss_sp = zc_rt_stack_alt;
+    alt.ss_size = sizeof(zc_rt_stack_alt);
+    if (sigaltstack(&alt, NULL) != 0)
+        return;
+    zc_rt_stack_top = (uintptr_t)&here + ((uintptr_t)1 << 16);
+    zc_rt_stack_span = size + ((uintptr_t)1 << 20);
+}
+
+static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_stack_guard(void) {
+    struct sigaction action;
+    zc_rt_stack_guard_thread();
+    memset(&action, 0, sizeof(action));
+    action.sa_sigaction = zc_rt_stack_fault;
+    action.sa_flags = SA_SIGINFO | SA_ONSTACK;
+    sigemptyset(&action.sa_mask);
+    (void)sigaction(SIGSEGV, &action, &zc_rt_stack_prev);
+}
+#define ZC_STACK_GUARD_THREAD() zc_rt_stack_guard_thread()
+#else
+static inline void zc_rt_stack_guard(void) {}
+#endif
+
 /* `assert(cond[, "msg"])` failures: source location, then both operands when the
  * condition is a scalar comparison. */
 static ZC_RT_UNUSED ZC_COLD_NOINLINE void zc_rt_assert_head(const char *where, const char *msg) {
@@ -1722,6 +1776,12 @@ static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a 
  * going deeper means an index came back, and the calls would repeat for ever. */
 static inline uint64_t zc_rt_walk_step(uint64_t left) {
     if (left == 0u) zc_rt_trap("recursion comes back to an index it is visiting", 0u, 0u);
+    return left - 1u;
+}
+
+/* The same bound for a loop that follows stored indices: one turn per element. */
+static inline uint64_t zc_rt_link_step(uint64_t left) {
+    if (left == 0u) zc_rt_trap("a loop followed more stored indices than the slice holds", 0u, 0u);
     return left - 1u;
 }
 
