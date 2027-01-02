@@ -20,6 +20,11 @@ PROGRAMS = {
     "text3_test.zc": ("if t.invalid != 13 {", "if t.invalid != 12 {"),
     "probable_test.zc": ("if cov_sure < 380 {", "if cov_sure < 401 {"),
 }
+# These two are written for POSIX: on Windows they are only parsed by zc1.
+POSIX_ONLY = {
+    "text3_test.zc": "its arrays need more than the 1 MiB stack of a Windows program",
+    "probable_test.zc": "it writes its files under /tmp",
+}
 
 
 def run(src: Path, tmp: Path) -> int:
@@ -36,13 +41,19 @@ def main() -> int:
         tmp = Path(d)
         for name, (old, new) in PROGRAMS.items():
             src = EXP / name
-            rc = run(src, tmp)
-            if rc != 0:
-                failed.append((name, "exit", rc))
+            skip = POSIX_ONLY.get(name) if sys.platform == "win32" else None
+            if skip:
+                print(f"SKIP running {name}: {skip}")
+            else:
+                rc = run(src, tmp)
+                if rc != 0:
+                    failed.append((name, "exit", rc))
             res = subprocess.run([str(zc1), "--check", str(src), "--stdlib-dir", str(ROOT / "stdlib")],
                                  capture_output=True, text=True)
             if res.returncode != 0:
                 failed.append((name, "zc1", res.stderr[-200:] or res.stdout[-200:]))
+            if skip:
+                continue
             text = src.read_text()
             assert old in text, (name, "mutation site not found")
             mut = EXP / ("_mut_" + name)          # next to its siblings so that its imports resolve

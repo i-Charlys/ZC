@@ -2291,6 +2291,11 @@ int64_t zc_std_read_file_into(const uint8_t *path, int64_t path_len, uint8_t *ds
         return rc;
     }
 #ifdef _WIN32
+    /* CreateFile refuses a folder with "access denied"; say what the other systems say. */
+    const DWORD attrs = GetFileAttributesA(path_buf);
+    if (attrs != INVALID_FILE_ATTRIBUTES && (attrs & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+        return -EINVAL;
+    }
     ZcMappedFile mf;
     rc = (int32_t)zc_mmap_open_ro(&mf, path_buf);
     if (rc != 0) {

@@ -113,7 +113,8 @@ def main() -> int:
             source = PANIC.replace("TO_LEN", str(to_len)).replace("FROM", str(start)).replace("TO", str(to))
             build(d, source.replace("WORD", str(word)), [])
             ran = run(d)
-            assert (ran.returncode >= 0) == ok, (to_len, start, to, word, ran.returncode, ran.stderr)
+            # a trap ends with abort(): a negative status on POSIX, a positive one on Windows
+            assert (ran.returncode >= 0 and "zclang runtime trap" not in ran.stderr) == ok, (to_len, start, to, word, ran.returncode, ran.stderr)
     print("PASS test_skip_loops")
     return 0
 
