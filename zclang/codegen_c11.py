@@ -100,6 +100,7 @@ from zclang.column_plan import (
     takes_diffs,
 )
 from zclang.errors import SourceSpan, ZcError
+from zclang.skip_loops import Skip, match_skip
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
     FbipArmDecision,
@@ -1035,6 +1036,7 @@ class _C11Codegen:
         self._span_rules: Dict[str, List[str]] = {}
         self._refill_id = 0
         self._refill_preamble_done = False
+        self._flow_rules: Dict[str, List[str]] = {}
         self._fn_protos: List[str] = []
         self._uses_simd_clones = False
         self._uses_narrow_dot = False
@@ -1065,6 +1067,7 @@ class _C11Codegen:
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
         # Variables of enclosing loops, read as the single value they have now.
         self._pinned_loop_vars: Set[str] = set()
+        self._skip_ifs: Dict[int, Tuple[str, Skip, str]] = {}  # `if` of a loop that jumps to one byte
         self._dynamic_hoist_depth: int = 0
         self._bounded_counter_steps: Set[int] = set()
         self._fn_borrowed_names: Set[str] = set()
@@ -1225,6 +1228,8 @@ class _C11Codegen:
         ct = self.tc.call_targets.get(id(e))
         if ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
             return (e.args[0], e.args[2])
+        if ct is not None and ct.kind == "builtin" and ct.name == "flow_sum":
+            return (e.args[0], e.args[2], e.args[3])
         return e.args
 
     def _compute_program_call_flags(self) -> None:
@@ -1265,7 +1270,7 @@ class _C11Codegen:
                     call_graph[fn_name].add(ct.name)
                     if in_par:
                         direct_par_callees.add(ct.name)
-                elif ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
+                elif ct is not None and ct.kind == "builtin" and ct.name in ("span_computed", "flow_sum"):
                     direct_par_callees.add(e.args[1].name)
                     self._span_rule_fns.add(e.args[1].name)
                     call_graph[fn_name].add(e.args[1].name)
@@ -4129,6 +4134,12 @@ class _C11Codegen:
         if self._span_rules:
             lines.append("extern void *zc_span_lazy(uint64_t, void (*)(uint8_t *, uint32_t, uint64_t, const uint8_t *, uint32_t), const uint8_t *, uint32_t);")
             for tramp_lines in self._span_rules.values():
+                lines.extend(tramp_lines)
+            lines.append("")
+
+        if self._flow_rules:
+            lines.append("extern int64_t zc_flow_sum(void *, void (*)(const uint8_t *, uint32_t, uint64_t *), uint64_t *, uint64_t);")
+            for tramp_lines in self._flow_rules.values():
                 lines.extend(tramp_lines)
             lines.append("")
 
@@ -13068,6 +13079,10 @@ class _C11Codegen:
     def _emit_for_from(
         self, stmt: ForStmt, eff_idx_ty: Type, idx_c_ty: str, start_tmp: str, end_tmp: str
     ) -> None:
+        skip = match_skip(stmt) if eff_idx_ty == I64_TY else None
+        if skip is not None:
+            self._skip_ifs[id(skip.branch)] = (stmt.var, skip, end_tmp)
+
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
 
@@ -14055,11 +14070,13 @@ class _C11Codegen:
             self._emit_line("}")
         else:
             # Both run iterations without the checks of `invariant` and `decreases`.
-            grouped = None if checked else self._emit_refill_call(stmt, eff_var_ty, start_tmp, end_tmp)
+            # A loop that jumps to its next byte moves its own counter: one plain loop.
+            as_written = checked or match_skip(stmt) is not None
+            grouped = None if as_written else self._emit_refill_call(stmt, eff_var_ty, start_tmp, end_tmp)
             if grouped is not None:
                 self._emit_line(f"if (!{grouped}) {{")
                 self._indent += 1
-            plan = None if checked else self._plan_block_checks(stmt, eff_var_ty, c_var)
+            plan = None if as_written else self._plan_block_checks(stmt, eff_var_ty, c_var)
             if invs:
                 # The test comes after the check: the invariant also holds for the
                 # value that ends the loop, and a `break` skips it.
@@ -17130,9 +17147,45 @@ class _C11Codegen:
             self._record_var_mutation(h_soa.var_c_name)
         return True
 
+    def _emit_skip_to_byte(self, var: str, skip: Skip, end_tmp: str) -> None:
+        """Moves the loop variable to the next iteration where `s[k] == X` can hold
+        (see `zclang.skip_loops`). Nothing in between has any effect."""
+        k = self._lookup_var(var)
+        data = self._lookup_var(skip.slice_name)
+        if (
+            k is None
+            or data is None
+            or data.is_pointer_param
+            or not isinstance(data.ty, SliceTy)  # shortcut: slices only, fixed arrays when a program needs them
+            or data.ty.elem != U8_TY
+            or self.tc.type_of(skip.value) != U8_TY
+        ):
+            return
+        lim = self._fresh_tmp("lim")
+        hit = self._fresh_tmp("hit")
+        self._emit_line(f"int64_t {lim} = (int64_t){data.c_name}.len < {end_tmp} ? (int64_t){data.c_name}.len : {end_tmp};")
+        self._emit_line(f"if ({k.c_name} >= 0 && {k.c_name} < {lim}) {{")
+        self._indent += 1
+        saved = self._guard_state.copy()
+        value = self._emit_expr(skip.value)
+        self._guard_state = saved  # what this read checked holds only inside the block
+        self._emit_line(
+            f"const uint8_t *{hit} = (const uint8_t *)memchr({data.c_name}.data + {k.c_name}, "
+            f"{value}, (size_t)({lim} - {k.c_name}));"
+        )
+        # not found: the last iteration runs and finds nothing, or `s[len]` panics as written
+        self._emit_line(
+            f"{k.c_name} = {hit} ? (int64_t)({hit} - (const uint8_t *){data.c_name}.data) "
+            f": {lim} - ({lim} == {end_tmp});"
+        )
+        self._indent -= 1
+        self._emit_line("}")
+
     def _emit_if_expr(
         self, expr: IfExpr, *, fbip_reuse: Optional[Tuple[str, str]] = None
     ) -> str:
+        if id(expr) in self._skip_ifs:
+            self._emit_skip_to_byte(*self._skip_ifs[id(expr)])
         ty = self.tc.type_of(expr)
         is_unit = is_unit_or_void(ty)
         if is_unit and self._try_emit_branchless_soa_if(expr):
@@ -18959,6 +19012,33 @@ class _C11Codegen:
             ]
         return f"zc_span_lazy((uint64_t)({n_val}), {tramp}, {src_tmp}.data, {src_tmp}.len)"
 
+    def _emit_flow_sum(self, expr: CallExpr) -> str:
+        rule = expr.args[1].name
+        tramp = f"zc_flow_rule_{_mangle_ident(rule)}"
+        lines_ty, sums_ty = (p.ty for p in self.tc.fns[rule].params)
+        flow = self._emit_expr(expr.args[0])
+        tmps = []
+        for arg in expr.args[2:]:
+            val = self._emit_expr(arg)
+            tmp = self._fresh_tmp("flow")
+            self._emit_line(f"{self._c_type(self.tc.type_of(arg))} {tmp} = {val};")
+            tmps.append(tmp)
+        if tramp not in self._flow_rules:
+            if rule in self._fns_needing_env:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`flow_sum` rule `{rule}` needs a region; keep its data in the slices it is given",
+                    span=expr.args[1].span,
+                )
+            typed = ", .typed = totals" if self._slice_has_typed_field(sums_ty.elem) else ""
+            self._flow_rules[tramp] = [
+                f"static void {tramp}(const uint8_t *lines, uint32_t n, uint64_t *totals) {{",
+                f"    zc_fn_{_mangle_ident(rule)}(({self._c_type(lines_ty)}){{ .data = lines, .len = n }},",
+                f"        ({self._c_type(sums_ty)}){{ .data = (uint8_t *)totals, .len = 8u{typed} }});",
+                "}",
+            ]
+        return f"zc_flow_sum({flow}, {tramp}, (uint64_t *){tmps[0]}.data, (uint64_t){tmps[1]}.len)"
+
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
         if bname == "swizzle":
             return self._emit_swizzle(expr.args[0], expr.args[1:], self.tc.type_of(expr.args[0]))
@@ -19117,6 +19197,8 @@ class _C11Codegen:
 
         if bname == "span_computed":
             return self._emit_span_computed(expr)
+        if bname == "flow_sum":
+            return self._emit_flow_sum(expr)
         if bname == "volatile_read":
             p_val = self._emit_expr(expr.args[0])
             res_ty = self.tc.type_of(expr)

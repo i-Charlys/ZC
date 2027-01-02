@@ -1,0 +1,49 @@
+// The sum of "v" over the folder "data", read by std/flow: by name, or ("any") by
+// inode number. The time counts everything from the opening.
+import "std/env"
+import "std/flow"
+import "std/io"
+import "std/span"
+import "std/time"
+import "kernel.zc"
+
+fn run(any: bool, out: u64[]) -> u32 ! i32 {
+    mem := span_new(8388608u64)?
+    assert(span_widen(mem, 8388608u64), "buffer")
+    buf := span_bytes(mem)
+    f := if any { flow_open_any("data")? } else { flow_open("data")? }
+    sum := 0u64
+    lines := 0u64
+    for _k in 0..1000000 {
+        n := flow_read(f, buf)?
+        if n == 0i64 => stop
+        one := [0u64; 2]
+        zc_kernel(buf[0..n], one)
+        sum = sum +% one[0]
+        lines += one[1]
+    }
+    flow_close(f)
+    span_close(mem)
+    out[0] = sum
+    out[1] = lines
+    Ok(0u32)
+}
+
+#[caps(fs, ffi, time, stdout, env)]
+fn main() -> i32 {
+    arg := [0u8; 8]
+    match arg_copy(1, arg) {
+        Ok(_) => {},
+        Err(e) => return e,
+    }
+    out := [0u64; 2]
+    start := now_ns()
+    match run(arg[0] == 'a', out) {
+        Ok(_) => {},
+        Err(e) => return e,
+    }
+    print_i64(c"ms", i64((now_ns() - start) / 1000000u64))
+    print_i64(c"sum", i64(out[0]))
+    print_i64(c"lines", i64(out[1]))
+    0
+}

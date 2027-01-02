@@ -40,6 +40,38 @@ pub fn bytes_find(s: const u8[], needle: u8) -> i64 {
     -1
 }
 
+// Index of the first occurrence of `needle`, or -1; 0 when it is empty. 32 starts
+// per step: those whose first and last byte both match are compared in full.
+// shortcut: quadratic on a text that keeps matching both ends, two-way matching when one shows up
+pub fn bytes_search(s: const u8[], needle: const u8[]) -> i64 {
+    n := needle.len
+    if n == 0 => return 0
+    if n > s.len => return -1
+    if n == 1 => return bytes_find(s, needle[0])
+    starts := s.len - n + 1
+    first := u8x32_splat(needle[0])
+    last := u8x32_splat(needle[n - 1])
+    for b in 0..(starts + 31) / 32 {
+        // the last step reads the final 32 starts again: none before it matched
+        at := min(b * 32, starts - 32)
+        if at < 0 => stop
+        a := u8x32_eq(u8x32_load(s, at), first)
+        z := u8x32_eq(u8x32_load(s, at + n - 1), last)
+        hits := u8x32_movemask(u8x32_and(a, z))
+        while hits != 0u32 {
+            j := at + i64(u64_trailing_zeros(u64(hits)))
+            if bytes_mismatch(s[j..j + n], needle) == n => return j
+            hits = hits & (hits - 1u32)
+        }
+    }
+    if starts < 32 {
+        for j in 0..starts {
+            if s[j] == needle[0] && bytes_mismatch(s[j..j + n], needle) == n => return j
+        }
+    }
+    -1
+}
+
 // Index of the first byte where `a` and `b` differ; the shorter length if none does.
 pub fn bytes_mismatch(a: const u8[], b: const u8[]) -> i64 {
     n := min(a.len, b.len)

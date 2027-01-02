@@ -25,7 +25,16 @@ is stopped or dies. It calls Linux and OpenSSL's SHA-256. All
 its state lives in one reserved range of virtual memory (`std/span`) cut into
 fixed regions: nothing is allocated, moved or rehashed.
 
+## Nothing prepared, unless asked
+
+Writing a file only stores it: a question does its work when it is asked, and a
+view's answer lasts until the file changes. `ZCFS_AHEAD=1` prepares answers
+while files are written (marks, fingerprints, rules, JSON columns) and keeps
+them beside the bytes.
+
 ## Measured
+
+The times of this section are with `ZCFS_AHEAD=1`.
 
 1 GiB log, 14 M lines, cloud VM with 4 cores, everything already in the page
 cache, `./bench.sh /tmp/zcfs-bench`. zcfs computes with up to 4 processes; awk,
@@ -90,14 +99,66 @@ On the 1 GiB log, whose random paths hold nearly every run of letters, fewer
 blocks are ruled out: 76 to 406 ms against 400 to 1032 ms for grep. Asking again
 without a change takes 2 to 13 ms.
 
-The price: writing takes about 1 s more per GiB (copy of the log 2.4 → 3.4 s),
-and the marks take 4 KiB of RAM a block, 7 to 9 % of the text.
+The price: with `ZCFS_AHEAD=1` writing takes about 1 s more per GiB (copy of the
+log 2.4 → 3.4 s), else the first search cuts and marks the file. The marks take
+4 KiB of RAM a block, 7 to 9 % of the text.
+
+## JSON
+
+`json/QUESTION/NAME` answers a question about `in/NAME`, a file of one object
+per line or one array of objects: `sum:FIELD` (sum and number of the integers),
+`count:FIELD=VALUE`, `rows:FIELD=VALUE` (`offset:record`). VALUE is written as
+JSON (`"abc"`, `12`, `null`). `queries.log` gives, for every question, the bytes
+of the file it had to read.
+
+By default the answer is one pass over the file as it is, nothing cut, hashed or
+kept for it. A sum or a count is shared between 4 processes, each starting where
+a record seems to begin; their results are added only when each stopped exactly
+where the next had started, else one pass does it again. `rows` runs on one.
+
+With `ZCFS_AHEAD=1` the fields are kept as columns under each block's SHA-256,
+made while the file is written. When columns cannot be made (records running
+across blocks for more than 32 MiB, which indented JSON made of the same few
+lines can do, or more than 64 fields), the bytes answer. Only a single record of
+96 MiB or more is refused.
+
+1 GiB, 28 million lines `{"id":…,"v":…,"name":"abc"}`, 4 cores, file and cache
+in memory, medians of 5:
+
+| | default | `ZCFS_AHEAD=1` |
+|---|---:|---:|
+| copy into `in/` (plain copy: 250 to 600 ms) | 850 ms | 3.8 s |
+| a question right after the copy | 600 ms | 250 ms |
+| another question later | 610 ms | 180 ms |
+| the same question again | under 1 ms | under 1 ms |
+| kept beside the file | the answers | 400 MB of columns |
+
+Preparing costs 2.9 s more at the copy and saves about 0.4 s a question, so it
+pays from about 7 different questions on the same 1 GiB before it changes. With
+the file read from the disk instead of memory the default reads all of it each
+time and columns 400 MB; that was not measured.
+
+Columns made later were also tried: in the background after the file is closed,
+or at the first question. The copy is then fast but the question right after it
+waits 2.8 to 6 s for them. A copy with no fingerprints and no marks at all took
+as long as with them, so they were not spread over more threads.
+
+`./check_json.py` compares every answer with a full pass while it changes the
+files, and does it in both modes, as `./check.py` does.
+
+## A full disk, a power cut
+
+Columns are kept beside the bytes, not instead of them. Once the disk is 80 %
+full they are no longer made, and questions are answered from the bytes. An
+answer that could not be written whole is not kept. A power cut in the middle
+loses nothing of the files; the cache, whose pieces are not forced to the disk
+one by one, is emptied at the next mount.
 
 ## Limits
 
 - A file changed in the store, not through the mount, is computed in full at the
   first `stat` or read of a view: `stat` needs the size.
-- Those rules run on everything written, read or not.
+- With `ZCFS_AHEAD=1`, those rules run on everything written, read or not.
 - Write through `in/`. A change made straight in `store/in` is noticed by the
   file's size and dates, which is not a proof.
 - A rule that traps (overflow, index out of range) ends the mount.

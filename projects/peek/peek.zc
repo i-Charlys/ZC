@@ -1,0 +1,221 @@
+// "How many lines have age above 30?" on one-object-per-line JSON, looking only at
+// the bytes that decide. Two kinds of answer, two types: `Probable` rests on a shape
+// learnt from the first lines and can be wrong; `Exact` rests on every byte, or on a
+// promise made by whoever wrote the file. One cannot be passed for the other.
+import "std/bytes"
+
+extern "C" {
+    fn madvise(addr: *void, length: u64, advice: i32) -> i32
+}
+
+const RANDOM := 1i32     // MADV_RANDOM: load only what is touched
+const WILLNEED := 3i32   // MADV_WILLNEED: start loading now
+const AHEAD := 64        // lines asked for before they are reached
+
+pub struct Probable {
+    pub count: u64
+    pub lines: u64
+    pub looked: u64
+}
+
+pub struct Exact {
+    pub count: u64
+    pub lines: u64
+    pub looked: u64
+}
+
+// The least a line has before its `"age":` and after its value, on the first lines.
+pub struct Shape {
+    pub before: i64
+    pub after: i64
+}
+
+// A file whose lines all have `record` bytes, the age right-aligned in the 3 bytes at `at`.
+pub struct Fixed {
+    pub record: i64
+    pub at: i64
+}
+
+// Where the next `"age":` at or after `from` begins, or -1.
+fn key(s: const u8[], from: i64) -> i64 {
+    n := len(s)
+    at := from
+    for _k in from..n {
+        if at + 6 > n => return -1
+        hit := bytes_find(s[at..n], '"')
+        if hit < 0 or at + hit + 6 > n => return -1
+        q := at + hit
+        if s[q + 1] == 'a' and s[q + 2] == 'g' and s[q + 3] == 'e' and s[q + 4] == '"' and s[q + 5] == ':' => return q
+        at = q + 1
+    }
+    -1
+}
+
+// Just past the digits that start at or after `from` (spaces skipped).
+fn digits_end(s: const u8[], from: i64) -> i64 {
+    for k in from..len(s) {
+        c := s[k]
+        if c != ' ' and (c < '0' or c > '9') => return k
+    }
+    len(s)
+}
+
+// Is the number in [from, end) above 30? Its length decides, then its first digits.
+fn above(s: const u8[], from: i64, end: i64) -> bool {
+    a := from
+    for k in from..end {
+        if s[k] != ' ' {
+            a = k
+            stop
+        }
+    }
+    n := end - a
+    if n != 2 => return n > 2
+    s[a] > '3' or (s[a] == '3' and s[a + 1] > '0')
+}
+
+// Every byte, assuming "age" is written once per line and only in the outer object.
+pub fn scan(s: const u8[]) -> Probable {
+    n := len(s)
+    count := 0u64
+    lines := 0u64
+    at := 0i64
+    for _line in 0..n {
+        if at >= n => stop
+        nl := bytes_find(s[at..n], '\n')
+        end := if nl < 0 { n } else { at + nl }
+        q := key(s[0..end], at)
+        if q >= 0 and above(s, q + 6, digits_end(s[0..end], q + 6)) => count += 1u64
+        lines += 1u64
+        at = end + 1
+    }
+    Probable { count: count, lines: lines, looked: u64(n) }
+}
+
+// Every byte, read as JSON: "age" of the outer object, the last one if written twice.
+// For valid JSON, one object a line. What it cannot decide (an escaped key, an age with a
+// dot or an exponent) is an error, never a guess.
+pub fn parse(s: const u8[]) -> Exact ! i32 {
+    n := len(s)
+    count := 0u64
+    lines := 0u64
+    depth := 0
+    inside := false
+    escaped := false
+    from := 0i64      // start of the string being read
+    plain := true     // no backslash in it
+    is_age := false   // the last outer string was "age": a ':' makes it the key
+    want := false     // the value that comes is the age
+    over := false
+    for i in 0..n {
+        c := s[i]
+        if inside {
+            if escaped {
+                escaped = false
+            } else if c == '\\' {
+                escaped = true
+                plain = false
+            } else if c == '"' {
+                inside = false
+                is_age = depth == 1 and i - from == 3 and s[from] == 'a' and s[from + 1] == 'g' and s[from + 2] == 'e'
+                if depth == 1 and not plain and i + 1 < n and s[i + 1] == ':' => return Err(-84)
+            }
+            next
+        }
+        if want and c != ' ' {
+            want = false
+            end := digits_end(s, i)
+            if end < n and (s[end] == '.' or s[end] == 'e' or s[end] == 'E') => return Err(-84)
+            over = end > i and above(s, i, end)
+        }
+        if c == '"' {
+            inside = true
+            plain = true
+            from = i + 1
+        } else if c == ':' and depth == 1 and is_age {
+            want = true
+            is_age = false
+        } else if c == '{' or c == '[' {
+            depth += 1
+        } else if c == '}' or c == ']' {
+            depth -= 1
+        } else if c == '\n' {
+            if over => count += 1u64
+            over = false
+            lines += 1u64
+        }
+    }
+    Ok(Exact { count: count, lines: lines, looked: u64(n) })
+}
+
+pub fn learn(s: const u8[], lines: i64) -> Shape {
+    n := len(s)
+    before := 1000000000i64
+    after := 1000000000i64
+    at := 0i64
+    for _line in 0..lines {
+        if at >= n => stop
+        nl := bytes_find(s[at..n], '\n')
+        if nl < 0 => stop
+        q := key(s[0..at + nl], at)
+        if q >= 0 {
+            before = min(before, q - at)
+            after = min(after, at + nl - digits_end(s, q + 6))
+        }
+        at += nl + 1
+    }
+    Shape { before: before, after: after }
+}
+
+// Where a line boundary is expected, its pages are asked for before they are needed,
+// so that many are on the way at once.
+fn ask(s: const u8[], near: i64) {
+    from := max(near - 4096, 0) / 4096 * 4096
+    if from >= len(s) => return
+    _ := madvise(as_ptr(s[from..from + 1]), u64(min(len(s) - from, 12288)), WILLNEED)
+}
+
+// Jump where the value should be, then over what is left of the line. `s` starts on a
+// page (a mapped file). When what is jumped over is longer than pages, they are not loaded.
+pub fn peek(s: const u8[], shape: Shape) -> Probable {
+    n := len(s)
+    count := 0u64
+    lines := 0u64
+    looked := 0i64
+    at := 0i64
+    long := shape.after > 16384
+    step := shape.before + shape.after
+    if long {
+        _ := madvise(as_ptr(s), u64(n), RANDOM)
+        for k in 1..AHEAD { ask(s, k * step) }
+    }
+    for _line in 0..n {
+        if at >= n => stop
+        from := min(at + shape.before, n)
+        q := key(s, from)
+        if q < 0 => stop
+        end := digits_end(s, q + 6)
+        if above(s, q + 6, end) => count += 1u64
+        lines += 1u64
+        jump := min(end + shape.after, n)
+        nl := bytes_find(s[jump..n], '\n')
+        looked += end - from + (if nl < 0 { n - jump } else { nl + 1 })
+        if nl < 0 => stop
+        // the mean length of the lines so far places the ones to ask for
+        step = (jump + nl + 1) / i64(lines)
+        at = jump + nl + 1
+        if long => ask(s, at + (AHEAD - 1) * step)
+    }
+    Probable { count: count, lines: lines, looked: u64(looked) }
+}
+
+// Under the writer's promise: three bytes a line, nothing else is looked at.
+pub fn fixed(s: const u8[], f: Fixed) -> Exact {
+    count := 0u64
+    lines := u64(len(s) / f.record)
+    for i in 0..len(s) / f.record {
+        a := i * f.record + f.at
+        if above(s, a, a + 3) => count += 1u64
+    }
+    Exact { count: count, lines: lines, looked: 3u64 * lines }
+}

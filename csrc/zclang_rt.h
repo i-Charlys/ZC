@@ -6063,10 +6063,25 @@ static inline zc_u8x32 zc_rt_u8x32_cmpgt(zc_u8x32 a, zc_u8x32 b) {
     return ZC_RT_PACK256(zc_u8x32, zc_rt_u8x16_cmpgt(ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
                                    zc_rt_u8x16_cmpgt(ZC_RT_HI128(zc_u8x16, a), ZC_RT_HI128(zc_u8x16, b)));
 }
+#if defined(ZC_RT_SIMD256_NEON) && (defined(__aarch64__) || defined(_M_ARM64))
+/* One fold of both halves: three pairwise adds and one move to a general register.
+ * Two 16-lane movemasks cost four across-vector adds and four moves. */
+static inline uint32_t zc_rt_u8x32_movemask(zc_u8x32 a) {
+    static const uint8_t weights[16] = { 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u, 1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u };
+    uint8x16_t w = vld1q_u8(weights);
+    uint8x16_t lo = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(a.lo), 7)), w);
+    uint8x16_t hi = vandq_u8(vreinterpretq_u8_s8(vshrq_n_s8(vreinterpretq_s8_u8(a.hi), 7)), w);
+    uint8x16_t p = vpaddq_u8(lo, hi);
+    p = vpaddq_u8(p, p);
+    p = vpaddq_u8(p, p);
+    return vgetq_lane_u32(vreinterpretq_u32_u8(p), 0);
+}
+#else
 static inline uint32_t zc_rt_u8x32_movemask(zc_u8x32 a) {
     return zc_rt_u8x16_movemask(ZC_RT_LO128(zc_u8x16, a)) |
            (zc_rt_u8x16_movemask(ZC_RT_HI128(zc_u8x16, a)) << 16u);
 }
+#endif
 static inline zc_u8x32 zc_rt_u8x32_select(zc_u8x32 mask, zc_u8x32 a, zc_u8x32 b) {
     return ZC_RT_PACK256(zc_u8x32,
                          zc_rt_u8x16_select(ZC_RT_LO128(zc_u8x16, mask), ZC_RT_LO128(zc_u8x16, a), ZC_RT_LO128(zc_u8x16, b)),
