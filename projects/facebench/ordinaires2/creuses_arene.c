@@ -1,6 +1,7 @@
 #include "common.h"
 typedef struct { long n; long *first; int32_t *col; double *val; } Csr;
 // creuses.c with every array carved from one block, as creuses.zc lays them out.
+// The C compiler can then no longer tell that the arrays are distinct.
 static char *ar; static char *carve(long bytes) { char *p = ar; ar += (bytes + 63) & ~63L; return p; }
 static Csr make(long n, int per_row) {
     Csr m = { n, (long*)carve((n + 1) * sizeof(long)), (int32_t*)carve(n * per_row * 4), (double*)carve(n * per_row * 8) };

@@ -54,7 +54,7 @@ Deux lignes trompent si on s'arrête au tableau :
 | arbre_petit | 1,8 fois Rust, 1,55 fois C à procédé égal | | récursion avec budget de profondeur, index au lieu de pointeurs |
 | interp_petit | 1,31 fois | C | pas encore cherchée |
 | lz | 1,2 à 1,4 fois | Rust et C | pas encore cherchée |
-| creuses_petit | 1,26 fois | C | surtout le rangement des tableaux en mémoire, voir plus bas |
+| creuses_petit | 1,26 fois | C | le compilateur C ignore que les tranches ne se recouvrent pas, voir plus bas |
 
 ## Ce que ZC a refusé ou mal compilé
 
@@ -88,26 +88,28 @@ garde sa `union`, et reste probablement lente avec gcc : pas mesuré.
 
 ## D'où vient l'écart de `creuses_petit`
 
-Mesures à part, médiane de 7, sur le C généré par ZC retouché à la main.
+Mesures à part, médiane de 7, sur des C retouchés à la main.
 
 | version | gcc | clang |
 |---|---|---|
 | C d'origine, un `malloc` par tableau | 298 | 282 |
-| C dont tous les tableaux viennent d'une seule zone (`creuses_arene.c`) | 350 | 346 |
-| ZC | 404 | 358 |
-| ZC, contrôles sur les index de colonne retirés | 394 | 350 |
-| ZC, tous les contrôles d'index retirés | 375 | 339 |
+| même C, mêmes blocs, mais le compilateur ne sait plus qu'ils sont distincts | 354 | 346 |
+| tous les tableaux dans une seule zone (`creuses_arene.c`) | 350 | 346 |
+| la même zone, chaque bloc déclaré distinct | 300 | 284 |
+| ZC | 404 | 355 |
+| ZC, noyau à paramètres `restrict` | 406 | 357 |
+| ZC, contrôles d'index retirés | 378 | 338 |
+| ZC, les deux à la fois | 315 | 290 |
 
-- À rangement égal, ZC avec clang est à 1,03 fois C. La cause précise de l'effet
-  du rangement n'est pas identifiée : espacer les tableaux, les prendre dans le
-  tas ou par `mmap` n'y change rien, et il vient des tableaux de travail
-  (`acc`, `seen`) et de sortie.
-- Les contrôles d'index pèsent 5 à 7 %. Garder le maximum des colonnes pour
-  n'en faire qu'un par bloc ne rendrait que 2 % ici : non fait.
-- gcc juge la boucle de calcul peu exécutée, parce que sa fonction n'est appelée
-  qu'une fois, et ne cherche pas à la vectoriser. Marquer `hot` les fonctions à
-  boucles gagne 25 ms ici mais perd ailleurs (`interp_petit` de 239 à 257) :
-  non retenu.
+- La cause n'est pas le rangement en mémoire (ni l'alignement, ni les pages, ni
+  les adresses proches modulo 4 Ko) : c'est ce que le compilateur C sait des
+  recouvrements. `malloc` le lui dit gratuitement en C ; les tranches de ZC ne
+  le lui disent pas, bien que le chemin rapide les teste déjà.
+- `restrict` sur des variables locales ne sert à rien ici : il faut des
+  paramètres de fonction, et qu'aucun contrôle ne reste dans la boucle.
+- Pour le rendre à ZC : sortir le chemin rapide dans une fonction à paramètres
+  `restrict`, suivre le maximum des index de colonne, et sortir de la boucle les
+  contrôles du curseur de sortie. Pas fait.
 
 ## Sur la branche commune
 
