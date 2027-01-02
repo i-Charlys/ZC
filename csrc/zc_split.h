@@ -24,15 +24,17 @@
  *      run on calls in a row and start only once what they may lose, two CPU
  *      calls to begin with, is under 3 % of the CPU time the loop has done. A
  *      series that costs twice that stops, and the next one asks for twice as
- *      much. So a loop called some tens of times never tries the device.
- *   2. Four checks: beside a CPU call the device redoes a sixteenth of the rows
- *      in each of their quarters, into a buffer that is compared and thrown
- *      away, other ones each time, until it has run them all. Only then are its
- *      results used. A device whose bits differ is never used for that kernel
- *      again. The caller waits for a check twice the CPU's time at most, and
- *      not at all for the first of a series, which wakes a device that has
- *      rested; one that takes longer is checked again later, less and less
- *      often.
+ *      much. So a loop called some tens of times never tries the device,
+ *      unless it has much work per byte (heavy): its first series asks for a
+ *      quarter of a call, and may lose two.
+ *   2. Four checks: while the CPU computes a whole call, the device redoes a
+ *      quarter of its rows, into a buffer that is compared and thrown away,
+ *      another quarter each time. Only when it has run them all are its results
+ *      used. A device whose bits differ is never used for that kernel again.
+ *      After its own rows the caller waits for a check twice the CPU's time at
+ *      most, and not at all for the first of a series, which wakes a device
+ *      that has rested. One late check is tried again at the next call; two in
+ *      a row put the next ones off, longer each time.
  *   3. The device runs whole calls alone, then with the CPU (each side's share
  *      from the two times). The calls of a trial follow each other, five at
  *      most, and the last one counts: a device left idle starts slowly (an i7's
@@ -46,8 +48,8 @@
  *      way, every 8th call moves the cut a little and keeps the move only if
  *      the clock says it is faster.
  *
- *   5. A device in use is checked again now and then, on the next sixteenth of
- *      each quarter, in a call where the CPU runs every row: once the calls
+ *   5. A device in use is checked again now and then, on the next quarter of
+ *      the rows, in a call where the CPU runs every row: once the calls
  *      since the last check are a hundred times what a check costs, so under
  *      1 % of the time. A difference found then bans the device; what it
  *      returned since the check before is not taken back.
@@ -786,36 +788,30 @@ static inline int zc_split_compare(const ZcSplit *s, ZcSplitGroup *g, uint64_t f
     return ok && done ? 1 : 0;
 }
 
-/* A check of a short call: the CPU runs every row, the device one sixteenth in
- * each quarter of them, another one each time: after four checks it has matched
- * on all rows, and only then are its results used. The end of each quarter goes
- * first, where a loop's last rows are. A device that keeps the caller waiting,
- * in all, twice what the n rows take the CPU is left alone for a while. The wait allows for a device that has rested (an i7's card:
- * 11 ms more on a loop of 5). Its time is not used otherwise: beside the CPU a
- * device can be much slower than alone (an M1: 35 to 41 ms for 23.5). */
+/* A check of a short call: the CPU runs every row, the device one quarter of
+ * them beside it, another quarter each time: after four checks it has matched
+ * on all rows, and only then are its results used. The last rows go first. It
+ * is one send a call, so that the device works while the CPU does: four sends
+ * in turn, each waited for, added 7 ms to a call of 5.5 on an i7's card, and
+ * more than the 11 a check may wait when that card had rested. A device that
+ * keeps the caller waiting twice what the n rows take the CPU is not waited for
+ * further. Its time is not used otherwise: beside the CPU a device can be much
+ * slower than alone (an M1: 35 to 41 ms for 23.5). */
 static inline void zc_split_verify(const ZcSplit *s, ZcSplitGroup *g, uint64_t first, uint64_t n,
                                    uint64_t cpu_ps, bool wake) {
-    uint32_t at = 12u;
-    while (at != 0u && ((g->checked >> at) & 0xFu) == 0xFu) {
-        at -= 4u;
+    uint32_t part = 3u;
+    while (part != 0u && ((g->checked >> (4u * part)) & 0xFu) == 0xFu) {
+        --part;
     }
     if (g->checked == 0xFFFFu) {
-        at = 12u - 4u * (g->rechecks++ % 4u); /* again, each part in turn */
+        part = 3u - g->rechecks++ % 4u; /* again, each quarter in turn */
     }
     uint64_t t0 = zc_split_now(s);
     uint64_t wait = wake ? 0u : zc_split_mul(cpu_ps / 1000u, 2u);
-    int result = 1;
-    for (uint32_t q = 0u; q < 64u; q += 16u) {
-        uint64_t from = zc_split_mark(s, n, q), to = zc_split_mark(s, n, q + 16u);
-        uint64_t lo = zc_split_mark(s, n, q + at), hi = zc_split_mark(s, n, q + at + 4u);
-        if (result == 1) {
-            result = zc_split_compare(s, g, first + lo, hi - lo, first + from, to - from, &wait);
-        } else {
-            g->cpu(g->cpu_ctx, first + from, to - from);
-        }
-    }
+    uint64_t lo = zc_split_mark(s, n, 16u * part), hi = zc_split_mark(s, n, 16u * part + 16u);
+    int result = zc_split_compare(s, g, first + lo, hi - lo, first, n, &wait);
     if (result == 1) {
-        g->checked |= (uint16_t)(0xFu << at);
+        g->checked |= (uint16_t)(0xFu << (4u * part));
         g->late = 0u;
     } else if (result == 0 && !wake) {
         /* One late run says little: a device that has rested can still be slow
@@ -1066,7 +1062,9 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
                            ((g->tried & (1u << ZC_SPLIT_BOTH)) == 0u && zc_split_shares(g)) ||
                            (g->retry_gap != 0u && g->turns >= g->retry_at);
     if (g->open != 0u) {
-        uint64_t asked = zc_split_mul(cpu_ps / 1000u, zc_split_need(s, g));
+        /* An early series (s->heavy) starts on a quarter of a call but may lose
+         * two: a device that has rested takes more than that to get going. */
+        uint64_t asked = zc_split_mul(cpu_ps / 1000u, g->need != 0u ? g->need : s->heavy ? 1000u : 2000u);
         if (!wants) {
             uint64_t c = g->way_row_ps[ZC_SPLIT_CPU], d = g->way_row_ps[ZC_SPLIT_DEVICE], b = g->way_row_ps[ZC_SPLIT_BOTH];
             uint64_t better = c - zc_split_mul(c / 1000u, margin);

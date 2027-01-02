@@ -51,6 +51,7 @@ struct Sim {
     uint64_t ramp;       /* percent added per step of a device that cooled down */
     uint64_t ramp_left;
     uint64_t last_ps;    /* when the device last finished */
+    uint64_t job_ps; /* what each send costs the device before its first row */
     /* after 20 ms idle, this many runs each take wake_ps more to finish */
     uint64_t wake_ps;
     uint32_t wake_runs, wake_left;
@@ -139,6 +140,7 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
     if (trying && s->drag) {
         run = run * 14u / 10u;
     }
+    run += s->job_ps;
     if (s->wake_ps != 0u) {
         if (s->now_ps > s->rest_from_ps + UINT64_C(20000000000)) {
             s->wake_left = s->wake_runs;
@@ -818,6 +820,40 @@ int main(void) {
                (unsigned long long)(sum / (cpu / 100u * 1000u)), first_use);
         assert(first_use > 0 && first_use <= 100);
         assert(sum < cpu * 1000u - cpu * 100u);
+        free(r.sim);
+    }
+
+    /* The same card as traced on a loop of 16384 x 16384: 2.7 ms to start a send
+     * of any size, 4.8 ms for the whole loop, and 8 ms more on each of the two
+     * sends after a rest. Hinted as the runtime hints it. */
+    for (int heavy = 0; heavy < 2; ++heavy) {
+        Scenario sc = {"", 1, {16384}, {342000}, {128000}, {0}, {0}, 100000000};
+        uint64_t cpu = model_ps(&sc, 0, 0u);
+        Run r;
+        run_init(&r, &sc);
+        r.split.budget_permille = 0u;
+        r.split.heavy = heavy != 0;
+        r.sim->job_ps = UINT64_C(2700000000);
+        r.sim->wake_ps = UINT64_C(8000000000);
+        r.sim->wake_runs = 2u;
+        uint64_t sum = 0u, at[3] = {0u, 0u, 0u};
+        int first_use = -1;
+        for (int t = 0; t < 1000; ++t) {
+            uint64_t call = run_wave(&r);
+            if (first_use < 0 && r.work[0].device_rows != 0u) {
+                first_use = t + 1;
+            }
+            sum += call;
+            at[0] = t == 44 ? sum : at[0];
+            at[1] = t == 199 ? sum : at[1];
+            at[2] = t == 999 ? sum : at[2];
+        }
+        printf("%-26s of the CPU alone: 45 calls %llu %%, 200 calls %llu %%, 1000 calls %llu %%; device from call %d\n",
+               heavy ? "i7 as traced, hinted" : "i7 as traced",
+               (unsigned long long)(at[0] / (cpu / 100u * 45u)), (unsigned long long)(at[1] / (cpu / 100u * 200u)),
+               (unsigned long long)(at[2] / (cpu / 100u * 1000u)), first_use);
+        assert(first_use > 0 && first_use <= (heavy ? 25 : 100));
+        assert(at[0] <= cpu * 45u && at[2] < cpu * 750u);
         free(r.sim);
     }
 
