@@ -726,6 +726,36 @@ int main(void)
 }
 """
 
+POINTER_C = r"""
+typedef unsigned long size_t;
+struct wide { long a[3]; char c; };
+static int table[64];
+static struct wide wides[16];
+long ints(int i, int j) { return &table[i] - &table[j]; }
+long structs(int i, int j) { return &wides[i] - &wides[j]; }
+long bytes(const char *a, const char *b) { return a - b; }
+long voids(void *a, void *b) { return a - b; }
+long ptrs(int **a, int **b) { return a - b; }
+int commuted(int i) { int *p = i + table; return (int)(p - table); }
+size_t length(const char *s) { const char *p = s; while (*p) p++; return p - s; }
+"""
+
+POINTER_MAIN_C = r"""
+#include <stdio.h>
+#include <stddef.h>
+long ints(int, int), structs(int, int), bytes(const char *, const char *), voids(void *, void *), ptrs(int **, int **);
+int commuted(int); size_t length(const char *);
+int main(void)
+{
+	char buf[32]; int *v[8];
+	for (int i = 0; i < 12; i += 3)
+		for (int j = 0; j < 12; j += 5)
+			printf("%ld %ld %ld %ld %ld %d ", ints(i, j), structs(i, j), bytes(buf + i, buf + j), voids(buf + i, buf + j), ptrs(v + i % 8, v + j % 8), commuted(i));
+	printf("%zu\n", length("hello"));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1183,6 +1213,11 @@ class TestNative64Zc(unittest.TestCase):
         for source in sources:
             with self.assertRaises(ZC64Error, msg=source):
                 translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_pointer_subtraction_behaves_like_the_original(self) -> None:
+        self._same_output(POINTER_C, POINTER_C.replace(
+            "typedef unsigned long size_t;", "#include <stddef.h>"), POINTER_MAIN_C)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
