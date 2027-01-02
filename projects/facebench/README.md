@@ -92,13 +92,15 @@ Go `GOAMD64=v3`, ZC `--march native` avec `--cc gcc` ou `--cc clang`. Sans
   avec AVX2 (81 ms sans `--march`, l'AVX2 étant détecté à l'exécution) ; sur
   ARM la boucle reste ordinaire. La forme reconnue est étroite : des variables
   `i64`, une boucle intérieure à nombre de tours maximal fixe, et des sommes.
-- La somme de produits était derrière C (28 à 31 ms) à cause du contrôle. Le
-  contrôle vérifie que les deux facteurs d'un bloc sont petits : s'ils sont
-  entre -2^26 et 2^26, la multiplication 32 bits donne le produit exact et
-  coûte trois fois moins que la multiplication 64 bits. Le bloc hors de ces
-  bornes passe par le chemin général, avec le même arrêt qu'avant. Sans
-  `--march native`, ZC est à 29 ms (gcc) et 22 ms (clang), contre 44 et 56 en
-  C.
+- La somme de produits était derrière C (28 à 31 ms) à cause du contrôle. ZC
+  la calcule maintenant avec ses propres vecteurs : chaque paquet de facteurs
+  est seulement comparé à une plage, qui s'ajuste aux données, et un paquet qui
+  en sort est recompté à part. Sous 2^31, la multiplication 32 bits donne le
+  produit exact et coûte trois fois moins. Sur des valeurs jusqu'à 40 bits,
+  avec ou sans grandes valeurs isolées, ZC mesure 16 à 21 ms avec clang et 22 à
+  27 avec gcc, contre 20 à 24 en C ; sans `--march native`, 17 à 27 contre 44 à
+  55. Quand aucune borne ne prouve que la somme tient, la boucle contrôlée
+  s'exécute, plus lente, et s'arrête au même endroit qu'avant.
 - Le produit de matrices faisait 41 ms avec gcc : il testait le calcul des
   positions à chaque tour. Le compilateur teste maintenant une fois, avant la
   boucle, que les bornes et les variables lues sont sous 2^31, ce qui suffit à
@@ -201,7 +203,7 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
 | découpage d'un texte de 64 Mio | 125 | 104 | 120 | 144 | 128 | 123 | 110 |
 | 200 000 lignes JSON, champ cherché à la main | 3 | 3 | 6 | 7 | 6 | 6 | 6 |
 | les mêmes avec un analyseur JSON de la bibliothèque | - | - | - | - | 80 | 13 | 11 |
-| 40 arbres de 131 000 nœuds | 93 | 103 | 89 | 97 | 100 | 14 | 28 |
+| 40 arbres de 131 000 nœuds | 91 | 101 | 91 | 99 | 101 | 13 | 22 |
 | `fib` récursif | 13 | 22 | 17 | 41 | 37 | 0 | 0 |
 | 3 M de pgcd | 208 | 161 | 161 | 161 | 207 | 206 | 161 |
 | compilation | 173 | 90 | 520 | 284 | 95 à 1000 | 2032 | 1808 |
@@ -212,7 +214,9 @@ mêmes réponses, médianes de 5 sur la VM, mêmes options qu'en C.
   contrôles de débordement de la partition soient retirés par le test à
   l'entrée de la boucle.
 - Arbres : ZC les range dans un tableau (pas de tas), les trois autres
-  allouent nœud par nœud. La méthode n'est pas la même.
+  allouent nœud par nœud. La méthode n'est pas la même. ZC déplie lui-même de
+  deux niveaux une récursion à deux appels, ce que gcc faisait déjà et pas
+  clang.
 - `fib` : le compilateur ZC remplace cette récursion par une boucle.
 - Go garde un cache de compilation, d'où l'écart entre deux mesures.
 - Trois programmes courants sont refusés par ZC : le pgcd d'Euclide écrit avec

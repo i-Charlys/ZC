@@ -11,6 +11,7 @@ from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
 from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param, may_evaluate_twice
 from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address, range_declaration
+from zclang.recursion_unroll import PREAMBLE as UNROLL_PREAMBLE, unrolled_definitions, worth_unrolling
 from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
@@ -811,6 +812,7 @@ class _C11Codegen:
         self._fn_protos: List[str] = []
         self._uses_simd_clones = False
         self._uses_narrow_dot = False
+        self._uses_unrolled_recursion = False
         self._fn_defs: List[str] = []
 
         # Per-function / per-closure generation state
@@ -3473,6 +3475,8 @@ class _C11Codegen:
             lines.extend(SIMD_PREAMBLE)
         if self._uses_narrow_dot:
             lines.extend(DOT_PREAMBLE)
+        if self._uses_unrolled_recursion:
+            lines.extend(UNROLL_PREAMBLE)
         if self._fn_protos:
             lines.extend(self._fn_protos)
             lines.append("")
@@ -4997,7 +5001,19 @@ class _C11Codegen:
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
             trip = self._simd_clone_trip(fdef, param_vbs, use_inline)
-            if trip is not None:
+            name_c = f"zc_fn_{_mangle_ident(fdef.name)}"
+            if (
+                self._cur_is_recursive
+                and not self.lib_mode
+                and self.backend == "c11"
+                and fdef.extern_abi is None
+                and fdef.name not in self._first_class_fns
+                and not needs_reg
+                and worth_unrolling(fdef.body, name_c, self._stmts)
+            ):
+                self._uses_unrolled_recursion = True
+                fn_def_c = unrolled_definitions(sig, ret_c, name_c, c_params, self._stmts)
+            elif trip is not None:
                 self._uses_simd_clones = True
                 fn_def_c = clone_definitions(
                     ret_c, f"zc_fn_{_mangle_ident(fdef.name)}", c_params, self._stmts, trip
