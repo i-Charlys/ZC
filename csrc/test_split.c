@@ -54,6 +54,8 @@ struct Sim {
     /* a card that sleeps: extra us after resting 0, 5, 20, 50, 130 ms or more */
     const uint64_t *sleep_us;
     uint64_t rest_from_ps;
+    uint64_t allowed_ps; /* patience for the next run: then the CPU races it */
+    uint64_t raced;      /* runs raced */
     uint64_t grain_rows; /* fewer CPU rows than this run on one thread ... */
     uint64_t alone;      /* ... this many times slower */
     uint64_t jitter_ps;  /* random extra launch time, up to this much */
@@ -145,12 +147,23 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
         s->ramp_left -= s->ramp_left != 0u ? 1u : 0u;
         s->last_ps = s->ready_ps;
     }
+    /* a late run is raced: the CPU has its rows that much later */
+    uint64_t allowed = s->allowed_ps;
+    s->allowed_ps = 0u;
+    if (!trying && allowed != 0u && s->ready_ps > s->now_ps + allowed + count * k->cpu_ps) {
+        s->ready_ps = s->now_ps + allowed + count * k->cpu_ps;
+        ++s->raced;
+    }
     if (trying) {
         s->busy_until = s->ready_ps;
     }
     s->cpu_rows_at_send = s->cpu_rows_done;
     s->ticket = ++s->submits;
     return s->ticket;
+}
+
+static void dev_patience(void *ctx, uint64_t ns) {
+    ((Sim *)ctx)->allowed_ps = ns * 1000u;
 }
 
 static uint64_t dev_ready_ns(void *ctx, uint64_t ticket) {
@@ -301,7 +314,7 @@ static void run_init(Run *r, const Scenario *sc) {
     memset(r, 0, sizeof(*r));
     r->sc = sc;
     r->sim = sim_new(sc);
-    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect, dev_try_submit, dev_try_collect, dev_ready_ns, false, NULL};
+    r->device = (ZcDevice){r->sim, dev_submit, dev_done, dev_collect, dev_try_submit, dev_try_collect, dev_ready_ns, false, dev_patience};
     r->split.device = &r->device;
     r->split.now_ns = sim_now;
     r->split.clock_ctx = r->sim;
@@ -479,8 +492,9 @@ int main(void) {
         }
     }
 
-    /* A card forty times slower than the CPU: the check beside the CPU is given
-     * up after four CPU calls, and paid once in a short loop. */
+    /* A card forty times slower than the CPU: the check beside the CPU, on a
+     * quarter of the rows, is given up after three CPU calls, and paid once in a
+     * short loop. */
     {
         static const Scenario SLOW = {"slow card", 1, {100000}, {100000}, {4000000}, {0}, {1000}, 100000000};
         Run r;
@@ -494,7 +508,7 @@ int main(void) {
         assert(r.sim->real_rows == 0u);
         printf("%-26s CPU %llu, worst of 40 calls %llu\n", SLOW.name, (unsigned long long)(cpu / 1000000u),
                (unsigned long long)(worst / 1000000u));
-        assert(worst <= cpu * 4u + cpu / 10u);
+        assert(worst <= cpu * 3u + cpu / 10u);
         uint64_t long_run = 0u;
         for (int t = 0; t < 1000; ++t) {
             long_run += run_wave(&r);
@@ -700,6 +714,42 @@ int main(void) {
             } else {
                 assert(later / 200u <= cpu + cpu / 10u); /* retries included */
                 assert(sum45 / 45u <= cpu + cpu * 3u / 10u);
+            }
+            free(r.sim);
+        }
+    }
+
+    /* A call long enough to pay for the device by itself (here 500 ms on the
+     * CPU): the device joins within the first call. Called once, a loop with a
+     * faster device gains; with a slower or a wrong one it loses little. */
+    {
+        static const struct {
+            const char *name;
+            uint64_t dev_ps, allowed_permille; /* of the CPU's time */
+            bool wrong, fail;
+        } ONCE[] = {
+            {"one long call, card 3x", 1600000, 450, false, false},
+            {"one long call, card as fast", 5000000, 700, false, false},
+            {"one long call, card 10x slow", 50000000, 1150, false, false},
+            {"one long call, card 40x slow", 200000000, 1250, false, false},
+            {"one long call, wrong bits", 1600000, 1100, true, false},
+            {"one long call, card fails", 1600000, 1200, false, true},
+        };
+        for (size_t i = 0u; i < sizeof(ONCE) / sizeof(ONCE[0]); ++i) {
+            Scenario sc = {ONCE[i].name, 1, {100000}, {5000000}, {0}, {0}, {2000}, 100000000};
+            sc.dev_ps[0] = ONCE[i].dev_ps;
+            uint64_t cpu = model_ps(&sc, 0, 0u);
+            Run r;
+            run_init(&r, &sc);
+            r.sim->wrong = ONCE[i].wrong;
+            r.sim->fail = ONCE[i].fail;
+            uint64_t took = run_wave(&r); /* checks every row */
+            printf("%-30s CPU %llu, took %llu, card %llu rows\n", sc.name, (unsigned long long)(cpu / 1000000u),
+                   (unsigned long long)(took / 1000000u), (unsigned long long)r.work[0].device_rows);
+            assert(took <= cpu / 1000u * ONCE[i].allowed_permille);
+            assert(r.group[0].banned == (ONCE[i].wrong ? 1u : 0u));
+            if (ONCE[i].wrong) {
+                assert(r.sim->real_rows == 0u);
             }
             free(r.sim);
         }
