@@ -600,7 +600,8 @@ class _GuardState:
         self.nonneg_invariants: Set[str] = set()
         # c_names that no write in the whole function can make negative
         self.always_nonneg: Set[str] = set()
-        # c_names that stay in [0, bound] for the whole function (counters)
+        # c_names that stay in [0, bound] for the whole function (counters): used only to
+        # drop the overflow check of their `+=`, never to drop a bounds check
         self.always_bounded: Dict[str, int] = {}
         # c_names that `x < y` has shown to be below their type's maximum, so
         # that `x + 1` fits; forgotten as soon as `x` is written
@@ -677,8 +678,6 @@ class _GuardState:
             self.disjoint_pairs.discard(pair)
         if c_name in self.always_nonneg:
             self.mark_always_nonneg(c_name)
-        if c_name in self.always_bounded:
-            self.refine_bound(c_name, 0, self.always_bounded[c_name])
 
     def mark_always_nonneg(self, c_name: str) -> None:
         self.always_nonneg.add(c_name)
@@ -7499,7 +7498,6 @@ class _C11Codegen:
                 top = self._fn_counter_bounds.get(id(stmt))
                 if top is not None and ty in (I32_TY, I64_TY) and top <= _INT_TYPE_BOUNDS[ty.name][1] // 2:
                     self._guard_state.always_bounded[c_name] = top
-                    self._guard_state.refine_bound(c_name, 0, top)
                 init_range = self._eval_guarded_const_range(stmt.init)
                 if init_range is not None:
                     self._guard_state.refine_bound(c_name, init_range[0], init_range[1])
