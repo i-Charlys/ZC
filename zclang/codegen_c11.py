@@ -996,6 +996,7 @@ class _C11Codegen:
         self._const_bindings: Dict[str, _VarBinding] = {}
         self._helper_defs: List[str] = []
         self._closure_defs: List[str] = []
+        self._ahead_runs: List[str] = []  # the thread functions of `ahead`
         self._parallel_defs: List[str] = []
         self._par_loop_defs: List[str] = []
         self._span_rules: Dict[str, List[str]] = {}
@@ -3802,7 +3803,12 @@ class _C11Codegen:
             lines.append("#define ZCLANG_USE_PACKED_COMPACT 1")
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
+        uses_ahead = any(ct.kind == "builtin" and ct.name == "ahead" for ct in self.tc.call_targets.values())
+        if uses_ahead:
+            lines.append("#define ZC_RT_CAN_RETREAT 1")
         lines.append('#include "zclang_rt.h"')
+        if uses_ahead:
+            lines.append('#include "zc_ahead.h"')
         if self.uses_bit_helpers:
             lines.append("ZC_MAYBE_UNUSED static inline uint64_t zc_f64_to_bits(double x) { uint64_t b = 0u; memcpy(&b, &x, sizeof(b)); return b; }")
             lines.append("ZC_MAYBE_UNUSED static inline double zc_f64_from_bits(uint64_t b) { double x = 0.0; memcpy(&x, &b, sizeof(x)); return x; }")
@@ -4053,6 +4059,10 @@ class _C11Codegen:
         if "zc_reload.h" in self.prog.cimport_headers:
             lines.extend(self._reload_defs())
 
+        if self._ahead_runs or any(fn in self._fns_needing_env for fn in self._exported_fns):
+            lines.extend(self._emit_tls_env())
+        lines.extend(self._ahead_runs)
+
         if self._exported_fns:
             lines.extend(self._emit_exported_c_abi_wrappers())
             lines.append("")
@@ -4140,6 +4150,115 @@ class _C11Codegen:
                         out.append(ty)
         return out
 
+    def _emit_tls_env(self) -> List[str]:
+        """The runtime environment of a thread ZC did not start with `main`."""
+        lines: List[str] = []
+        max_hwm = 0
+        for cert in self.aara.functions.values():
+            if cert.hwm_bytes_const > max_hwm:
+                max_hwm = cert.hwm_bytes_const
+        aux_bytes = 512 * self.max_fbip_aux_fields * 8 if self.uses_fbip_aux_tuples else 0
+        rs_cap = max(262144, max_hwm * 16 + aux_bytes + 65536)
+        rs_cap = min(rs_cap, 1048576)
+        rs_cap = (rs_cap + 31) & ~31
+        root_cap = min(rs_cap // 4, max(65536, aux_bytes + 32768))
+        root_cap = (root_cap + 31) & ~31
+
+        lines.append("/* Thread-local non-heap runtime arena for non-leaf exported C-ABI functions */")
+        lines.append(f"static _Thread_local _Alignas(128) uint8_t zc_tls_rs_buf[{rs_cap}u];")
+        lines.append("static _Thread_local _Alignas(128) ZcRegionStack zc_tls_rs;")
+        lines.append("static _Thread_local uint32_t zc_tls_root_reg = 0u;")
+        lines.append("static _Thread_local uint32_t zc_tls_depth = 0u;")
+        if self.uses_bipolar:
+            lines.append("static _Thread_local _Alignas(128) uint8_t zc_tls_bs_buf[131072u];")
+            lines.append("static _Thread_local _Alignas(128) ZcBipolarStack zc_tls_bs;")
+        if self.uses_multi_bipolar:
+            mb_lanes = max(1, min(8, self.mb_num_lanes))
+            mb_bytes = mb_lanes * 65536
+            lines.append(f"static _Thread_local _Alignas(128) uint8_t zc_tls_mb_buf[{mb_bytes}u];")
+            lines.append("static _Thread_local _Alignas(128) ZcMultiBipolarArena zc_tls_mb_arena;")
+        if self.uses_fbip_slab:
+            lines.append("static _Thread_local _Alignas(128) uint8_t zc_tls_fbip_buf[4096u * ZC_IM_CELL_BYTES];")
+            lines.append("static _Thread_local _Alignas(128) ZcFbipSlab zc_tls_fbip_slab;")
+        if self.uses_fbip_aux_tuples:
+            lines.append("static _Thread_local _Alignas(128) ZcRtAuxRstackPool zc_tls_fbip_aux;")
+        if self.uses_packed_compact:
+            lines.append("static _Thread_local _Alignas(128) uint8_t zc_tls_pack_arena[262144u];")
+            lines.append("static _Thread_local _Alignas(128) ZcPackBuffer zc_tls_pack_buf;")
+        if self.uses_vm_graph:
+            lines.append("static _Thread_local _Alignas(128) ZcVmGraph zc_tls_vm_graph;")
+        if self.uses_parallel:
+            lines.append("static _Thread_local _Alignas(128) ZcFjPool zc_tls_fj_pool;")
+        lines.append("")
+        lines.append("static inline ZC_RT_UNUSED void zc_rt_tls_enter(ZcRtEnv *out_env) {")
+        lines.append("    memset(out_env, 0, sizeof(*out_env));")
+        lines.append("    if (zc_tls_depth == 0u) {")
+        lines.append("        zc_rt_assert(zc_rstack_init(&zc_tls_rs, zc_tls_rs_buf, (uint32_t)sizeof(zc_tls_rs_buf)) == ZC_RD_OK, \"tls rstack_init\");")
+        lines.append(f"        zc_rt_assert(zc_rstack_push(&zc_tls_rs, {root_cap}u, &zc_tls_root_reg) == ZC_RD_OK, \"tls rstack_push root\");")
+        if self.uses_bipolar:
+            lines.append("        zc_rt_assert(zc_bip_init(&zc_tls_bs, zc_tls_bs_buf, (uint32_t)sizeof(zc_tls_bs_buf)) == ZC_B6_OK, \"tls bip_init\");")
+        if self.uses_multi_bipolar:
+            mb_lanes = max(1, min(8, self.mb_num_lanes))
+            lines.append(
+                f"        zc_rt_assert(zc_mb_init(&zc_tls_mb_arena, zc_tls_mb_buf, sizeof(zc_tls_mb_buf), {mb_lanes}u, NULL) == ZC_MB_OK, \"tls mb_init\");"
+            )
+        if self.uses_fbip_slab:
+            lines.append("        zc_rt_assert(zc_fbip_slab_init(&zc_tls_fbip_slab, zc_tls_fbip_buf, sizeof(zc_tls_fbip_buf), 4096u) == ZC_IM_OK, \"tls fbip_init\");")
+        if self.uses_fbip_aux_tuples:
+            lines.append(f"        zc_rt_aux_rstack_init(&zc_tls_fbip_aux, &zc_tls_rs, zc_tls_root_reg, 512u, {self.max_fbip_aux_fields}u);")
+        if self.uses_packed_compact:
+            lines.append("        ZcPackConfig zc_pack_cfg = zc_pack_default_config();")
+            lines.append("        zc_pack_cfg.capacity_bytes = (uint32_t)sizeof(zc_tls_pack_arena);")
+            lines.append("        zc_pack_cfg.max_slots = 1024u;")
+            lines.append("        zc_pack_cfg.max_edges = 1024u;")
+            lines.append("        zc_rt_assert(zc_pack_init(&zc_tls_pack_buf, &zc_pack_cfg, zc_tls_pack_arena), \"tls pack_init\");")
+        if self.uses_vm_graph:
+            lines.append("        ZcVmGraphConfig zc_vm_cfg = zc_vm_graph_default_config();")
+            lines.append("        zc_vm_cfg.max_nodes = 256u;")
+            lines.append("        zc_vm_cfg.tier0_va_bytes = 256u * 1024u;")
+            lines.append("        zc_vm_cfg.max_tier1_lanes = 64u;")
+            lines.append("        zc_vm_cfg.tier1_lane_va_bytes = 512u * 1024u;")
+            lines.append("        zc_rt_assert(zc_vm_graph_init(&zc_tls_vm_graph, &zc_vm_cfg), \"tls vm_init\");")
+        if self.uses_parallel:
+            lines.append("        zc_rt_fj_pool_init(&zc_tls_fj_pool, 2u);")
+        lines.append("    }")
+        lines.append("    zc_tls_depth++;")
+        lines.append("    out_env->rs = &zc_tls_rs;")
+        lines.append("    out_env->cur_region = zc_tls_root_reg;")
+        if self.uses_bipolar:
+            lines.append("    out_env->bs = &zc_tls_bs;")
+        if self.uses_multi_bipolar:
+            lines.append("    out_env->mb_arena = &zc_tls_mb_arena;")
+        if self.uses_fbip_slab:
+            lines.append("    out_env->fbip_slab = &zc_tls_fbip_slab;")
+        if self.uses_fbip_aux_tuples:
+            lines.append("    out_env->fbip_aux = &zc_tls_fbip_aux;")
+        if self.uses_packed_compact:
+            lines.append("    out_env->pack_buf = &zc_tls_pack_buf;")
+        if self.uses_vm_graph:
+            lines.append("    out_env->vm_graph = &zc_tls_vm_graph;")
+        if self.uses_parallel:
+            lines.append("    out_env->fj_pool = &zc_tls_fj_pool;")
+        lines.append("}")
+        lines.append("")
+        lines.append("static inline ZC_RT_UNUSED void zc_rt_tls_exit(void) {")
+        lines.append("    zc_rt_assert(zc_tls_depth > 0u, \"tls depth underflow\");")
+        lines.append("    zc_tls_depth--;")
+        lines.append("    if (zc_tls_depth == 0u) {")
+        if self.uses_parallel:
+            lines.append("        zc_rt_fj_pool_destroy(&zc_tls_fj_pool);")
+        if self.uses_vm_graph:
+            lines.append("        zc_vm_graph_destroy(&zc_tls_vm_graph);")
+        if self.uses_packed_compact:
+            lines.append("        zc_pack_destroy(&zc_tls_pack_buf);")
+        if self.uses_fbip_aux_tuples:
+            lines.append("        zc_rt_aux_rstack_seal(&zc_tls_fbip_aux);")
+        lines.append("        zc_rt_assert(zc_rstack_pop(&zc_tls_rs, zc_tls_root_reg) == ZC_RD_OK, \"tls rstack_pop root\");")
+        lines.append("    }")
+        lines.append("}")
+        lines.append("")
+        return lines
+
     def _emit_exported_c_abi_wrappers(self) -> List[str]:
         lines: List[str] = ["/* === Exported C-ABI Public Symbols (`pub extern \"C\" fn`) === */"]
         for sty in self._collect_exported_slice_types():
@@ -4153,115 +4272,6 @@ class _C11Codegen:
             lines.append("    uint32_t len;")
             lines.append(f"}} {sname};")
             lines.append("#endif")
-            lines.append("")
-
-        any_exported_needs_env = any(
-            fn in self._fns_needing_env for fn in self._exported_fns
-        )
-        if any_exported_needs_env:
-            max_hwm = 0
-            for cert in self.aara.functions.values():
-                if cert.hwm_bytes_const > max_hwm:
-                    max_hwm = cert.hwm_bytes_const
-            aux_bytes = 512 * self.max_fbip_aux_fields * 8 if self.uses_fbip_aux_tuples else 0
-            rs_cap = max(262144, max_hwm * 16 + aux_bytes + 65536)
-            rs_cap = min(rs_cap, 1048576)
-            rs_cap = (rs_cap + 31) & ~31
-            root_cap = min(rs_cap // 4, max(65536, aux_bytes + 32768))
-            root_cap = (root_cap + 31) & ~31
-
-            lines.append("/* Thread-local non-heap runtime arena for non-leaf exported C-ABI functions */")
-            lines.append(f"static _Thread_local _Alignas(128) uint8_t zc_tls_rs_buf[{rs_cap}u];")
-            lines.append("static _Thread_local _Alignas(128) ZcRegionStack zc_tls_rs;")
-            lines.append("static _Thread_local uint32_t zc_tls_root_reg = 0u;")
-            lines.append("static _Thread_local uint32_t zc_tls_depth = 0u;")
-            if self.uses_bipolar:
-                lines.append("static _Thread_local _Alignas(128) uint8_t zc_tls_bs_buf[131072u];")
-                lines.append("static _Thread_local _Alignas(128) ZcBipolarStack zc_tls_bs;")
-            if self.uses_multi_bipolar:
-                mb_lanes = max(1, min(8, self.mb_num_lanes))
-                mb_bytes = mb_lanes * 65536
-                lines.append(f"static _Thread_local _Alignas(128) uint8_t zc_tls_mb_buf[{mb_bytes}u];")
-                lines.append("static _Thread_local _Alignas(128) ZcMultiBipolarArena zc_tls_mb_arena;")
-            if self.uses_fbip_slab:
-                lines.append("static _Thread_local _Alignas(128) uint8_t zc_tls_fbip_buf[4096u * ZC_IM_CELL_BYTES];")
-                lines.append("static _Thread_local _Alignas(128) ZcFbipSlab zc_tls_fbip_slab;")
-            if self.uses_fbip_aux_tuples:
-                lines.append("static _Thread_local _Alignas(128) ZcRtAuxRstackPool zc_tls_fbip_aux;")
-            if self.uses_packed_compact:
-                lines.append("static _Thread_local _Alignas(128) uint8_t zc_tls_pack_arena[262144u];")
-                lines.append("static _Thread_local _Alignas(128) ZcPackBuffer zc_tls_pack_buf;")
-            if self.uses_vm_graph:
-                lines.append("static _Thread_local _Alignas(128) ZcVmGraph zc_tls_vm_graph;")
-            if self.uses_parallel:
-                lines.append("static _Thread_local _Alignas(128) ZcFjPool zc_tls_fj_pool;")
-            lines.append("")
-            lines.append("static inline ZC_RT_UNUSED void zc_rt_tls_enter(ZcRtEnv *out_env) {")
-            lines.append("    memset(out_env, 0, sizeof(*out_env));")
-            lines.append("    if (zc_tls_depth == 0u) {")
-            lines.append("        zc_rt_assert(zc_rstack_init(&zc_tls_rs, zc_tls_rs_buf, (uint32_t)sizeof(zc_tls_rs_buf)) == ZC_RD_OK, \"tls rstack_init\");")
-            lines.append(f"        zc_rt_assert(zc_rstack_push(&zc_tls_rs, {root_cap}u, &zc_tls_root_reg) == ZC_RD_OK, \"tls rstack_push root\");")
-            if self.uses_bipolar:
-                lines.append("        zc_rt_assert(zc_bip_init(&zc_tls_bs, zc_tls_bs_buf, (uint32_t)sizeof(zc_tls_bs_buf)) == ZC_B6_OK, \"tls bip_init\");")
-            if self.uses_multi_bipolar:
-                mb_lanes = max(1, min(8, self.mb_num_lanes))
-                lines.append(
-                    f"        zc_rt_assert(zc_mb_init(&zc_tls_mb_arena, zc_tls_mb_buf, sizeof(zc_tls_mb_buf), {mb_lanes}u, NULL) == ZC_MB_OK, \"tls mb_init\");"
-                )
-            if self.uses_fbip_slab:
-                lines.append("        zc_rt_assert(zc_fbip_slab_init(&zc_tls_fbip_slab, zc_tls_fbip_buf, sizeof(zc_tls_fbip_buf), 4096u) == ZC_IM_OK, \"tls fbip_init\");")
-            if self.uses_fbip_aux_tuples:
-                lines.append(f"        zc_rt_aux_rstack_init(&zc_tls_fbip_aux, &zc_tls_rs, zc_tls_root_reg, 512u, {self.max_fbip_aux_fields}u);")
-            if self.uses_packed_compact:
-                lines.append("        ZcPackConfig zc_pack_cfg = zc_pack_default_config();")
-                lines.append("        zc_pack_cfg.capacity_bytes = (uint32_t)sizeof(zc_tls_pack_arena);")
-                lines.append("        zc_pack_cfg.max_slots = 1024u;")
-                lines.append("        zc_pack_cfg.max_edges = 1024u;")
-                lines.append("        zc_rt_assert(zc_pack_init(&zc_tls_pack_buf, &zc_pack_cfg, zc_tls_pack_arena), \"tls pack_init\");")
-            if self.uses_vm_graph:
-                lines.append("        ZcVmGraphConfig zc_vm_cfg = zc_vm_graph_default_config();")
-                lines.append("        zc_vm_cfg.max_nodes = 256u;")
-                lines.append("        zc_vm_cfg.tier0_va_bytes = 256u * 1024u;")
-                lines.append("        zc_vm_cfg.max_tier1_lanes = 64u;")
-                lines.append("        zc_vm_cfg.tier1_lane_va_bytes = 512u * 1024u;")
-                lines.append("        zc_rt_assert(zc_vm_graph_init(&zc_tls_vm_graph, &zc_vm_cfg), \"tls vm_init\");")
-            if self.uses_parallel:
-                lines.append("        zc_rt_fj_pool_init(&zc_tls_fj_pool, 2u);")
-            lines.append("    }")
-            lines.append("    zc_tls_depth++;")
-            lines.append("    out_env->rs = &zc_tls_rs;")
-            lines.append("    out_env->cur_region = zc_tls_root_reg;")
-            if self.uses_bipolar:
-                lines.append("    out_env->bs = &zc_tls_bs;")
-            if self.uses_multi_bipolar:
-                lines.append("    out_env->mb_arena = &zc_tls_mb_arena;")
-            if self.uses_fbip_slab:
-                lines.append("    out_env->fbip_slab = &zc_tls_fbip_slab;")
-            if self.uses_fbip_aux_tuples:
-                lines.append("    out_env->fbip_aux = &zc_tls_fbip_aux;")
-            if self.uses_packed_compact:
-                lines.append("    out_env->pack_buf = &zc_tls_pack_buf;")
-            if self.uses_vm_graph:
-                lines.append("    out_env->vm_graph = &zc_tls_vm_graph;")
-            if self.uses_parallel:
-                lines.append("    out_env->fj_pool = &zc_tls_fj_pool;")
-            lines.append("}")
-            lines.append("")
-            lines.append("static inline ZC_RT_UNUSED void zc_rt_tls_exit(void) {")
-            lines.append("    zc_rt_assert(zc_tls_depth > 0u, \"tls depth underflow\");")
-            lines.append("    zc_tls_depth--;")
-            lines.append("    if (zc_tls_depth == 0u) {")
-            if self.uses_parallel:
-                lines.append("        zc_rt_fj_pool_destroy(&zc_tls_fj_pool);")
-            if self.uses_vm_graph:
-                lines.append("        zc_vm_graph_destroy(&zc_tls_vm_graph);")
-            if self.uses_packed_compact:
-                lines.append("        zc_pack_destroy(&zc_tls_pack_buf);")
-            if self.uses_fbip_aux_tuples:
-                lines.append("        zc_rt_aux_rstack_seal(&zc_tls_fbip_aux);")
-            lines.append("        zc_rt_assert(zc_rstack_pop(&zc_tls_rs, zc_tls_root_reg) == ZC_RD_OK, \"tls rstack_pop root\");")
-            lines.append("    }")
-            lines.append("}")
             lines.append("")
 
         lines.extend([
@@ -18832,6 +18842,9 @@ class _C11Codegen:
                 return f"((uint8_t *){req_fn}({fn_map[sc_cls]}({arr_ptr})).data)"
             return f"({req_fn}({fn_map[sc_cls]}({arr_ptr})).data)"
 
+        if bname == "ahead":
+            return self._emit_ahead(expr)
+
         if bname == "drop":
             arg_v = self._emit_expr(expr.args[0])
             if arg_v != "0u":
@@ -19222,6 +19235,56 @@ class _C11Codegen:
                     if sub is not None:
                         return sub + [("sub_from", c_l)]
         return None
+
+    def _emit_ahead(self, expr: CallExpr) -> str:
+        """`ahead(p, decide, then)`: `then(p.guess)` on a second thread while
+        `decide()` runs here. The speculative result is kept if the guess held
+        and it did not trap; otherwise `then` runs again here, as it would have
+        without `ahead` (csrc/zc_ahead.h)."""
+        res_ty = self.tc.type_of(expr)
+        res_c = self._c_val_type(res_ty)
+        vals = []
+        for arg, tag in zip(expr.args, ("guess", "decide", "then")):
+            var = self._fresh_tmp(tag)
+            self._emit_line(f"{self._c_val_type(self.tc.type_of(arg))} {var} = {self._emit_expr(arg)};")
+            vals.append(var)
+        guess, decide, then = vals
+        self._clo_id += 1
+        n = self._clo_id
+        then_c = self._c_val_type(self.tc.type_of(expr.args[2]))
+        self._closure_defs.append(
+            f"typedef struct {{ {then_c} then; bool guess; {res_c} out; }} ZcAheadJob_{n};\n"
+            f"static void zc_ahead_run_{n}(void *zc_arg);"
+        )
+        self._ahead_runs.append(
+            f"static void zc_ahead_run_{n}(void *zc_arg) {{\n"
+            f"    ZcAheadJob_{n} *job = (ZcAheadJob_{n} *)zc_arg;\n"
+            "    ZcRtEnv zc_env;\n"
+            "    zc_rt_tls_enter(&zc_env);\n"
+            "    job->out = job->then.call(&zc_env, job->then.env, job->guess);\n"
+            "    zc_rt_tls_exit();\n"
+            "}"
+        )
+        job = self._fresh_tmp("job")
+        thread = self._fresh_tmp("ahead")
+        exact = self._fresh_tmp("exact")
+        out = self._fresh_tmp("ahead_out")
+        self._emit_line(f"ZcAheadJob_{n} {job};")
+        self._emit_line(f"{job}.then = {then};")
+        self._emit_line(f"{job}.guess = {guess}.{_mangle_ident('guess')};")
+        self._emit_line(f"ZcAhead {thread};")
+        self._emit_line(f"zc_ahead_start(&{thread}, zc_ahead_run_{n}, &{job});")
+        exact_c = self._c_val_type(StructTy("Exact"))
+        self._emit_line(f"{exact_c} {exact} = {decide}.call(zc_env, {decide}.env);")
+        yes = f"{exact}.{_mangle_ident('yes')}"
+        self._emit_line(f"{res_c} {out};")
+        self._emit_line(f"if ({yes} == {job}.guess && zc_ahead_join(&{thread})) {{")
+        self._emit_line(f"    {out} = {job}.out;")
+        self._emit_line("} else {")
+        self._emit_line(f"    {out} = {then}.call(zc_env, {then}.env, {yes});")
+        self._emit_line(f"    (void)zc_ahead_join(&{thread});")
+        self._emit_line("}")
+        return out
 
     def _emit_closure_expr(self, expr: ClosureExpr) -> str:
         assert self._cur_fn_qr is not None
