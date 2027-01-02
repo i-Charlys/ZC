@@ -26,8 +26,8 @@
  *      series that costs twice that stops, and the next one asks for twice as
  *      much. So a loop called some tens of times never tries the device,
  *      unless it has much work per byte (heavy): its first series asks for a
- *      quarter of a call, may lose two, and goes on to the share of both even
- *      past that.
+ *      quarter of a call, may lose two, and once checked goes on to the share
+ *      of both even past that.
  *   2. Four checks: while the CPU computes a whole call, the device redoes a
  *      quarter of its rows, into a buffer that is compared and thrown away,
  *      another quarter each time. Only when it has run them all are its results
@@ -35,9 +35,12 @@
  *      After its own rows the caller waits for a check twice the CPU's time at
  *      most, and not at all for the first of a series, which wakes a device
  *      that has rested. One late check is tried again at the next call; two in
- *      a row put the next ones off, longer each time.
+ *      a row put the next ones off, longer each time. If the last quarter is
+ *      still running well after the CPU has done every row, the device alone
+ *      is not tried.
  *   3. The device runs whole calls alone, then with the CPU (each side's share
- *      from the two times). The calls of a trial follow each other, five at
+ *      from the two times, an eighth if the device alone was half as slow
+ *      again). The calls of a trial follow each other, five at
  *      most, and the last one counts: a device left idle starts slowly (an i7's
  *      card: 15.4 ms then 4.7), so does a CPU after it (26, 18, 11, 8, 6 ms).
  *      The trial ends when a call stops being faster, and the device alone when
@@ -46,8 +49,8 @@
  *      it costs one CPU call more at worst, and the CPU's cores do not rest.
  *   4. The fastest way is kept until another beats it clearly. Its time follows
  *      the calls, but one or two slow ones are ignored. When both is the kept
- *      way, every 8th call moves the cut a little and keeps the move only if
- *      the clock says it is faster.
+ *      way, every 8th call moves the cut towards the side that ended first and
+ *      keeps the move only if the clock says it is faster.
  *
  *   5. A device in use is checked again now and then, on the next quarter of
  *      the rows, in a call where the CPU runs every row: once the calls
@@ -812,12 +815,20 @@ static inline void zc_split_verify(const ZcSplit *s, ZcSplitGroup *g, uint64_t f
         part = 3u - g->rechecks++ % 4u; /* again, each quarter in turn */
     }
     uint64_t t0 = zc_split_now(s);
-    uint64_t wait = wake ? 0u : zc_split_mul(cpu_ps / 1000u, 2u);
+    uint64_t allowed = wake ? 0u : zc_split_mul(cpu_ps / 1000u, 2u);
+    uint64_t wait = allowed;
     uint64_t lo = zc_split_mark(s, n, 16u * part), hi = zc_split_mark(s, n, 16u * part + 16u);
     int result = zc_split_compare(s, g, first + lo, hi - lo, first, n, &wait);
     if (result == 1) {
         g->checked |= (uint16_t)(0xFu << (4u * part));
         g->late = 0u;
+        /* The last quarter still running well after the CPU had done every row:
+         * alone, the device cannot win. It is not tried so, and counts as the
+         * raced trial would have read it, twice the CPU's time. */
+        if (g->checked == 0xFFFFu && allowed - wait > cpu_ps / 8000u && g->way_row_ps[ZC_SPLIT_DEVICE] == 0u) {
+            g->way_row_ps[ZC_SPLIT_DEVICE] = zc_split_mul(g->way_row_ps[ZC_SPLIT_CPU], 2u);
+            g->tried |= (uint8_t)(1u << ZC_SPLIT_DEVICE);
+        }
     } else if (result == 0 && !wake) {
         /* One late run says little: a device that has rested can still be slow
          * on the run after the one that woke it (an i7's card on a loop of
@@ -1075,8 +1086,9 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
             uint64_t better = c - zc_split_mul(c / 1000u, margin);
             zc_split_close(s, g, cpu_ps, (d != 0u && d < better) || (b != 0u && b < better));
         } else if (g->lost_ps - g->open_lost > (int64_t)zc_split_mul(asked, 2u) &&
-                   !(s->heavy && (g->tried & (3u << ZC_SPLIT_DEVICE)) == (1u << ZC_SPLIT_DEVICE) &&
-                     zc_split_shares(s, g))) { /* the share of both is still to be tried: it warms a slow device */
+                   /* heavy, and checked: on to the share of both, which warms a slow device */
+                   !(s->heavy && g->checked == 0xFFFFu && (g->tried & (1u << ZC_SPLIT_BOTH)) == 0u &&
+                     (g->way_row_ps[ZC_SPLIT_DEVICE] == 0u || zc_split_shares(s, g)))) {
             zc_split_close(s, g, cpu_ps, false);
         }
     } else if (wants && zc_split_can_pay(s, g, cpu_ps)) {

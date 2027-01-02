@@ -904,6 +904,47 @@ int main(void) {
         free(r.sim);
     }
 
+    /* A bad period on that i7: every send to the card takes far longer for as
+     * long as the run lasts, whether from a late start or a low clock. */
+    {
+        static const uint64_t BAD[5][3] = {/* to start us, percent, card ps a row */
+                                           {6700, 100, 287000}, {3000, 100, 287000}, {0, 700, 287000},
+                                           {0, 400, 287000},    {0, 200, 287000}};
+        for (size_t i = 0u; i < 5u; ++i) {
+            Scenario sc = {"", 1, {16384}, {323000}, {BAD[i][2]}, {0}, {0}, 100000000};
+            uint64_t cpu = model_ps(&sc, 0, 0u);
+            Run r;
+            run_init(&r, &sc);
+            r.split.budget_permille = 0u;
+            r.split.heavy = true;
+            r.sim->job_ps = BAD[i][0] * UINT64_C(1000000);
+            r.sim->cold_percent = BAD[i][1] > 100u ? BAD[i][1] : 0u;
+            r.sim->cold_for_ps = UINT64_C(1000000000000000);
+            uint64_t sum = 0u, at[3] = {0u, 0u, 0u};
+            int first_use = -1;
+            for (int t = 0; t < 1000; ++t) {
+                sum += run_wave(&r);
+                if (first_use < 0 && r.work[0].device_rows != 0u) {
+                    first_use = t + 1;
+                }
+                at[0] = t == 44 ? sum : at[0];
+                at[1] = t == 199 ? sum : at[1];
+                at[2] = t == 999 ? sum : at[2];
+            }
+            printf("bad period, %4llu us to start, %llux slow: of the CPU alone: 45 calls %llu %%, 200 calls %llu %%, 1000 calls "
+                   "%llu %%; device from call %d\n",
+                   (unsigned long long)BAD[i][0], (unsigned long long)(BAD[i][1] / 100u),
+                   (unsigned long long)(at[0] / (cpu / 100u * 45u)), (unsigned long long)(at[1] / (cpu / 100u * 200u)),
+                   (unsigned long long)(at[2] / (cpu / 100u * 1000u)), first_use);
+            /* a card that cannot help costs its trials, and no more */
+            assert(at[0] <= cpu * 45u + cpu * 45u / 13u && at[1] <= cpu * 200u + cpu * 200u / 33u);
+            if (BAD[i][1] == 700u) { /* as traced: too slow alone, of use beside the CPU */
+                assert(first_use > 0 && first_use <= 25 && at[1] < cpu * 190u);
+            }
+            free(r.sim);
+        }
+    }
+
     /* Where asked (long_cpu_ns), a call long enough to pay for the device by
      * itself (here 500 ms on the CPU) takes it in at once. Called once, a loop
      * with a faster device gains; with a slower or a wrong one it loses little.
