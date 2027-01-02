@@ -12,6 +12,10 @@
  * by inode number: often the order they were made in, and so the order the disk holds
  * them, at no cost to find out. What is read and checked does not depend on it.
  *
+ * zc_flow_sum is what the compiler makes of a loop that only adds up: each reader runs
+ * the loop's body on the lines it has just read, and the program's thread does the lines
+ * the slots' edges cut.
+ *
  * shortcut: Linux only (getdents64). Add macOS when something needs it.
  */
 #ifndef __linux__
@@ -50,6 +54,11 @@ typedef struct {
     uint32_t name;
 } File;
 
+#define SUMS 8u                  /* most numbers a rule run by the readers can add up */
+
+/* Adds what it finds in these whole lines to acc. */
+typedef void Rule(const uint8_t *lines, uint32_t n, uint64_t *acc);
+
 typedef struct {
     uint32_t first, files; /* files first..first+files, or one piece of file `first` */
     uint64_t off;
@@ -80,6 +89,14 @@ typedef struct {
     double window_start, waited, best;
     uint32_t losses;
     size_t map;
+    /* zc_flow_sum: the rule the readers run themselves, and what each slot gave */
+    Rule *rule;
+    uint32_t limit; /* a longer line is an error */
+    struct {
+        uint64_t sums[SUMS];
+        uint32_t head, tail; /* the whole lines the rule ran on: bytes head..tail */
+        bool ran, long_line;
+    } part[SLOTS];
 } Flow;
 
 static double seconds(void) {
@@ -151,6 +168,33 @@ static int32_t fill(const Flow *w, const Unit *u, uint8_t *out, uint32_t *got) {
     return 0;
 }
 
+/* Runs the rule on the lines that lie wholly inside bytes `from`..`got` of a slot, after
+ * the end of the first line, which may have begun before. */
+static void run_part(Flow *w, Rule *rule, uint32_t slot, uint32_t from, uint32_t got) {
+    const uint8_t *bytes = w->ring + (size_t)slot * STRIDE;
+    const uint8_t *first = memchr(bytes + from, '\n', got - from);
+    uint32_t head = from, tail = from;
+    memset(w->part[slot].sums, 0, sizeof w->part[slot].sums);
+    w->part[slot].long_line = false;
+    if (first) {
+        head = (uint32_t)(first - bytes) + 1;
+        tail = (uint32_t)((const uint8_t *)memrchr(bytes + from, '\n', got - from) - bytes) + 1;
+        for (uint32_t at = head; tail - at > w->limit;) { /* a line in every `limit` bytes */
+            const uint8_t *end = memrchr(bytes + at, '\n', w->limit);
+            if (!end) {
+                w->part[slot].long_line = true;
+                break;
+            }
+            at = (uint32_t)(end - bytes) + 1;
+        }
+        if (tail > head && !w->part[slot].long_line)
+            rule(bytes + head, tail - head, w->part[slot].sums);
+    }
+    w->part[slot].head = head;
+    w->part[slot].tail = tail;
+    w->part[slot].ran = true;
+}
+
 static void *reader(void *arg) {
     Flow *w = arg;
     pthread_mutex_lock(&w->lock);
@@ -161,9 +205,14 @@ static void *reader(void *arg) {
         if (w->stop || w->error)
             break;
         uint32_t k = w->next++, slot = k % SLOTS, got = 0;
+        Rule *rule = w->rule;
+        w->part[slot].ran = false;
         w->active++;
         pthread_mutex_unlock(&w->lock);
-        int32_t rc = fill(w, &w->units[k], w->ring + (size_t)slot * STRIDE, &got);
+        uint8_t *bytes = w->ring + (size_t)slot * STRIDE;
+        int32_t rc = fill(w, &w->units[k], bytes, &got);
+        if (!rc && rule)
+            run_part(w, rule, slot, 0, got);
         pthread_mutex_lock(&w->lock);
         w->active--;
         if (rc && !w->error)
@@ -331,7 +380,7 @@ void zc_flow_close(Flow *w) {
     if (w->dir >= 0)
         close(w->dir);
     if (w->ring)
-        munmap(w->ring, (size_t)SLOTS * STRIDE + CARRY);
+        munmap(w->ring, (size_t)SLOTS * STRIDE + CARRY + SLOT);
     if (w->files)
         munmap(w->files, w->map);
     if (w->units)
@@ -365,7 +414,7 @@ Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err) {
     }
     w->map = (size_t)MAX_FILES * sizeof(File) + NAMES;
     w->files = reserve(w->map);
-    w->ring = reserve((size_t)SLOTS * STRIDE + CARRY);
+    w->ring = reserve((size_t)SLOTS * STRIDE + CARRY + SLOT);
     if (!w->files || !w->ring) {
         rc = -ENOMEM;
         goto fail;
@@ -399,9 +448,6 @@ Flow *zc_flow_open(const char *path, bool any_order, int32_t *out_err) {
     w->direct = !w->folder && s.st_size > (off_t)(8 * SLOT) && absent(path, (uint64_t)s.st_size);
     w->target = w->folder ? READERS : w->direct ? PIECES : 4;
     w->window_start = seconds();
-    pthread_mutex_lock(&w->lock);
-    staff(w);
-    pthread_mutex_unlock(&w->lock);
     *out_err = 0;
     return w;
 fail:
@@ -413,6 +459,75 @@ fail:
 bool zc_flow_ok(const Flow *w) { return w != NULL; }
 uint32_t zc_flow_requests(const Flow *w) { return w->target; }
 
+/* The rest of the flow through `rule`: `sums` (8 of them) get the totals of what it adds.
+ * Only for a rule whose total does not depend on where the text is cut between two lines,
+ * nor on the order, and that may run on several threads. `room` bounds a line, as the
+ * buffer does for zc_flow_read. 0, or -errno; the error is final. */
+int64_t zc_flow_sum(Flow *w, Rule *rule, uint64_t *sums, uint64_t room) {
+    uint8_t *line = w->carry; /* a line cut by the slots' edges, put back together */
+    uint32_t have = w->carried;
+    pthread_mutex_lock(&w->lock);
+    w->limit = room < CARRY ? (uint32_t)room : CARRY;
+    if (!w->limit || have > w->limit)
+        w->error = w->error ? w->error : -EMSGSIZE;
+    w->rule = rule;
+    /* the readers now do the work too: one file in memory wants one for each core */
+    if (!w->folder) {
+        long cores = w->direct ? READERS : sysconf(_SC_NPROCESSORS_ONLN);
+        w->target = cores < 4 ? 4 : cores > (long)READERS ? READERS : (uint32_t)cores;
+    }
+    staff(w);
+    while (!w->error && w->done < w->nunits) {
+        uint32_t slot = w->done % SLOTS;
+        if (w->full[slot] != w->done + 1) {
+            double from = seconds();
+            while (w->full[slot] != w->done + 1 && !w->error)
+                pthread_cond_wait(&w->ready, &w->lock);
+            w->waited += seconds() - from;
+            continue;
+        }
+        pthread_mutex_unlock(&w->lock);
+        const uint8_t *bytes = w->ring + (size_t)slot * STRIDE;
+        uint32_t got = w->got[slot];
+        if (!w->part[slot].ran || w->pos) /* read before the rule was there, or partly taken */
+            run_part(w, rule, slot, w->pos, got);
+        uint32_t head = w->part[slot].head, tail = w->part[slot].tail;
+        bool long_line = w->part[slot].long_line;
+        if (!long_line && head > w->pos) { /* what was carried ends here */
+            uint32_t n = head - w->pos;
+            long_line = (uint64_t)have + n > w->limit;
+            if (!long_line) {
+                memcpy(line + have, bytes + w->pos, n);
+                rule(line, have + n, sums);
+                have = 0;
+            }
+        }
+        if (!long_line && got > tail) {
+            long_line = (uint64_t)have + (got - tail) > w->limit;
+            if (!long_line) {
+                memcpy(line + have, bytes + tail, got - tail);
+                have += got - tail;
+            }
+        }
+        for (uint32_t i = 0; i < SUMS; i++)
+            sums[i] += w->part[slot].sums[i];
+        pthread_mutex_lock(&w->lock);
+        if (long_line && !w->error)
+            w->error = -EMSGSIZE;
+        w->pos = 0;
+        w->done++;
+        w->window_bytes += got;
+        measure(w);
+        pthread_cond_broadcast(&w->room);
+    }
+    int32_t error = w->error;
+    pthread_mutex_unlock(&w->lock);
+    w->carried = 0;
+    if (!error && have)
+        rule(line, have, sums);
+    return error;
+}
+
 /* The next whole lines, as many as `out` holds: their length, 0 at the end, or -errno.
  * The error is final. */
 int64_t zc_flow_read(Flow *w, uint8_t *out, uint64_t room) {
@@ -422,6 +537,8 @@ int64_t zc_flow_read(Flow *w, uint8_t *out, uint64_t room) {
     memcpy(out, w->carry, n);
     while (n < room) {
         pthread_mutex_lock(&w->lock);
+        if (!w->threads)
+            staff(w);
         if (w->done == w->nunits || w->error) {
             pthread_mutex_unlock(&w->lock);
             break;

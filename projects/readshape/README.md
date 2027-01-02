@@ -95,3 +95,20 @@ file 766 to 709 ms.
 Handing the program the lines where they were read, without the copy into its own
 buffer, was tried and removed: 538 ms against 537. The bytes have to go from the
 core that read them to the core that computes, copied or not.
+
+### The same loop, run by the threads that read
+
+The compiler now takes a `flow_read` loop that only adds up and runs its body in
+the readers (`docs/syntax.md`, warning `W5002` when it cannot). The program does
+not change. A loop counting newlines with a function and one byte value element by
+element, medians of 7 to 9:
+
+| | as written | moved |
+|---|---:|---:|
+| 2 GiB file, from the disk | 1899 ms | 601 ms |
+| 2 GiB file, already in memory | 1874 ms | 531 ms |
+| 32 768 files, 1 GiB | 1282 ms | 587 ms |
+
+The gain is the computation now running on several cores; where the loop computes
+little, reading is the limit and moving it wins little (summing `"v"` over the
+small files, tried in C: 581 against 578 ms).

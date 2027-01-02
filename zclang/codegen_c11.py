@@ -996,6 +996,7 @@ class _C11Codegen:
         self._parallel_defs: List[str] = []
         self._par_loop_defs: List[str] = []
         self._span_rules: Dict[str, List[str]] = {}
+        self._flow_rules: Dict[str, List[str]] = {}
         self._fn_protos: List[str] = []
         self._fn_defs: List[str] = []
 
@@ -1179,6 +1180,8 @@ class _C11Codegen:
         ct = self.tc.call_targets.get(id(e))
         if ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
             return (e.args[0], e.args[2])
+        if ct is not None and ct.kind == "builtin" and ct.name == "flow_sum":
+            return (e.args[0], e.args[2], e.args[3])
         return e.args
 
     def _compute_program_call_flags(self) -> None:
@@ -1217,7 +1220,7 @@ class _C11Codegen:
                     call_graph[fn_name].add(ct.name)
                     if in_par:
                         direct_par_callees.add(ct.name)
-                elif ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
+                elif ct is not None and ct.kind == "builtin" and ct.name in ("span_computed", "flow_sum"):
                     direct_par_callees.add(e.args[1].name)
                     self._span_rule_fns.add(e.args[1].name)
                     call_graph[fn_name].add(e.args[1].name)
@@ -4041,6 +4044,12 @@ class _C11Codegen:
         if self._span_rules:
             lines.append("extern void *zc_span_lazy(uint64_t, void (*)(uint8_t *, uint32_t, uint64_t, const uint8_t *, uint32_t), const uint8_t *, uint32_t);")
             for tramp_lines in self._span_rules.values():
+                lines.extend(tramp_lines)
+            lines.append("")
+
+        if self._flow_rules:
+            lines.append("extern int64_t zc_flow_sum(void *, void (*)(const uint8_t *, uint32_t, uint64_t *), uint64_t *, uint64_t);")
+            for tramp_lines in self._flow_rules.values():
                 lines.extend(tramp_lines)
             lines.append("")
 
@@ -18323,6 +18332,33 @@ class _C11Codegen:
             ]
         return f"zc_span_lazy((uint64_t)({n_val}), {tramp}, {src_tmp}.data, {src_tmp}.len)"
 
+    def _emit_flow_sum(self, expr: CallExpr) -> str:
+        rule = expr.args[1].name
+        tramp = f"zc_flow_rule_{_mangle_ident(rule)}"
+        lines_ty, sums_ty = (p.ty for p in self.tc.fns[rule].params)
+        flow = self._emit_expr(expr.args[0])
+        tmps = []
+        for arg in expr.args[2:]:
+            val = self._emit_expr(arg)
+            tmp = self._fresh_tmp("flow")
+            self._emit_line(f"{self._c_type(self.tc.type_of(arg))} {tmp} = {val};")
+            tmps.append(tmp)
+        if tramp not in self._flow_rules:
+            if rule in self._fns_needing_env:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`flow_sum` rule `{rule}` needs a region; keep its data in the slices it is given",
+                    span=expr.args[1].span,
+                )
+            typed = ", .typed = totals" if self._slice_has_typed_field(sums_ty.elem) else ""
+            self._flow_rules[tramp] = [
+                f"static void {tramp}(const uint8_t *lines, uint32_t n, uint64_t *totals) {{",
+                f"    zc_fn_{_mangle_ident(rule)}(({self._c_type(lines_ty)}){{ .data = lines, .len = n }},",
+                f"        ({self._c_type(sums_ty)}){{ .data = (uint8_t *)totals, .len = 8u{typed} }});",
+                "}",
+            ]
+        return f"zc_flow_sum({flow}, {tramp}, (uint64_t *){tmps[0]}.data, (uint64_t){tmps[1]}.len)"
+
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
         if bname == "swizzle":
             return self._emit_swizzle(expr.args[0], expr.args[1:], self.tc.type_of(expr.args[0]))
@@ -18481,6 +18517,8 @@ class _C11Codegen:
 
         if bname == "span_computed":
             return self._emit_span_computed(expr)
+        if bname == "flow_sum":
+            return self._emit_flow_sum(expr)
         if bname == "volatile_read":
             p_val = self._emit_expr(expr.args[0])
             res_ty = self.tc.type_of(expr)

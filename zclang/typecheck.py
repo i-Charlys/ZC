@@ -8195,6 +8195,8 @@ class TypeChecker:
 
             if name == "span_computed" and name not in self.fns:
                 return self._synth_span_computed(expr)
+            if name == "flow_sum" and name not in self.fns:
+                return self._synth_flow_sum(expr)
 
             if name == "addr_of":
                 if self._raw_depth <= 0:
@@ -11390,6 +11392,36 @@ class TypeChecker:
         self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], want[2]))
         self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="span_computed")
         return self._record_expr(expr, OpaqueTy("Span"))
+
+    def _synth_flow_sum(self, expr: CallExpr) -> Type:
+        """`flow_sum(f, rule, totals, buf)` from std/flow: the readers of `f` run `rule` on
+        the lines they bring and add its totals up. 0, or -errno."""
+        rule = expr.args[1] if len(expr.args) == 4 else None
+        info = self.fns.get(rule.name) if isinstance(rule, IdentExpr) else None
+        want = (SliceTy(PrimTy("u8"), is_mut=False), SliceTy(PrimTy("u64"), is_mut=True))
+        if (
+            info is None
+            or tuple(p.ty for p in info.params) != want
+            or not is_unit_or_void(info.return_type)
+            or not any(a.name == "caps" and not a.args for a in info.ast_node.attrs)
+        ):
+            raise ZcError.single(
+                code="E2001",
+                message="`flow_sum(f, rule, totals, buf)` needs a named `#[caps()] fn rule(lines: const u8[], totals: u64[])`",
+                span=expr.span,
+            )
+        if "zc_flow_open" not in self.extern_fns:
+            raise ZcError.single(code="E2001", message='`flow_sum` needs `import "std/flow"`', span=expr.span)
+        self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], OpaqueTy("Flow")))
+        self._with_extern_arg(False, lambda: self._synth_expr(rule))
+        for arg, elem in ((expr.args[2], PrimTy("u64")), (expr.args[3], PrimTy("u8"))):
+            ty = self._with_extern_arg(False, lambda: self._synth_expr(arg))
+            if not isinstance(ty, SliceTy) or ty.elem != elem:
+                raise ZcError.single(
+                    code="E2001", message="`flow_sum` takes its totals and its buffer as slices", span=arg.span
+                )
+        self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="flow_sum")
+        return self._record_expr(expr, PrimTy("i64"))
 
     def _check_deterministic_fns(self) -> None:
         """Enforce `#[caps(...)]` (`E5302`) and `#[deterministic]` (`E5301`) across all callees.

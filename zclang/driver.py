@@ -2267,8 +2267,27 @@ def compile_source(
         cimport_cc=cimport_cc,
         cimport_defines=defines,
     )
-    prog = monomorphize_program(prog)
-    tc = check_program(prog)
+    from zclang.flow_loops import rewrite_flow_loops
+
+    flow_prog, flow_why, flow_moved = rewrite_flow_loops(prog)
+    flow_notes = [
+        Diagnostic("W5002", "warning", f"this `flow_read` loop stays on one thread: {reason}", span)
+        for span, reason in flow_why
+    ]
+    tc = None
+    if flow_moved:
+        try:
+            moved = monomorphize_program(flow_prog)
+            tc, prog = check_program(moved), moved
+        except ZcError as no:  # a body does something a `#[caps()] fn` may not: keep the loops
+            reason = re.sub(r"`zc_flow_body_\d+`", "a body run by the readers", no.primary.message)
+            flow_notes += [
+                Diagnostic("W5002", "warning", f"this `flow_read` loop stays on one thread: {reason}", span)
+                for span in flow_moved
+            ]
+    if tc is None:
+        prog = monomorphize_program(prog)
+        tc = check_program(prog)
     qr = analyze_qtt_regions(prog, tc)
     fusion_rep: Optional[LoopFusionReport] = (
         None
@@ -2303,7 +2322,7 @@ def compile_source(
         )
 
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
+        flow_notes + list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     analysis_dict: Optional[Dict[str, Any]] = None
     if dump_analysis:
