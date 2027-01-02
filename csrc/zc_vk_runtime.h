@@ -250,10 +250,13 @@ static inline void zc_vk_copy_part(int64_t lo, int64_t hi, uint32_t worker, void
 }
 
 /* Copies are shared between the cores: reading device memory can be very slow
- * per core (about 250 MB/s on an Apple M1). Small ones stay on this thread. */
+ * per core (about 250 MB/s on an Apple M1). Small ones stay on this thread. A
+ * thread takes 64 KB at least: with 256, the copy back of a small trial ran on
+ * 2 cores of 8 and looked several times dearer per row than a whole one. */
+#define ZC_VK_COPY_GRAIN INT64_C(65536)
 static inline void zc_vk_copy(void *dst, const void *src, uint64_t bytes) {
     ZcVkCopy c = {(uint8_t *)dst, (const uint8_t *)src};
-    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_copy_part, &c);
+    zc_par_for_range(0, (int64_t)bytes, ZC_VK_COPY_GRAIN, zc_vk_threads(), zc_vk_copy_part, &c);
 }
 
 typedef struct {
@@ -278,7 +281,7 @@ static inline void zc_vk_compare_part(int64_t lo, int64_t hi, uint32_t worker, v
 /* 1 when the device's bytes are the host's. Nothing is written. */
 static inline int zc_vk_same(const void *device, const void *host, uint64_t bytes) {
     ZcVkCompare c = {(const uint8_t *)device, (const uint8_t *)host, 0u};
-    zc_par_for_range(0, (int64_t)bytes, INT64_C(262144), zc_vk_threads(), zc_vk_compare_part, &c);
+    zc_par_for_range(0, (int64_t)bytes, ZC_VK_COPY_GRAIN, zc_vk_threads(), zc_vk_compare_part, &c);
     return c.differs == 0u;
 }
 
@@ -2052,9 +2055,15 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
     zc_split_wave(&split, &work, 1);
     work.group->cpu_ctx = NULL; /* `l` does not outlive this call */
     if (zc_vk_trace()) {
-        fprintf(stderr, "zc-vk: auto split: %lld rows, %llu to the device after measuring, %llu us\n",
+        const ZcSplitGroup *g = work.group;
+        fprintf(stderr, "zc-vk: auto split: %lld rows, %llu to the device after measuring, %llu us",
                 (long long)(hi - first), (unsigned long long)work.device_rows,
                 (unsigned long long)((zc_vk_now() - t0) / 1000u));
+        /* what it has learned, in picoseconds: why the device is or is not used */
+        fprintf(stderr, " (cpu %llu/row, device go %llu back %llu/row, launch %llu, %s, step %u)\n",
+                (unsigned long long)g->cpu_row_ps, (unsigned long long)g->go_row_ps,
+                (unsigned long long)g->back_row_ps, (unsigned long long)g->launch_ps,
+                g->known != 0u ? "measured" : "measuring", (unsigned)g->step);
     }
     pthread_mutex_unlock(&lock);
 }

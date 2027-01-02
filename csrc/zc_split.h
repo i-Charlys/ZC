@@ -21,7 +21,7 @@
  * few of them beside it, into a buffer that is compared and thrown away. When
  * the copy back is cheap, the next calls let it redo the whole call that way, so
  * the verdict rests on a measured time and not on two small ones. For such a
- * whole-call trial the caller waits, until a quarter more than the CPU's own
+ * whole-call trial the caller waits, until half as much again as the CPU's own
  * time has passed: a device about as fast as the CPU, which helps a lot when
  * both run, is otherwise lost to a race. No call waits longer, and none waits
  * for a small trial: one still unfinished is given up, and measuring goes on at
@@ -380,7 +380,7 @@ static inline void zc_split_measure_beside(const ZcSplit *s, ZcSplitWork *w) {
         cpu_ps = zc_split_add(cpu_ps, zc_split_ps(t0, zc_split_now(s)));
         pos += count;
         if (ticket != 0u && pos >= w->hi && end - start > n / 2u) {
-            uint64_t limit = zc_split_add(sent_ns, cpu_ps / 800u); /* 1.25 times the CPU, in ns */
+            uint64_t limit = zc_split_add(sent_ns, cpu_ps / 667u); /* 1.5 times the CPU, in ns */
             while (!s->device->done(s->device->ctx, ticket) && zc_split_now(s) < limit) {
             }
         }
@@ -407,9 +407,11 @@ static inline void zc_split_measure_beside(const ZcSplit *s, ZcSplitWork *w) {
             g->sample_rows = a;
             g->sample_go_ps = go;
             g->sample_back_ps = back;
-            if (back / a > zc_split_mul(cpu_ps / (pos - w->lo), 2u)) {
-                /* The copy back alone is twice the CPU: spare the larger runs,
-                 * whose copies would be paid on this thread. */
+            if (back / a > zc_split_mul(cpu_ps / (pos - w->lo), 4u)) {
+                /* The copy back alone is four times the CPU: spare the larger
+                 * runs, whose copies would be paid on this thread. A run this
+                 * small is copied by few cores, on an M1 at several times the
+                 * cost per row of a whole one, so a smaller excess says little. */
                 zc_split_forget(g);
                 g->go_row_ps = go / a != 0u ? go / a : 1u;
                 g->launch_ps = 0u;
