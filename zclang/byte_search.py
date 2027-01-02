@@ -1,4 +1,6 @@
-"""A counted loop that looks for a byte string in a slice:
+"""Two counted loops over slices that one library call does faster.
+
+A search for a byte string:
 
     for _k in a..b {
         if s[p] == C0 && s[p + 1] == C1 ... { break }
@@ -7,7 +9,9 @@
 
 When the whole search fits inside `s`, which one test before the loop shows,
 no index can be out of bounds and `p` cannot overflow, so the code generator
-calls `memchr`. Otherwise the loop runs as written and stops where it did."""
+calls `memchr`. Otherwise the loop runs as written and stops where it did.
+
+A comparison of two spans is described at `SpanCompare`."""
 
 from __future__ import annotations
 
@@ -20,6 +24,7 @@ from zclang.ast import (
     BreakStmt,
     Expr,
     ExprStmt,
+    FieldExpr,
     ForStmt,
     IdentExpr,
     IfExpr,
@@ -107,3 +112,58 @@ def match_byte_search(stmt: ForStmt) -> Optional[ByteSearch]:
     if name is None or len({name, pos, stmt.var}) != 3:
         return None
     return ByteSearch(name, pos, tuple(pattern))
+
+
+@dataclass(frozen=True)
+class SpanCompare:
+    """`for i in a..b { if x[i + j] != y[i + k] { .. } }`: nothing happens as long as
+    the two spans are equal, which one `memcmp` shows. `offsets` are `j` and `k`."""
+
+    names: Tuple[str, str]
+    offsets: Tuple[Optional[Expr], Optional[Expr]]
+
+
+def _pure_bound(e: Expr) -> bool:
+    """Read again by the fallback loop: no calls, nothing to trap."""
+    if isinstance(e, FieldExpr):
+        return e.field == "len" and isinstance(e.target, IdentExpr)
+    return isinstance(e, (LitExpr, IdentExpr))
+
+
+def match_span_compare(stmt: ForStmt) -> Optional[SpanCompare]:
+    if stmt.inclusive or stmt.attrs or stmt.invariants or stmt.decreases is not None:
+        return None
+    if not (_pure_bound(stmt.start) and _pure_bound(stmt.end)):
+        return None
+    body = stmt.body
+    if body.tail_expr is None and len(body.stmts) == 1 and isinstance(body.stmts[0], ExprStmt):
+        branch: Optional[Expr] = body.stmts[0].expr
+    else:
+        branch = None if body.stmts else body.tail_expr
+    if not isinstance(branch, IfExpr) or branch.else_branch is not None or branch.cond_inits:
+        return None
+    cond = branch.cond
+    if not (isinstance(cond, BinExpr) and cond.op == "!="):
+        return None
+    names = []
+    offsets = []
+    for side in (cond.left, cond.right):
+        if not (isinstance(side, IndexExpr) and isinstance(side.target, IdentExpr)):
+            return None
+        index = side.index
+        offset: Optional[Expr] = None
+        if isinstance(index, BinExpr) and index.op == "+":
+            left, right = index.left, index.right
+            if isinstance(left, IdentExpr) and left.name == stmt.var:
+                index, offset = left, right
+            else:
+                index, offset = right, left
+            if not isinstance(offset, (LitExpr, IdentExpr)):
+                return None
+            if isinstance(offset, IdentExpr) and offset.name == stmt.var:
+                return None
+        if not (isinstance(index, IdentExpr) and index.name == stmt.var) or side.target.name == stmt.var:
+            return None
+        names.append(side.target.name)
+        offsets.append(offset)
+    return SpanCompare((names[0], names[1]), (offsets[0], offsets[1]))

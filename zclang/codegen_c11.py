@@ -11,7 +11,7 @@ from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Seq
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
-from zclang.byte_search import match_byte_search
+from zclang.byte_search import match_byte_search, match_span_compare
 from zclang.contract_verifier import _extract_lvalue_base_names, _walk_nodes, proofs_without_unchecked_clauses
 from zclang.ast import (
     ArrayFillExpr,
@@ -6954,7 +6954,7 @@ class _C11Codegen:
             return
 
         if isinstance(stmt, ForStmt):
-            if not self._try_emit_byte_search(stmt):
+            if not (self._try_emit_byte_search(stmt) or self._try_emit_span_compare(stmt)):
                 self._emit_for_stmt(stmt)
             return
 
@@ -12685,6 +12685,36 @@ class _C11Codegen:
         self._emit_line(f"{pos.c_name} += {found};")
         self._indent -= 1
         self._emit_line("} else {")
+        self._indent += 1
+        self._emit_for_stmt(stmt)
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
+    def _try_emit_span_compare(self, stmt: ForStmt) -> bool:
+        """Equal spans are told by one `memcmp`; the loop as written only runs
+        when they differ or leave their slices (see `zclang.byte_search`)."""
+        cmp = match_span_compare(stmt)
+        if cmp is None or self.tc.type_of(stmt.start) != I64_TY:
+            return False
+        vbs = [self._lookup_var(name) for name in cmp.names]
+        if not all(vb is not None and isinstance(vb.ty, SliceTy) for vb in vbs):
+            return False
+        a, b = vbs
+        info = parse_int_prim_name(a.ty.elem.name) if isinstance(a.ty.elem, PrimTy) else None
+        if info is None or info[1] not in (8, 16, 32, 64) or b.ty.elem != a.ty.elem:
+            return False
+        if any(off is not None and self.tc.type_of(off) != I64_TY for off in cmp.offsets):
+            return False
+        spans = []
+        for vb, off in zip(vbs, cmp.offsets):
+            name = f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
+            shift = "INT64_C(0)" if off is None else self._emit_expr(off)
+            spans.append(f"{name}.data, (uint64_t){name}.len, {shift}")
+        start, end = self._emit_expr(stmt.start), self._emit_expr(stmt.end)
+        self._emit_line(
+            f"if (!zc_rt_spans_equal({spans[0]}, {spans[1]}, {start}, {end}, {info[1] // 8}u)) {{"
+        )
         self._indent += 1
         self._emit_for_stmt(stmt)
         self._indent -= 1

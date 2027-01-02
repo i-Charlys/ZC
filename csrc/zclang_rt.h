@@ -1692,6 +1692,22 @@ static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p
     return (int64_t)k;
 }
 
+/* Whether `for i in start..end { if a[i + ka] != b[i + kb] .. }` would find
+ * nothing: both spans inside their slices and holding the same bytes. */
+static inline bool zc_rt_spans_equal(const void *a, uint64_t alen, int64_t ka, const void *b, uint64_t blen,
+                                     int64_t kb, int64_t start, int64_t end, size_t size) {
+    if (start >= end)
+        return true;
+    int64_t alo, ahi, blo, bhi;
+    if (__builtin_add_overflow(start, ka, &alo) || __builtin_add_overflow(end, ka, &ahi) ||
+        __builtin_add_overflow(start, kb, &blo) || __builtin_add_overflow(end, kb, &bhi))
+        return false;
+    if (alo < 0 || (uint64_t)ahi > alen || blo < 0 || (uint64_t)bhi > blen)
+        return false;
+    return memcmp((const char *)a + (size_t)alo * size, (const char *)b + (size_t)blo * size,
+                  (size_t)(end - start) * size) == 0;
+}
+
 static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 
 /* A recursion that follows indices stored in a slice nests at most once per element:
