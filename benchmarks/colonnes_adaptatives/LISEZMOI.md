@@ -90,9 +90,9 @@ verrou a chaque fois). D'ou le parcours par paquets fait par le compilateur.
 ## Choix automatique pour les tables
 Une colonne `i64` passe en blocs quand la table n'est que remplie (`spawn`), comptee et
 parcourue par `for`, sans vue, invariant, `par`, `#[task]`, `zc_reload` ni
-`run_until_idle`, avec au moins 65536 lignes, qu'aucune boucle dessus ne se calculerait
-une fois par situation, et que **toutes** les boucles qui la lisent ou l'ecrivent vont plus
-vite en blocs. Sinon elle reste en `i64`. `--dump-columns` dit pourquoi,
+`run_until_idle`, avec au moins 65536 lignes, et que **toutes** les boucles qui la lisent
+ou l'ecrivent vont plus vite en blocs (dans une phase aussi : une telle boucle ne se calcule
+pas par situation). Sinon elle reste en `i64`. `--dump-columns` dit pourquoi,
 `--no-block-columns` coupe tout.
 
 Vont plus vite (`zclang/block_loops.py`), la fenetre du bloc repondant sans lire les lignes :
@@ -122,6 +122,9 @@ dans un bloc (8 a 30 % ; les pages d'un bloc de 8 octets ne se suivent pas en me
 `tests/test_block_loops.py` tire des programmes au hasard, avec des sommes posees pile a
 la limite de `i64` et un cran apres, et compare a un modele Python et a
 `--no-block-columns` (meme sortie, meme message d'arret).
+
+Dans une phase, reglages par defaut : 1 M lignes, 2000 tours de `e.age += 1; e.hp += 2`,
+3 ms en blocs contre 1505 ms en tableaux simples.
 
 Une colonne ne demande les grandes pages qu'apres 2 Mi lignes : 8 colonnes de capacite
 100 M avec 1000 lignes chacune prennent 0,4 Mo au lieu de 16.

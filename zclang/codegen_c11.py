@@ -23185,7 +23185,8 @@ class _C11Codegen:
         self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any
     ) -> Tuple[Optional[Any], bool, bool]:
         """`(plan, cache, lazy)`: how a `for e in Table.State` loop may avoid per-row work."""
-        if self._situations is None:
+        # A loop over a block column runs by blocks: it is not planned twice.
+        if self._situations is None or self._block_cols_used(stmt, fe):
             return None, False, False
         plan, why = self._situations.plan(stmt, lambda n: self._lookup_var(n) is not None)
         cache = lazy = False

@@ -692,8 +692,9 @@ widens by itself. Nothing changes in the program, only its memory and speed.
 
 * It happens for a table of at least 65536 rows that is only spawned into, counted and
   walked by `for`: no handle is consumed, no `diff`, `snapshot` or `fork`, no view,
-  invariant, `par`, `#[task]`, `zc_reload` or `run_until_idle`, and no loop over it that
-  would run once per distinct situation. In any doubt the column stays a plain array.
+  invariant, `par`, `#[task]`, `zc_reload` or `run_until_idle`. It applies in phases too:
+  a loop over a block column runs by blocks, not per distinct situation. In any doubt the
+  column stays a plain array.
 * Blocks are chosen only if every loop over the table that reads or writes the column is
   one they run faster: sums whose terms read one column (`s += e.x`, `s -= e.x * 3`,
   `if e.k > 0 { s += e.x }`) and `e.x += k` or `e.x -= k` for a constant or a local.

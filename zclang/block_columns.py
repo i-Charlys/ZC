@@ -9,7 +9,8 @@ every use ZC can see and knows how to compile:
     `delete`, `move`, `diff`, `snapshot`, `fork`, which all copy raw bytes);
   * no view reads it, no invariant is declared on it, nothing reloads or suspends
     the tables, and no `par` construct can reach a table loop;
-  * no loop over it would be run once per distinct situation instead;
+  * no other loop over its table would be run once per distinct situation (a loop
+    over a block column never is: it runs by blocks);
   * it holds at least `MIN_ROWS` rows (below that a block saves nothing);
   * every loop that reads or writes it is one blocks run faster (`block_loops`):
     sums of one column at a time, and `e.x += k`. A body that walks the rows was
@@ -132,7 +133,8 @@ def choose(
     """One verdict per `i64` column of the program.
 
     `situation_of(loop)` is the cost of a row if the loop can run per distinct
-    situation, else None; pass None when situations are off.
+    situation, else None; pass None when situations are off. The code generator
+    plans no situation for a loop that touches a block column.
     """
     tables = {t.name: t for t in prog.items if isinstance(t, TableDef)}
     if not tables:
@@ -173,15 +175,6 @@ def choose(
                 if isinstance(ref, TableRef) and ref.table in tables:
                     refuse(ref.table, f"view `{node.name}` reads it")
 
-    if situation_of is not None:
-        for item in prog.items:
-            for node in _walk(item):
-                if isinstance(node, ForEachStmt):
-                    name = _loop_table(node, tables)
-                    cost = situation_of(node) if name is not None else None
-                    if cost is not None and (isinstance(item, PhaseDef) or cost >= situation_cost):
-                        refuse(name, f"a loop runs once per distinct situation instead{_line(node)}")
-
     out: List[ColumnChoice] = []
     for name, tdef in tables.items():
         tinfo = tc.tables[name]
@@ -204,7 +197,40 @@ def choose(
                 if not why and (decl is None or decl.attrs or decl.invariants):
                     why = "the column carries attributes or invariants"
                 out.append(ColumnChoice(name, state.name, col.name, not why, why))
-    return _only_where_faster(prog, tc, tables, out)
+    out = _only_where_faster(prog, tc, tables, out)
+    if situation_of is None:
+        return out
+    return _without_situations(prog, tables, out, situation_of, situation_cost)
+
+
+def _touched(loop: ForEachStmt) -> Set[str]:
+    return {n.field for n in _walk(loop.body) if isinstance(n, FieldExpr) and _on(n.target, (loop.var,))}
+
+
+def _without_situations(
+    prog: Program,
+    tables: Any,
+    choices: List[ColumnChoice],
+    situation_of: Callable[[ForEachStmt], Optional[int]],
+    situation_cost: int,
+) -> List[ColumnChoice]:
+    """A loop over a block column runs by blocks, not per distinct situation: it
+    is one blocks run faster. Any other loop that would go by situations keeps
+    its whole table plain, since block writes bypass what situations watch."""
+    blocks: Dict[str, Set[str]] = {}
+    for c in choices:
+        if c.blocks:
+            blocks.setdefault(c.table, set()).add(c.column)
+    back: Dict[str, str] = {}
+    for item in prog.items:
+        for node in _walk(item):
+            name = _loop_table(node, tables) if isinstance(node, ForEachStmt) else None
+            if name not in blocks or _touched(node) & blocks[name]:
+                continue
+            cost = situation_of(node)
+            if cost is not None and (isinstance(item, PhaseDef) or cost >= situation_cost):
+                back.setdefault(name, f"a loop runs once per distinct situation instead{_line(node)}")
+    return [replace(c, blocks=False, why=back[c.table]) if c.blocks and c.table in back else c for c in choices]
 
 
 def _only_where_faster(prog: Program, tc: Any, tables: Any, choices: List[ColumnChoice]) -> List[ColumnChoice]:
@@ -223,7 +249,7 @@ def _only_where_faster(prog: Program, tc: Any, tables: Any, choices: List[Column
             fe = tc.for_each_info.get(id(loop))
             if fe is None:
                 continue
-            touched = {n.field for n in _walk(loop.body) if isinstance(n, FieldExpr) and _on(n.target, (loop.var,))}
+            touched = _touched(loop)
             inside = {c for c in touched if (fe.table_name, fe.state_name, c) in blocks}
             if not inside:
                 continue

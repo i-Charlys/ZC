@@ -83,6 +83,14 @@ HEAD = "table T [cap 70000] { x: i64 }\nfn main() -> i64 {\n    h := T.spawn(1)\
 
 # name -> (program, part of the reason)
 REFUSED = {
+    # the second loop goes by situations, which block writes would not tell
+    "situations elsewhere": (
+        "table T [cap 70000] { x: i64, k: u32 }\n"
+        "phase Add reads(T.x) writes(T.x) { for e in T { e.x += 1 } }\n"
+        "phase Wrap reads(T.k, T.x) writes(T.k) { for e in T { e.k = e.k *% 5u32 } }\n"
+        "fn main() -> i64 {\n    _ := T.spawn(1, 2u32)\n    run_phases(Add, Wrap)\n    0\n}\n",
+        "distinct situation",
+    ),
     # blocks would walk these rows, more slowly than a plain array
     "written row by row": (HEAD + "    for e in T { if e.x > 5 { e.x = 5 } }\n    0\n}\n", "goes through its rows"),
     "read row by row": (
@@ -125,11 +133,9 @@ def main() -> int:
     failed = []
     with tempfile.TemporaryDirectory(prefix="zc_blocks_") as td:
         d = Path(td)
-        # A phase loop that can run once per situation keeps that, unless situations are off.
-        if "once per distinct situation" not in zc(PHASES, d, "--dump-columns").stdout:
-            failed.append("phases: situations should keep these columns plain")
         for name, program, extra in (
-            ("loops", LOOPS, ()), ("phases", PHASES, ("--no-situations",)), ("trap", TRAP, ()),
+            ("loops", LOOPS, ()), ("phases", PHASES, ()), ("phases, no situations", PHASES, ("--no-situations",)),
+            ("trap", TRAP, ()),
         ):
             chosen = zc(program, d, "--dump-columns", *extra).stdout
             if ": blocks" not in chosen:
