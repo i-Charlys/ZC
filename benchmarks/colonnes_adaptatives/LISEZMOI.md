@@ -117,8 +117,9 @@ Moyennes : 0..10^6. Grandes : 0..2^38.
 | somme filtree par une autre colonne | 0,62 | 0,27 | 0,30 | 0,69 |
 | `e.x += 1` | 0,35 | 0,00 | 0,00 | 0,36 |
 
-Le seul cas encore plus lent : la somme filtree sur des valeurs etalees au-dela de 2^32
-dans un bloc (8 a 30 % ; les pages d'un bloc de 8 octets ne se suivent pas en memoire).
+Le seul cas encore plus lent qu'un tableau simple : la somme filtree sur des valeurs
+etalees au-dela de 2^32 dans un bloc (environ 25 % ; les pages d'un bloc de 8 octets ne se
+suivent pas en memoire).
 
 `tests/test_block_loops.py` tire des programmes au hasard, avec des sommes posees pile a
 la limite de `i64` et un cran apres, et compare a un modele Python et a
@@ -136,6 +137,12 @@ les lectures ; `e.x += 1` en tableau simple coute 0,29 en `i32` (teste) et 0,14 
 | `e.x += 1` | 0,004 | 0,006 | 0,005 | 0,29 |
 | `e.x = e.x +% 1500000000` | 0,15 | 0,13 | 0,14 | 0,14 |
 
+Dans une phase, reglages par defaut : 1 M lignes, 2000 tours de `e.age += 1; e.hp += 2`,
+3 ms en blocs contre 1505 ms en tableaux simples.
+
+Une colonne ne demande les grandes pages qu'apres 2 Mi lignes : 8 colonnes de capacite
+100 M avec 1000 lignes chacune prennent 0,4 Mo au lieu de 16.
+
 ## Face au C simple
 
 Memes boucles, 2^20 lignes, valeurs 0..199, ms par passe (gcc 13.3 et clang 18 en `-O3`,
@@ -144,21 +151,69 @@ test de depassement, sauf la ligne « verifie » ; ZC les verifie toujours.
 
 | boucle | C `int64_t` gcc / clang | C `uint8_t` gcc / clang | ZC blocs | ZC tableau |
 |---|---|---|---|---|
-| `s += x` | 0,29 / 0,29 | 0,14 / 0,14 | 0,03 | 0,45 |
-| compter `x > 100` | 0,36 / 0,46 | 0,15 / 0,39 | 0,06 | 0,52 |
-| somme filtree par une autre colonne | 0,75 / 0,57 | 0,70 / 0,32 | 0,27 | 1,47 |
+| `s += x` | 0,29 / 0,29 | 0,14 / 0,14 | 0,03 | 0,31 |
+| compter `x > 100` | 0,36 / 0,46 | 0,15 / 0,39 | 0,05 | 0,38 |
+| somme filtree par une autre colonne | 0,75 / 0,57 | 0,70 / 0,32 | 0,26 | 0,63 |
 | la meme, verifiee | 0,93 / 0,58 | | | |
 | `x += 1` | 0,29 / 0,29 | 0,017 / 0,017 | 0,004 | 0,34 |
 
 Les blocs passent sous le C 8 bits ecrit sans intrinseques : leur somme d'octets emploie
 `psadbw`, et leur `+=` ne change qu'une base (le C 8 bits enroule a 255, ZC non). Les
-tableaux simples de ZC restent derriere le C, surtout sur la somme filtree.
+sommes sur tableaux simples sont au niveau du C 64 bits (section suivante).
 
-Dans une phase, reglages par defaut : 1 M lignes, 2000 tours de `e.age += 1; e.hp += 2`,
-3 ms en blocs contre 1505 ms en tableaux simples.
+## Sommes sur tableaux ordinaires
 
-Une colonne ne demande les grandes pages qu'apres 2 Mi lignes : 8 colonnes de capacite
-100 M avec 1000 lignes chacune prennent 0,4 Mo au lieu de 16.
+Une boucle de table faite de sommes (`s += e.x`, `s -= e.x * 3`, `if e.v > 127 { s += e.x }`,
+`if e.x > 100 { s += 1 }`, un accumulateur par somme) teste le depassement une fois pour
+1024 lignes au lieu d'une fois par ligne, et le compilateur C la vectorise. Pour une colonne
+`i64` lue seule, le test est un `|valeur| < 2^52` fait d'un ajout et d'un OU. Un paquet qui
+echoue reprend ligne par ligne et s'arrete a la meme ligne. Avant, la somme filtree coutait
+1,47 ms.
+
+`python3 sommes_tables.py --no-block-columns` (2^20 lignes, ms par passe, gcc 13.3 et clang
+18 en `-O3`). Petites valeurs : 0..127. Grandes : 0..2^38 (`i64`), 0..2*10^9 (32 bits). Le
+filtre garde la moitie des lignes, au hasard. « verifie » : le C teste aussi le depassement.
+
+| boucle | ZC | gcc | gcc verifie | clang | clang verifie |
+|---|---|---|---|---|---|
+| `i64` somme, petites | 0,31 | 0,27 | 0,36 | 0,28 | 0,34 |
+| `i64` comptage, petites | 0,37 | 0,36 | 0,47 | 0,46 | 0,48 |
+| `i64` filtree, petites | 0,62 | 0,82 | 0,77 | 0,58 | 0,58 |
+| `i64` somme, grandes | 0,33 | 0,29 | 0,34 | 0,29 | 0,34 |
+| `i64` comptage, grandes | 0,44 | 0,37 | 0,45 | 0,44 | 0,47 |
+| `i64` filtree, grandes | 0,62 | 0,82 | 0,78 | 0,58 | 0,57 |
+| `i32` somme | 0,16 | 0,16 | 0,30 | 0,17 | 0,29 |
+| `i32` comptage | 0,17 | 0,16 | 0,54 | 0,21 | 0,50 |
+| `i32` filtree | 0,33 | 0,82 | 0,83 | 0,42 | 0,40 |
+| `u32` somme | 0,15 | 0,15 | 0,29 | 0,14 | 0,29 |
+| `u32` comptage | 0,19 | 0,19 | 0,65 | 0,25 | 0,50 |
+| `u32` filtree | 0,36 | 0,82 | 0,84 | 0,43 | 0,60 |
+
+## Ecritures sur tableaux ordinaires
+
+Le `+ - *` verifie des `i32` passe par le drapeau de debordement du processeur (avant :
+elargissement en 64 bits et deux comparaisons). Et une boucle faite de `e.x += t` ou
+`e.x -= t` sur des colonnes `i32`, `t` etant une constante, un local ou une colonne que la
+boucle n'ecrit pas, avec ou sans `if colonne op valeur`, ecrit 1024 lignes d'un coup en
+notant tout debordement ; s'il y en a un, elle remet le paquet comme avant et le refait
+ligne par ligne, qui s'arrete a la meme ligne avec le meme message.
+
+`python3 ecritures_tables.py all --no-block-columns` (2^20 lignes, ms par passe, memes
+compilateurs).
+
+| boucle `i32` | ZC avant | ZC | gcc | gcc verifie | clang | clang verifie |
+|---|---|---|---|---|---|---|
+| `x += k` | 0,44 | 0,18 | 0,15 | 0,31 | 0,14 | 0,29 |
+| `if v > 127 { x += a }` | 0,83 | 0,44 | 0,82 | 0,80 | 0,47 | 0,60 |
+| `if a > 7 { x -= 1 }` | 0,55 | 0,30 | 0,43 | 0,47 | 0,41 | 0,50 |
+| `x *= k` | 0,39 | 0,30 | 0,17 | 0,31 | 0,17 | 0,30 |
+| `x = a * b + c` | 0,72 | 0,60 | 0,58 | 0,66 | 0,58 | 0,66 |
+| `x += b * c` | 0,65 | 0,55 | 0,43 | 0,60 | 0,43 | 0,63 |
+
+En `i64`, les six boucles sont deja au niveau du C verifie, le plus souvent aussi du C sans
+test (la memoire limite) : rien a gagner par paquet. `x *= k`, `a * b + c` et `x += b * c`
+restent une par une : un test par paquet avant d'ecrire, essaye en C, y gagnait 20 % au mieux
+et seulement pour des valeurs sous 2^15.
 
 ## Deja vu ailleurs
 ZC avait deja `ZcFor64Array` (`zc_ultra_mem.h`) : base + ecarts en bits par blocs de 64,

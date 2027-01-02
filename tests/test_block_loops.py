@@ -1,5 +1,8 @@
 #!/usr/bin/env python3
-"""Table loops that settle a whole chunk from its block's window (`zclang/block_loops.py`).
+"""Table loops that settle a whole chunk at once (`zclang/block_loops.py`).
+
+Block columns settle it from the block's window; plain columns add its rows up
+behind one overflow test.
 
 Random programs, with values near the limits of `i64`, `i32` and `u32`, must print what a Python model
 of the loop-as-written prints, and stop where it stops. The same program built with
@@ -561,6 +564,199 @@ def check_narrow_edges(tmp_path: Path) -> int:
     return done
 
 
+# Plain columns add a chunk of rows behind one test; under 2**52 they do not
+# even measure the values. Rows around that bound, totals around the limits.
+HALF = 1 << 52
+PERIOD = 997
+NEAR_HALF = [HALF - 1, HALF, HALF + 1, -HALF + 1, -HALF, -HALF - 1, 2 * HALF, -2 * HALF, 3, 0]
+POOLS = [NEAR_HALF, [HALF - 1], [-HALF], [HALF, 5], [7, -9], [1 << 62, -(1 << 62), 1]]
+ROW_SUMS = [
+    ("{s} += e.x", lambda s, x, v: s + x),
+    ("{s} -= e.x", lambda s, x, v: s - x),
+    ("if e.v > 0 {{ {s} += e.x }}", lambda s, x, v: s + x if v > 0 else s),
+    ("if e.x >= 0 {{ {s} -= e.x }}", lambda s, x, v: s - x if x >= 0 else s),
+    ("{s} += e.x * 3", lambda s, x, v: s + checked(x * 3)),
+    ("if e.v != 2 {{ {s} += 5 }}", lambda s, x, v: s + 5 if v != 2 else s),
+]
+
+
+def total(step, table, start: int) -> int:
+    """The checked sum of the loop as written; raises `Trap` where it stops."""
+    for x, v in table:
+        start = checked(step(start, x, v))
+    return start
+
+
+def row_sum_program(rng: random.Random, every: int = 0):
+    """`(source, what it prints, does it trap)` for one table and a few sums.
+
+    With `every`, 3000 rows of that one value, summed from zero past a limit.
+    """
+    rows = 3000 if every else rng.choice([1, 1023, 1024, 1025, 3000, 5000])
+    pool = [every] if every else rng.choice(POOLS)
+    seen = [(rng.choice(pool), rng.randrange(-3, 4)) for _ in range(min(rows, PERIOD))]
+    if not every and rng.random() < 0.5:  # mostly small values, a few large ones
+        seen = [(x if rng.random() < 0.01 else rng.randrange(-9, 10), v) for x, v in seen]
+    table = [seen[i % len(seen)] for i in range(rows)]
+    body, expected, trapped = [], [], False
+    if every:
+        body = ["    s := 0", "    for e in U.A { s += e.x }", '    print_i64("s", s)']
+        trapped = True
+    for index in range(0 if every else 8):
+        text, step = rng.choice(ROW_SUMS)
+        start = rng.choice([0, HI - (1 << 62), LO + (1 << 62), HI // 2, HI - 5000, LO + 5000])
+        # where the running total goes from zero, to end on a limit or one past it
+        s = low = high = 0
+        try:
+            for x, v in table:
+                s = step(s, x, v)
+                low, high = min(low, s), max(high, s)
+            if rng.random() < 0.6:
+                past = int(rng.random() < 0.1)
+                edge = HI - high + past if high >= -low else LO - low - past
+                start = edge if LO <= edge <= HI else start
+            value = total(step, table, start)
+        except Trap:
+            if rng.random() > 0.15 and index < 7:
+                continue
+            value = None
+        body += [f"    s{index} := {start}", f"    for e in U.A {{ {text.format(s=f's{index}')} }}",
+                 f'    print_i64("s{index}", s{index})']
+        if value is None:
+            trapped = True
+            break
+        expected.append(f"s{index}: {value}")
+    source = f"""import "std/io"
+
+table U [cap 70000] {{ state A {{ x: i64, v: i64 }} }}
+
+fn main() -> i64 {{
+    xs := [{", ".join(str(x) for x, _ in seen)}]
+    vs := [{", ".join(str(v) for _, v in seen)}]
+    for i in 0..{rows} {{ _ := U.spawn_A(xs[i % {len(seen)}], vs[i % {len(seen)}]) }}
+""" + "\n".join(body) + "\n    0\n}\n"
+    return source, expected, trapped
+
+
+def check_row_sums(tmp_path: Path, count: int = 24) -> int:
+    traps = 0
+    rng = random.Random(11)
+    fixed = [HALF, -HALF, 2 * HALF, -2 * HALF, 1 << 62]  # each overflows within 3000 rows
+    for case in range(count + len(fixed)):
+        text, expected, trapped = row_sum_program(rng, fixed[case - count] if case >= count else 0)
+        source = tmp_path / f"rows{case}.zc"
+        source.write_text(text)
+        build(source, tmp_path / "plain", "--no-block-columns", "--emit-c", str(tmp_path / "rows.c"))
+        assert "zc_zs_" in (tmp_path / "rows.c").read_text(), f"no chunked sum:\n{text}"
+        build(source, tmp_path / "plain", "--no-block-columns")
+        run = subprocess.run([*LINE_BUFFERED, str(tmp_path / "plain")], capture_output=True, text=True, timeout=600)
+        if LINE_BUFFERED or not trapped:
+            assert run.stdout.splitlines() == expected, f"{run.stdout}\nmodel says {expected}\n{text}"
+        assert (run.returncode != 0) == trapped, f"exit {run.returncode}, model trap {trapped}\n{text}\n{run.stderr}"
+        traps += trapped
+    assert len(fixed) <= traps < count + len(fixed), f"{traps} trap"
+    return traps
+
+
+# `+=` and `-=` on plain i32 columns run a chunk at a time, wrapping, and put it
+# back when a row overflowed: the program must stop on the row the loop as
+# written stops on, with its message.
+# (text, [(target, sign, source column or None for the step)], condition)
+ROW_WRITES = [
+    ("e.x += k", [("x", "+", None)], None),
+    ("e.x -= k", [("x", "-", None)], None),
+    ("e.x += e.a", [("x", "+", "a")], None),
+    ("e.y -= e.a", [("y", "-", "a")], None),
+    ("if e.v > 0 {{ e.x += e.a }}", [("x", "+", "a")], lambda r: r["v"] > 0),
+    ("if e.a >= 3i32 {{ e.y -= k }}", [("y", "-", None)], lambda r: r["a"] >= 3),
+    ("e.x += k; e.y -= e.a", [("x", "+", None), ("y", "-", "a")], None),
+    ("if e.v != 1 {{ e.x -= e.a; e.y += k }}", [("x", "-", "a"), ("y", "+", None)], lambda r: r["v"] != 1),
+    ("e.x += e.y", [("x", "+", "y")], None),
+    ("e.x += e.x", [("x", "+", "x")], None),
+    ("if e.x > 0 {{ e.x -= 7i32 }}", [("x", "-", 7)], lambda r: r["x"] > 0),
+]
+I32_LOW, I32_HIGH = LIMITS["i32"]
+NEAR_I32 = [I32_HIGH, I32_HIGH - 1, I32_HIGH - 5000, I32_LOW, I32_LOW + 1, I32_LOW + 5000, 0, 1, -1, 1 << 30]
+
+
+def row_write_program(rng: random.Random):
+    """`(source, what it prints, the trap message or None)`."""
+    rows = rng.choice([1, 1024, 1025, 3000, 5000])
+    period = min(rows, 97)
+    seen = [{"x": rng.randrange(-200, 200), "y": rng.randrange(-200, 200), "a": rng.randrange(0, 9),
+             "v": rng.randrange(-2, 3)} for _ in range(period)]
+    for _ in range(rng.choice([0, 1, 1, 3])):  # a few rows on a limit
+        seen[rng.randrange(period)][rng.choice("xya")] = rng.choice(NEAR_I32)
+    table = [dict(seen[i % period]) for i in range(rows)]
+    body, expected, message = [], [], None
+    for index in range(12):
+        text, writes, holds = rng.choice(ROW_WRITES)
+        k = rng.choice([0, 1, -1, 3, 5000, -5000, I32_HIGH // 3, I32_HIGH, I32_LOW])
+        after = [dict(r) for r in table]
+        trap = None
+        for row in after:
+            if holds is not None and not holds(row):
+                continue
+            for target, sign, source in writes:
+                term = k if source is None else source if isinstance(source, int) else row[source]
+                value = row[target] + term if sign == "+" else row[target] - term
+                if not I32_LOW <= value <= I32_HIGH:
+                    trap = (f"zclang runtime trap: signed i32 overflow in {sign} "
+                            f"({row[target] % (1 << 64)}, {term % (1 << 64)})")
+                    break
+                row[target] = value
+            if trap:
+                break
+        if trap and rng.random() > 0.12 and index < 11:
+            continue
+        body += [f"    k = {k}i32", f"    for e in U.A {{ {text.format()} }}"]
+        if trap:
+            message = trap
+            break
+        table = after
+        body += [f"    s{index} := 0", f"    t{index} := 0",
+                 f"    for e in U.A {{ s{index} += e.x as i64; t{index} += e.y as i64 }}",
+                 f'    print_i64("x", s{index})', f'    print_i64("y", t{index})']
+        expected += [f"x: {sum(r['x'] for r in table)}", f"y: {sum(r['y'] for r in table)}"]
+    columns = [", ".join(f"{r[name]}i32" for r in seen) for name in "xyav"]
+    source = f"""import "std/io"
+
+table U [cap 70000] {{ state A {{ x: i32, y: i32, a: i32, v: i32 }} }}
+
+fn main() -> i64 {{
+    xs := [{columns[0]}]
+    ys := [{columns[1]}]
+    as_ := [{columns[2]}]
+    vs := [{columns[3]}]
+    for i in 0..{rows} {{ _ := U.spawn_A(xs[i % {period}], ys[i % {period}], as_[i % {period}], vs[i % {period}]) }}
+    k := 0i32
+""" + "\n".join(body) + "\n    0\n}\n"
+    return source, expected, message
+
+
+def check_row_writes(tmp_path: Path, count: int = 30) -> int:
+    traps = 0
+    rng = random.Random(5)
+    seen = 0
+    for case in range(count):
+        text, expected, message = row_write_program(rng)
+        source = tmp_path / f"writes{case}.zc"
+        source.write_text(text)
+        build(source, tmp_path / "plain", "--no-block-columns", "--emit-c", str(tmp_path / "writes.c"))
+        seen += ">> 31) == 0u" in (tmp_path / "writes.c").read_text()
+        build(source, tmp_path / "plain", "--no-block-columns")
+        run = subprocess.run([*LINE_BUFFERED, str(tmp_path / "plain")], capture_output=True, text=True, timeout=600)
+        if LINE_BUFFERED or not message:
+            assert run.stdout.splitlines() == expected, f"{run.stdout}\nmodel says {expected}\n{text}"
+        assert (run.returncode != 0) == bool(message), f"exit {run.returncode}, model {message}\n{run.stderr}\n{text}"
+        if message:
+            assert run.stderr.strip() == message, f"{run.stderr}\nmodel says {message}\n{text}"
+        traps += bool(message)
+    assert 0 < traps < count, f"{traps} of {count} trap"
+    assert seen > count // 2, f"only {seen} programs run writes by chunk"
+    return traps
+
+
 def main() -> int:
     if sys.platform == "win32":
         print("[SKIP] block columns are off on Windows")
@@ -568,12 +764,15 @@ def main() -> int:
     first = int(sys.argv[1]) if len(sys.argv) > 1 else 1
     count = int(sys.argv[2]) if len(sys.argv) > 2 else 24
     seen = {"zc_rt_i64_sum_fits": 0, "zc_col_try_add": 0, "zc_col_match_range": 0, "zc_col_count_range": 0,
-            "zc_col_sum_bits": 0, "zc_col_sum_where": 0, "zc_col_add_undo": 0, "zc_col_wrap_add": 0,
+            "zc_col_bits": 0, "zc_col_sum_chunk": 0, "zc_col_narrow": 0, "zc_col_sum_where": 0, "zc_col_add_undo": 0, "zc_col_wrap_add": 0,
             "zc_col_limit": 0}
     traps = 0
     with tempfile.TemporaryDirectory() as tmp:
         tmp_path = Path(tmp)
         edges = check_edges(tmp_path) + check_narrow_edges(tmp_path) if count >= 24 else 0
+        if count >= 24:
+            check_row_sums(tmp_path)
+            check_row_writes(tmp_path)
         for seed in range(first, first + count):
             text, expected, trapped = program(seed)
             traps += trapped

@@ -1,0 +1,53 @@
+// Count how often each key comes, then read the counts of intervals in order.
+// Same work as table.rs. mesure.py sets KEYS and OPS.
+import "std/io"
+import "std/time"
+import "std/ordered"
+
+const KEYS: i64 := 1000000
+const OPS: i64 := 3000000
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn draw(rng: &u64) -> i64 { i64(next(&rng) % u64(2 * KEYS)) }
+
+fn run() -> i64 ! i32 {
+    rng := 1u64
+    m := ordmap_open(u64(2 * KEYS))?
+    defer ordmap_close(m)
+
+    t := now_ns()
+    for _i in 0..OPS {
+        key := draw(&rng)
+        _count := ordmap_add(m, key, 1)?
+    }
+    print_i64(c"compte_ms", i64(elapsed_ms(t)))
+    print_i64(c"compte", i64(ordmap_len(m)))
+
+    // the sum of the counts of about 100 keys in a row, from a random key
+    t = now_ns()
+    keys := [0i64; 64]
+    vals := [0i64; 64]
+    total := 0u64
+    for _q in 0..(OPS / 30) {
+        lo := draw(&rng)
+        hi := lo + 200
+        from := lo
+        for _piece in 0..8 {
+            n := ordmap_range(m, from, hi, keys, vals)
+            for i in 0..i64(n) {
+                total = total +% u64(vals[i])
+            }
+            if n < 64u64 { stop }
+            from = keys[63] + 1
+        }
+    }
+    print_i64(c"intervalle_ms", i64(elapsed_ms(t)))
+    print_i64(c"intervalle", i64(total))
+    Ok(0)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

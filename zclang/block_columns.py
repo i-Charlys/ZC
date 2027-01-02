@@ -257,7 +257,7 @@ def _only_where_faster(prog: Program, tc: Any, tables: Any, choices: List[Column
                 inside == touched
                 and len(inside) <= MAX_LOOP_COLS
                 and loop_runs_by_block(loop)
-                and shortcut(loop, inside, tc.type_of, lambda name: True) is not None
+                and shortcut(loop, inside, tc.type_of, lambda name: name not in tc.statics) is not None
             ):
                 continue
             for column in inside:

@@ -562,6 +562,8 @@ _EXTERN_PREFIX_CAPS: Tuple[Tuple[str, Optional[str]], ...] = (
     ("zc_std_arena_", None),
     ("zc_std_vvec_", None),
     ("zc_std_col_", None),
+    ("zc_std_ordset_", None),
+    ("zc_std_ordmap_", None),
     ("zc_std_tape_", None),
     ("zc_std_smap_", None),
     ("zc_std_csr_", None),
