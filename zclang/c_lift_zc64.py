@@ -581,25 +581,33 @@ class _Fn:
         if isinstance(e, CUnaryOp) and e.op == "!":
             return f"!({self.cond(e.operand)})"
         if isinstance(e, CBinOp) and e.op in ("&&", "||"):
-            left = self.cond(e.left)
-            return f"({left} {e.op} {self.guarded(e.right)})"
+            return self.short_circuit(self.cond(e.left), e.op, e.right)
         s, t, _ = self.expr(e)
         return self.truth(s, t)
 
-    def guarded(self, e: CExpr) -> str:
-        """Right side of `&&` / `||`: hoisting a side effect would break short-circuit."""
-        before = len(self.pre)
-        s = self.cond(e)
-        if len(self.pre) != before:
-            raise ZC64Error(f"side effect in a short-circuit operand in `{self.fn.name}`")
-        return s
+    def aside(self, produce: Callable[[], object]) -> Tuple[object, List[str]]:
+        """What `produce` returns, and the statements it needs run first, kept apart."""
+        saved, self.pre = self.pre, []
+        result = produce()
+        needed, self.pre = self.pre, saved
+        return result, needed
 
-    def branch(self, e: CExpr, dst: Ty) -> str:
-        before = len(self.pre)
-        s = self.value(e, dst)
-        if len(self.pre) != before:
-            raise ZC64Error(f"side effect in a `?:` branch in `{self.fn.name}`")
-        return s
+    def either(self, test: str, then: List[str], other: List[str]) -> None:
+        """Queue `if test { then } else { other }`."""
+        self.pre += [f"if {test} {{", *("    " + line for line in then)]
+        if other:
+            self.pre += ["} else {", *("    " + line for line in other)]
+        self.pre.append("}")
+
+    def short_circuit(self, left: str, op: str, e: CExpr) -> str:
+        """`left && e` or `left || e`: what `e` changes, it changes only when reached."""
+        right, needed = self.aside(lambda: self.cond(e))
+        if not needed:
+            return f"({left} {op} {right})"
+        result = self.tr.fresh("_c")
+        self.pre.append(f"{result}: bool := {left}")
+        self.either(result if op == "&&" else f"!{result}", [*needed, f"{result} = {right}"], [])
+        return result
 
     # -- expressions: returns (zc, type, literal value or None) ---------
 
@@ -690,8 +698,15 @@ class _Fn:
                 dst = t2
             else:
                 dst = _common(t1, t2)
-            # Parenthesised: ZC does not parse a bare `if` as an operand.
-            return f"(if {c} {{ {self.branch(e.then_expr, dst)} }} else {{ {self.branch(e.else_expr, dst)} }})", dst, None
+            a, first = self.aside(lambda: self.value(e.then_expr, dst))
+            b, second = self.aside(lambda: self.value(e.else_expr, dst))
+            if not first and not second:
+                # Parenthesised: ZC does not parse a bare `if` as an operand.
+                return f"(if {c} {{ {a} }} else {{ {b} }})", dst, None
+            result = self.tr.fresh("_t")
+            self.pre.append(f"{result}: {dst.zc()}")  # each arm assigns it
+            self.either(c, [*first, f"{result} = {a}"], [*second, f"{result} = {b}"])
+            return result, dst, None
         if isinstance(e, CComma):
             for sub in e.exprs[:-1]:
                 self.effect(sub)
@@ -807,8 +822,7 @@ class _Fn:
     def binop(self, e: CBinOp) -> Tuple[str, Ty, Optional[int]]:
         op = e.op
         if op in ("&&", "||"):
-            left = self.cond(e.left)
-            return f"({left} {op} {self.guarded(e.right)})", BOOL, None
+            return self.short_circuit(self.cond(e.left), op, e.right), BOOL, None
         ls, lt, ll = self.expr(e.left)
         rs, rt, rl = self.expr(e.right)
         if op in ("==", "!=", "<", "<=", ">", ">="):
@@ -1174,6 +1188,14 @@ class _Fn:
         elif isinstance(e, CComma):
             for sub in e.exprs:
                 self.effect(sub)
+        elif isinstance(e, CBinOp) and e.op in ("&&", "||"):
+            s = self.cond(e)  # evaluated before `pre` is read: it may queue lines
+            self.pre.append(f"_ := {s}")
+        elif isinstance(e, CTernary):
+            c = self.cond(e.cond)
+            _, first = self.aside(lambda: self.effect(e.then_expr))
+            _, second = self.aside(lambda: self.effect(e.else_expr))
+            self.either(c, first, second)
         elif isinstance(e, CCall):
             s, t, _ = self.call(e)
             # Left bare, a value on the last line would become the block's result.
