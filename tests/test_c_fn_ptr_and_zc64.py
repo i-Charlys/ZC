@@ -807,6 +807,30 @@ int get_a(struct inner *i); unsigned long where_at(void);
 int main(void) { struct outer o = { 42 }; printf("%d %lu\n", get_a(&o.in), where_at()); return 0; }
 """
 
+STATIC_LOCAL_C = r"""
+struct state { long a, b; };
+struct empty { };
+int counter(void) { static int n = 5; return ++n; }
+int twice(void) { int r = 0; { static int k; k += 2; r += k; } { static int k = 100; k += 3; r += k; } return r; }
+long zeroed_out(long x) { static struct state s; s.a += x; s.b += s.a; return s.b; }
+int lookup(int i) { static const unsigned int t[4] = { 3, 5, 7, 11 }; return t[i & 3]; }
+int letter_at(int i) { static const char word[] = "abc"; return word[i]; }
+int once(void) { static _Bool __attribute__((__section__(".data..once"))) done; if (done) return 0; done = 1; return 1; }
+int keys(void) { static struct empty a_key; static struct empty b_key = {}; return &a_key != &b_key; }
+int a_b(void) { static int a, b = 4; a++; b += a; return a * 100 + b; }
+"""
+
+STATIC_LOCAL_MAIN_C = r"""
+#include <stdio.h>
+int counter(void), twice(void), lookup(int), letter_at(int), once(void), keys(void), a_b(void); long zeroed_out(long);
+int main(void)
+{
+	for (int i = 0; i < 6; i++)
+		printf("%d %d %ld %d %d %d %d %d\n", counter(), twice(), zeroed_out(i), lookup(i), letter_at(i % 3), once(), keys(), a_b());
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -1141,7 +1165,7 @@ class TestNative64Zc(unittest.TestCase):
 
     def test_unsupported_construct_fails_loudly(self) -> None:
         with self.assertRaises(ZC64Error):
-            translate_unit(parse_c_source("int f(int x) { static int calls; return x + calls++; }"))
+            translate_unit(parse_c_source("int f(int x) { int a[2][2]; return a[x][x]; }"))
 
     def test_flat_lifter_refuses_to_drop_an_external_higher_order_function(self) -> None:
         src = "void each(void *base, void (*fn)(void *)) { fn(base); }\n"
@@ -1285,6 +1309,12 @@ class TestNative64Zc(unittest.TestCase):
     @unittest.skipUnless(CC, "no C compiler")
     def test_offsetof_behaves_like_the_original(self) -> None:
         self._same_output(OFFSETOF_C, OFFSETOF_C, OFFSETOF_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_static_locals_behave_like_the_original(self) -> None:
+        self._same_output(STATIC_LOCAL_C, STATIC_LOCAL_C, STATIC_LOCAL_MAIN_C)
+        zc = translate_unit(parse_c_source(STATIC_LOCAL_C), source=STATIC_LOCAL_C)
+        self.assertIn('#[link_section(section = ".data..once")]\nstatic mut once__done: bool', zc)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:

@@ -24,7 +24,7 @@ from zclang.c_lift_layout import DataObject, LayoutError, ask as ask_layout, com
 from zclang.c_lift_ast import (
     CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
     CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CGoto, CIdent, CIf, CIndex,
-    CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
+    CBaseTypeNode, CCase, CGlobalVar, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
     CSizeof, CStmtExpr, CStrLit, CSwitch, CTernary, CType,
     COffsetof, CUnaryOp, CVarDecl, CWhile,
 )
@@ -256,6 +256,24 @@ def _zc_bytes(text: str) -> str:
     return '"' + "".join(out) + '"'
 
 
+def _renamed(node, old: str, new: str):
+    """`node` with every use of the identifier `old` naming `new`."""
+    if isinstance(node, tuple):
+        out = tuple(_renamed(x, old, new) for x in node)
+        return node if all(a is b for a, b in zip(node, out)) else out
+    if isinstance(node, CIdent):
+        return replace(node, name=new) if node.name == old else node
+    if not isinstance(node, (CExpr, CStmt)) or not is_dataclass(node):
+        return node
+    changes = {}
+    for f in fields(node):
+        value = getattr(node, f.name)
+        other = _renamed(value, old, new)
+        if other is not value:
+            changes[f.name] = other
+    return replace(node, **changes) if changes else node
+
+
 def _own_jumps(node, kind):
     """The `break`s (or `continue`s) in `node` that leave the construct around it."""
     if isinstance(node, (tuple, list)):
@@ -390,7 +408,7 @@ class _Fn:
 
     def __init__(self, tr: "Translator", fn: CFuncDecl) -> None:
         self.tr = tr
-        self.fn = fn
+        self.fn = fn = replace(fn, body=tr.hoist_statics(fn.name, fn.body))
         self.ret = tr.by_value(tr.ty(fn.ret_type))
         self.scope: Dict[str, Ty] = {}
         self.struct_locals: Set[str] = set()
@@ -1797,6 +1815,7 @@ class Translator:
         self.defined = {f.name: replace(f, body=_prune(f.body)) for f in unit.functions if f.body is not None}
         self.source = source
         self.structs = {s.name: s for s in unit.structs if not s.is_forward and s.name}
+        self.static_locals: Set[str] = set()
         self.unions = {u.name: u for u in unit.unions if not u.is_forward and u.name}
         self.unnamed: Dict[str, Tuple[str, Tuple]] = {}
         self.laid_out: Dict[str, _Agg] = {}
@@ -2090,7 +2109,17 @@ class Translator:
         self.used_globals[name] = var  # first, as data may point back at itself
         section = g.link_section
 
-        if is_object and defined:
+        empty = g.init is None or isinstance(g.init, CInitList) and not g.init.items
+        if is_object and name in self.static_locals and empty:
+            # The compiler cannot be asked about a name the file does not have: all zero.
+            count = None if element is None else ct.array_dims[0]
+            if element is not None and not isinstance(count, int):
+                raise ZC64Error(f"`static` array `{name}` needs a constant size")
+            size = 8 * (count or 1) if ty.is_address else self.aggregate(ty.name).size * (count or 1)
+            slots = max(1, (size + 7) // 8)
+            value, zc_type = f"[0u64; {slots}]", f"u64[{slots}]"
+            var.length = count
+        elif is_object and defined:
             obj, asm, align, count = self.emitted(name, element is not None)
             value, zc_type = self.words_of(name, obj, asm, align)
             constant = g.is_const and not ct.ptr_depth  # in a section of its own
@@ -2248,6 +2277,56 @@ class Translator:
             ty = ty if var.ty.ptr else replace(ty, const=True)
             spelled = f"const *{var.ty.zc()}"
         return f"(as_ptr({var.name}) as {spelled})", ty
+
+    def hoist_statics(self, function: str, node):
+        """`node` with each `static` local turned into a global of its own."""
+        if isinstance(node, tuple):
+            out = tuple(self.hoist_statics(function, x) for x in node)
+            return node if all(a is b for a, b in zip(node, out)) else out
+        if not isinstance(node, (CExpr, CStmt)) or not is_dataclass(node):
+            return node
+        if isinstance(node, CBlock):
+            stmts = []
+            for st in node.stmts:  # `static int a, b;` arrives as a block, but declares in this one
+                decls = isinstance(st, CBlock) and st.stmts and all(isinstance(x, CVarDecl) for x in st.stmts)
+                stmts.extend(st.stmts if decls else (st,))
+            for i, st in enumerate(stmts):
+                if isinstance(st, CVarDecl) and st.is_static:
+                    rest = tuple(stmts[i + 1 :])
+                    if any(isinstance(n, CVarDecl) and n.name == st.name for n in _walk(rest)):
+                        raise ZC64Error(f"`{st.name}` is declared again under a `static` in `{function}`")
+                    name = self.static_local(function, st)
+                    stmts[i + 1 :] = _renamed(rest, st.name, name)
+                    stmts[i] = CEmptyStmt()
+            if any(a is not b for a, b in zip(stmts, node.stmts)) or len(stmts) != len(node.stmts):
+                node = replace(node, stmts=tuple(stmts))
+        changes = {}
+        for f in fields(node):
+            value = getattr(node, f.name)
+            other = self.hoist_statics(function, value)
+            if other is not value:
+                changes[f.name] = other
+        return replace(node, **changes) if changes else node
+
+    def static_local(self, function: str, st: CVarDecl) -> str:
+        """Declare the global that stands for the `static` local `st`; returns its name."""
+        name = base = f"{function}__{st.name}"
+        count = 1
+        while name in self.globals or name in self.defined:
+            count += 1
+            name = f"{base}{count}"
+        # The declaration's own text, for the section the AST drops (`.data..once`).
+        lines = self.source_lines[st.span.line - 1 : st.span.line + 2]
+        text = "\n".join(lines)[st.span.col - 1 :].split(";", 1)[0] if lines else ""
+        section = re.search(r'(?:\b|__)section(?:__)?\s*\(((?:\s*"[^"]*")+)\s*\)', text)
+        if not section and re.search(r"(?:\b|__)section(?:__)?\s*\(", text):
+            raise ZC64Error(f"section of the `static` local `{st.name}` in `{function}` is not understood")
+        self.globals[name] = CGlobalVar(
+            name=name, type=st.type, init=st.init, is_static=True, is_const=st.is_const, span=st.span,
+            link_section="".join(re.findall(r'"([^"]*)"', section.group(1))) if section else "",
+        )
+        self.static_locals.add(name)
+        return name
 
     def check_module_level(self) -> None:
         """Fail on what is neither a function nor a global: the object would lose it."""
