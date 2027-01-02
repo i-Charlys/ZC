@@ -10,7 +10,7 @@ from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
 from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
 from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param, may_evaluate_twice
-from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address
+from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address, range_declaration
 from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
@@ -13172,14 +13172,14 @@ class _C11Codegen:
         comb = "-" if is_sub else "+"
         addresses = [element_address(e, c_var) for e in loads]
         if len(addresses) == 2 and all(addresses):
-            # a product of two array elements: try the block with the 32-bit multiply first
+            # a product of two array elements: try the block with the vector kernel first
             self._uses_narrow_dot = True
-            flag = self._fresh_tmp("narrow")
+            ranges = self._fresh_tmp("range")
             indent = "    " * (self._indent - 1)
             self._stmts[before_for:before_for] = narrow_dot_lines(
-                addresses, flag, acc, comb, total, c_var, stop, block_indent
+                addresses, ranges, acc, comb, total, c_var, stop, block_indent
             )
-            self._stmts.insert(before_while, f"{indent}int {flag} = 1;")
+            self._stmts.insert(before_while, range_declaration(ranges, indent))
         self._emit_line(
             f"if (ZC_RT_LIKELY(zc_rt_i64_sum_fits({acc}, {mags[0]}, {second}, (uint64_t)({stop} - {blk})))) {{"
         )

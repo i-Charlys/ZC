@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""A checked sum of products takes a 32-bit multiply when a block's factors are
-small. Totals and traps must stay those of the term-by-term loop: values on both
+"""A checked sum of products goes through a vector kernel that tests ranges and
+picks its multiply. Totals and traps must stay those of the term-by-term loop: values on both
 sides of the limit, both signs, huge values, overflowing sums, lengths around the
 block and vector sizes, with every C compiler present."""
 import random
@@ -101,13 +101,13 @@ def main() -> int:
     compilers = [c for c in ("gcc", "clang") if shutil.which(c)]
     failed, traps, narrow, count = [], 0, 0, 0
     with tempfile.TemporaryDirectory() as d:
-        for c in range(24):
+        for c in range(40):
             src_text, want = case(rng)
             traps += want is None
             src, cfile = Path(d, f"c{c}.zc"), Path(d, f"c{c}.c")
             src.write_text(src_text)
             subprocess.run(ZC + [str(src), "--emit-c", str(cfile)], cwd=ROOT, capture_output=True)
-            narrow += cfile.exists() and "zc_dot_narrow(&" in cfile.read_text()
+            narrow += cfile.exists() and "zc_dot(&" in cfile.read_text()
             for cc in compilers:
                 for arch in ([], ["--march", "native"]):
                     count += 1
@@ -127,8 +127,8 @@ def main() -> int:
                         failed.append(f"case {c} {cc} {arch}: want {want}, got {got} (exit {run.returncode})\n{src_text}")
     for f in failed[:3]:
         print("FAIL", f)
-    print(f"{count - len(failed)}/{count} runs match the model; {narrow} programs use the narrow multiply, {traps} traps")
-    if narrow < 24 or not 0 < traps < 20:
+    print(f"{count - len(failed)}/{count} runs match the model; {narrow} programs use the vector kernel, {traps} traps")
+    if narrow < 40 or not 4 <= traps <= 30:
         print("FAIL this test no longer covers what it means to cover")
         return 1
     return 1 if failed else 0

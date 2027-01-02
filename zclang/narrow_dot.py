@@ -1,11 +1,14 @@
-"""A checked sum of `a[i] * b[i]` that runs faster than the unchecked one.
+"""A checked sum of `a[i] * b[i]` written with vectors, at the speed of the unchecked one.
 
-A 64-bit vector multiply costs three operations on AVX-512 and does not exist
-on AVX2. When both factors of a whole block lie in [-2**26, 2**26), the 32x32
-multiply (`pmuldq`, one operation) gives the exact product, and no partial sum
-of 1024 such terms can leave i64. The range test that the overflow check needs
-is therefore also what allows the cheap multiply. A block outside the range
-writes nothing, and the caller sums it the general way.
+The compiler's own loop pays four extra operations per vector to learn how large
+the factors are. Here the factors of a chunk are only tested against a range
+`[-2**ka, 2**ka)`, which costs three, and the ranges follow the data: when a chunk
+falls outside, it is summed again while measuring it, and two misses in a row
+widen the ranges. While both ranges fit 32 bits the multiply is `pmuldq`, one
+operation instead of three. The chunks add up a bound on the sum of `|a*b|`;
+when the total so far plus that bound stays in i64 no partial sum of the source
+loop can overflow. Otherwise the caller sums the block the general way, which
+traps where the source loop would.
 """
 
 from __future__ import annotations
@@ -13,46 +16,109 @@ from __future__ import annotations
 import re
 from typing import List, Optional
 
-# Bound on |factor|: 2**26 squared times the 1024 terms of a block is 2**62
-PREAMBLE = [
-    "#if defined(__x86_64__) && defined(__GNUC__) && !defined(__TINYC__) && \\",
-    "    defined(__OPTIMIZE__) && !defined(ZC_NO_SIMD_CLONES)",
-    '#define ZC_DOT_NARROW_CPU __builtin_cpu_supports("avx2")',
-    "typedef long long zc_dot_v4 __attribute__((vector_size(32)));",
-    "typedef unsigned long long zc_dot_u4 __attribute__((vector_size(32)));",
-    "typedef int zc_dot_v8 __attribute__((vector_size(32)));",
-    "#define ZC_DOT_STEP(k)                                                              \\",
-    "    {                                                                               \\",
-    "        zc_dot_v4 x, y;                                                             \\",
-    "        __builtin_memcpy(&x, a + i + 4 * (k), 32);                                  \\",
-    "        __builtin_memcpy(&y, b + i + 4 * (k), 32);                                  \\",
-    "        m##k |= ((zc_dot_u4)x + half) | ((zc_dot_u4)y + half);                      \\",
-    "        s##k += (zc_dot_u4)__builtin_ia32_pmuldq256((zc_dot_v8)x, (zc_dot_v8)y);    \\",
-    "    }",
-    '__attribute__((target("avx2"))) static ZC_MAYBE_UNUSED int zc_dot_narrow(',
-    "    const int64_t *a, const int64_t *b, uint64_t n, uint64_t *total) {",
-    "    const uint64_t h = UINT64_C(1) << 26;",
-    "    const zc_dot_u4 half = {h, h, h, h};",
-    "    zc_dot_u4 s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0}, m0 = {0}, m1 = {0}, m2 = {0}, m3 = {0};",
-    "    uint64_t i = 0;",
-    "    for (; i + 16 <= n; i += 16) { ZC_DOT_STEP(0) ZC_DOT_STEP(1) ZC_DOT_STEP(2) ZC_DOT_STEP(3) }",
-    "    for (; i + 4 <= n; i += 4) { ZC_DOT_STEP(0) }",
-    "    zc_dot_u4 sv = s0 + s1 + s2 + s3, mv = m0 | m1 | m2 | m3;",
-    "    uint64_t s = sv[0] + sv[1] + sv[2] + sv[3], m = mv[0] | mv[1] | mv[2] | mv[3];",
-    "    for (; i < n; ++i) {",
-    "        m |= ((uint64_t)a[i] + h) | ((uint64_t)b[i] + h);",
-    "        s += (uint64_t)((int64_t)(int32_t)a[i] * (int64_t)(int32_t)b[i]);",
-    "    }",
-    "    if (m >= h + h) return 0;",
-    "    *total = s;",
-    "    return 1;",
-    "}",
-    "#else",
-    "#define ZC_DOT_NARROW_CPU 0",
-    "#define zc_dot_narrow(a, b, n, total) 0",
-    "#endif",
-    "",
-]
+_MACROS = r"""
+#if defined(__x86_64__) && defined(__GNUC__) && !defined(__TINYC__) && \
+    defined(__OPTIMIZE__) && !defined(ZC_NO_SIMD_CLONES)
+#define ZC_DOT_CPU __builtin_cpu_supports("avx2")
+typedef unsigned long long zc_dot_y __attribute__((vector_size(32)));
+typedef unsigned long long zc_dot_z __attribute__((vector_size(64)));
+typedef long long zc_dot_sz __attribute__((vector_size(64)));
+typedef int zc_dot_iy __attribute__((vector_size(32)));
+typedef int zc_dot_iz __attribute__((vector_size(64)));
+#define ZC_DOT_MUL_Y(x, y) ((zc_dot_y)__builtin_ia32_pmuldq256((zc_dot_iy)(x), (zc_dot_iy)(y)))
+#ifdef __clang__
+#define ZC_DOT_MUL_Z(x, y) ((zc_dot_z)__builtin_ia32_pmuldq512((zc_dot_iz)(x), (zc_dot_iz)(y)))
+#else
+#define ZC_DOT_MUL_Z(x, y) ((zc_dot_z)__builtin_ia32_pmuldq512_mask( \
+    (zc_dot_iz)(x), (zc_dot_iz)(y), (zc_dot_sz){0}, (unsigned char)-1))
+#endif
+#define ZC_DOT_MUL_FULL(x, y) ((x) * (y))
+#define ZC_DOT_LANES(T) (sizeof(T) / 8u)
+#define ZC_DOT_GET(T, v, p) T v; __builtin_memcpy(&v, (p), sizeof(T))
+#define ZC_DOT_STEP(T, MUL, k) {                                       \
+        ZC_DOT_GET(T, x, a + i + (k) * ZC_DOT_LANES(T));               \
+        ZC_DOT_GET(T, y, b + i + (k) * ZC_DOT_LANES(T));               \
+        mx##k |= x + ha; my##k |= y + hb; s##k += MUL(x, y); }
+/* 16 vectors, with the largest offset factors met */
+#define ZC_DOT_FAST(T, MUL) do {                                       \
+        T s0 = {0}, s1 = {0}, s2 = {0}, s3 = {0};                      \
+        T mx0 = {0}, mx1 = {0}, mx2 = {0}, mx3 = {0};                  \
+        T my0 = {0}, my1 = {0}, my2 = {0}, my3 = {0};                  \
+        for (uint64_t j = 0; j < 4u; ++j, i += 4u * ZC_DOT_LANES(T)) { \
+            ZC_DOT_STEP(T, MUL, 0) ZC_DOT_STEP(T, MUL, 1)              \
+            ZC_DOT_STEP(T, MUL, 2) ZC_DOT_STEP(T, MUL, 3) }            \
+        i -= 16u * ZC_DOT_LANES(T);                                    \
+        T sv = (s0 + s1) + (s2 + s3), xv = (mx0 | mx1) | (mx2 | mx3);  \
+        T yv = (my0 | my1) | (my2 | my3);                              \
+        sum = 0; ox = 0; oy = 0;                                       \
+        for (unsigned l = 0; l < ZC_DOT_LANES(T); l++) { sum += sv[l]; ox |= xv[l]; oy |= yv[l]; } \
+    } while (0)
+/* the same 16 vectors with any values, measuring them */
+#define ZC_DOT_EXACT(T) do {                                           \
+        T s = {0}, xv = {0}, yv = {0};                                 \
+        for (uint64_t j = 0; j < 16u * ZC_DOT_LANES(T); j += ZC_DOT_LANES(T)) { \
+            ZC_DOT_GET(T, x, a + i + j); ZC_DOT_GET(T, y, b + i + j);  \
+            xv |= x ^ (x + x); yv |= y ^ (y + y); s += x * y; }        \
+        sum = 0; ox = 0; oy = 0;                                       \
+        for (unsigned l = 0; l < ZC_DOT_LANES(T); l++) { sum += s[l]; ox |= xv[l]; oy |= yv[l]; } \
+    } while (0)
+static inline unsigned zc_dot_bits(uint64_t m) { return 63u - (unsigned)__builtin_clzll(m | 1u); }
+/* 1, with the sum in `*total`, when `acc` plus or minus any part of it stays in i64 */
+#define ZC_DOT_KERNEL(NAME, ISA, T, MUL)                                          \
+__attribute__((target(ISA), noinline)) static int NAME(                           \
+    const int64_t *a, const int64_t *b, uint64_t n, int64_t acc, uint64_t *total, \
+    unsigned *range) {                                                            \
+    const uint64_t len = 16u * ZC_DOT_LANES(T);                                   \
+    uint64_t t = 0, i = 0, sum, ox, oy;                                           \
+    uint64_t bound = (uint64_t)(acc ^ (acc >> 63)) + 1u;                          \
+    unsigned ka = range[0], kb = range[1], missed = 0u;                           \
+    if (bound >> 63) return 0;                                                    \
+    for (; i + len <= n; i += len) {                                              \
+        T ha = {0}, hb = {0};                                                     \
+        ha += UINT64_C(1) << ka; hb += UINT64_C(1) << kb;                         \
+        if (__builtin_expect(ka < 32u && kb < 32u, 1)) ZC_DOT_FAST(T, MUL);       \
+        else ZC_DOT_FAST(T, ZC_DOT_MUL_FULL);                                     \
+        unsigned bits;                                                            \
+        if (__builtin_expect((ox >> ka) < 2u && (oy >> kb) < 2u, 1)) {            \
+            bits = ka + kb; missed = 0u;                                          \
+        } else {                                                                  \
+            ZC_DOT_EXACT(T);                                                      \
+            unsigned ex = zc_dot_bits(ox), ey = zc_dot_bits(oy);                  \
+            bits = ex + ey;                                                       \
+            if (missed++ && ex < 62u && ey < 62u) { ka = ex; kb = ey; }           \
+        }                                                                         \
+        bits += zc_dot_bits(len);                                                 \
+        if (__builtin_expect(bits > 62u, 0)) return 0;                            \
+        bound += UINT64_C(1) << bits;                                             \
+        if (__builtin_expect(bound >> 63, 0)) return 0;                           \
+        t += sum;                                                                 \
+    }                                                                             \
+    for (; i < n; ++i) {                                                          \
+        uint64_t x = (uint64_t)a[i], y = (uint64_t)b[i];                          \
+        unsigned bits = zc_dot_bits(x ^ (x + x)) + zc_dot_bits(y ^ (y + y));      \
+        if (bits > 62u) return 0;                                                 \
+        bound += UINT64_C(1) << bits;                                             \
+        if (bound >> 63) return 0;                                                \
+        t += x * y;                                                               \
+    }                                                                             \
+    *total = t; range[0] = ka; range[1] = kb;                                     \
+    return 1;                                                                     \
+}
+ZC_DOT_KERNEL(zc_dot_256, "avx2", zc_dot_y, ZC_DOT_MUL_Y)
+ZC_DOT_KERNEL(zc_dot_512, "avx512f,avx512dq,avx512vl", zc_dot_z, ZC_DOT_MUL_Z)
+static ZC_MAYBE_UNUSED int zc_dot(const int64_t *a, const int64_t *b, uint64_t n,
+                                  int64_t acc, uint64_t *total, unsigned *range) {
+    if (__builtin_cpu_supports("avx512dq") && __builtin_cpu_supports("avx512vl"))
+        return zc_dot_512(a, b, n, acc, total, range);
+    return zc_dot_256(a, b, n, acc, total, range);
+}
+#else
+#define ZC_DOT_CPU 0
+#define zc_dot(a, b, n, acc, total, range) ((void)(range), 0)
+#endif
+"""
+
+PREAMBLE = _MACROS.strip("\n").split("\n") + [""]
 
 
 def element_address(expr: str, index: str) -> Optional[str]:
@@ -61,23 +127,24 @@ def element_address(expr: str, index: str) -> Optional[str]:
     return f"&{expr}" if found else None
 
 
+def range_declaration(name: str, indent: str) -> str:
+    """The tested ranges, kept from one block of the loop to the next."""
+    return f"{indent}unsigned {name}[2] = {{26u, 26u}};"
+
+
 def block_lines(
-    addresses: List[str], flag: str, acc: str, comb: str, total: str, index: str, stop: str, indent: str
+    addresses: List[str], ranges: str, acc: str, comb: str, total: str, index: str, stop: str, indent: str
 ) -> List[str]:
-    """The narrow attempt at the block `[index, stop)`, placed before the general one."""
+    """The vector attempt at the block `[index, stop)`, placed before the general one."""
     a, b = addresses
     return [
         indent + line
         for line in (
-            # the total so far is tested first: the kernel must write `total` only when it is used
-            f"if ({flag} && (uint64_t)({stop} - {index}) >= 32u && ZC_DOT_NARROW_CPU &&",
-            f"    (uint64_t){acc} + (UINT64_C(1) << 62) < (UINT64_C(1) << 63)) {{",
-            f"    if (zc_dot_narrow({a}, {b}, (uint64_t)({stop} - {index}), &{total})) {{",
-            f"        {acc} = (int64_t)((uint64_t){acc} {comb} {total});",
-            f"        {index} = {stop};",
-            "        continue;",
-            "    }",
-            f"    {flag} = 0;",
+            f"if (ZC_DOT_CPU && (uint64_t)({stop} - {index}) >= 32u &&",
+            f"    zc_dot({a}, {b}, (uint64_t)({stop} - {index}), {acc}, &{total}, {ranges})) {{",
+            f"    {acc} = (int64_t)((uint64_t){acc} {comb} {total});",
+            f"    {index} = {stop};",
+            "    continue;",
             "}",
         )
     ]
