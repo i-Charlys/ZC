@@ -3770,7 +3770,9 @@ class _C11Codegen:
 
         extern_protos: List[str] = []
         for ext in self.tc.extern_fns.values():
-            if ext.cimport_header is not None:
+            # The C compiler declares its builtins itself, with its own spelling of 64-bit
+            # integers (`unsigned long` on macOS, where `uint64_t` is `unsigned long long`).
+            if ext.cimport_header is not None or ext.name.startswith("__builtin_"):
                 continue
             ret_c = self._c_type(ext.return_type)
             if not ext.params:
