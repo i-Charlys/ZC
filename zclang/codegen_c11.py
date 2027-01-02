@@ -12030,9 +12030,22 @@ class _C11Codegen:
     def _body_is_unconditional_straight_line(self, block: Block) -> bool:
         """Return True iff every statement/expression in `block` executes unconditionally without side-effecting calls."""
 
+        def _no_access(e: object) -> bool:
+            if isinstance(e, (list, tuple)):
+                return all(_no_access(x) for x in e)
+            if not is_dataclass(e) or isinstance(e, type):
+                return True
+            if isinstance(e, (IndexExpr, SubSliceExpr, CallExpr)):
+                return False
+            return all(_no_access(getattr(e, f.name)) for f in fields(e) if f.name != "span")
+
         def _ok_e(e: Expr) -> bool:
             if isinstance(e, (IfExpr, MatchExpr, ClosureExpr, ParallelExpr, ParReduceExpr, TryExpr)):
                 return False
+            # Not every part of these runs on every pass: a check hoisted from such a
+            # part would trap a program that never reaches the access.
+            if isinstance(e, (TernaryExpr, ChainedCmpExpr)) or (isinstance(e, BinExpr) and e.op in ("&&", "||")):
+                return _no_access(e)
             if isinstance(e, Block):
                 return all(_ok_s(s) for s in e.stmts) and (e.tail_expr is None or _ok_e(e.tail_expr))
             if isinstance(e, RegionExpr):
