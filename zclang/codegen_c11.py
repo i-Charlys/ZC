@@ -600,6 +600,8 @@ class _GuardState:
         self.nonneg_invariants: Set[str] = set()
         # c_names that no write in the whole function can make negative
         self.always_nonneg: Set[str] = set()
+        # c_names that stay in [0, bound] for the whole function (counters)
+        self.always_bounded: Dict[str, int] = {}
         # c_names that `x < y` has shown to be below their type's maximum, so
         # that `x + 1` fits; forgotten as soon as `x` is written
         self.below_max: Set[str] = set()
@@ -624,6 +626,7 @@ class _GuardState:
         g.disjoint_pairs = set(self.disjoint_pairs)
         g.nonneg_invariants = set(self.nonneg_invariants)
         g.always_nonneg = set(self.always_nonneg)
+        g.always_bounded = dict(self.always_bounded)
         g.below_max = set(self.below_max)
         return g
 
@@ -674,6 +677,8 @@ class _GuardState:
             self.disjoint_pairs.discard(pair)
         if c_name in self.always_nonneg:
             self.mark_always_nonneg(c_name)
+        if c_name in self.always_bounded:
+            self.refine_bound(c_name, 0, self.always_bounded[c_name])
 
     def mark_always_nonneg(self, c_name: str) -> None:
         self.always_nonneg.add(c_name)
@@ -1070,6 +1075,7 @@ class _C11Codegen:
         self._skip_ifs: Dict[int, Tuple[str, Skip, str]] = {}  # `if` of a loop that jumps to one byte
         self._dynamic_hoist_depth: int = 0
         self._bounded_counter_steps: Set[int] = set()
+        self._fn_counter_bounds: Dict[int, int] = {}
         self._fn_borrowed_names: Set[str] = set()
         # Index arithmetic that a hoisted loop's interval test has shown to fit,
         # set only while the body guarded by that test is emitted
@@ -5212,6 +5218,7 @@ class _C11Codegen:
         self._pinned_loop_vars = set()
         self._fn_mutated_var_names = self._collect_mutated_var_names(fdef.body)
         self._fn_nonneg_names = self._collect_always_nonneg_names(fdef)
+        self._fn_counter_bounds = self._collect_counter_bounds(fdef)  # needs the borrowed names
 
         self._var_dec_by_var_id = {d.var_id: d for d in fn_sc.decisions.values()}
         self._var_dec_by_ast_id = {}
@@ -7489,6 +7496,10 @@ class _C11Codegen:
             if is_int_type(ty):
                 if stmt.bind.name in self._fn_nonneg_names and not is_unsigned_int_type(ty):
                     self._guard_state.mark_always_nonneg(c_name)
+                top = self._fn_counter_bounds.get(id(stmt))
+                if top is not None and ty in (I32_TY, I64_TY) and top <= _INT_TYPE_BOUNDS[ty.name][1] // 2:
+                    self._guard_state.always_bounded[c_name] = top
+                    self._guard_state.refine_bound(c_name, 0, top)
                 init_range = self._eval_guarded_const_range(stmt.init)
                 if init_range is not None:
                     self._guard_state.refine_bound(c_name, init_range[0], init_range[1])
@@ -15622,7 +15633,9 @@ class _C11Codegen:
                     or (
                         lhs_ty == I64_TY
                         and (id(stmt) in self._bounded_counter_steps or id(stmt) in self._entry_proven)
-                    ),
+                    )
+                    # a counter's bound covers every value any of its `+=` can reach
+                    or (op == "+" and vb_lhs is not None and vb_lhs.c_name in self._guard_state.always_bounded),
                 )
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
@@ -18782,6 +18795,144 @@ class _C11Codegen:
                 break
             _facts(check.cond, False)
         return found
+
+    def _collect_counter_bounds(self, fdef: FnDef) -> Dict[int, int]:
+        """Locals that stay in [0, bound] because every value written to them is a
+        bounded start or `x += step` with a bounded step, inside `for` loops of
+        bounded length: such a counter cannot overflow.
+
+        A name qualifies when one `let` binds it and nothing else in `fdef` uses
+        it as a binder, and it is never borrowed. Every write to the name counts,
+        so a write met outside its scope only makes the bound larger.
+        """
+        limit = 1 << 62
+        decls: Dict[str, List[Tuple[LetStmt, int]]] = {}  # (binding, loop depth)
+        writes: Dict[str, List[Tuple[Optional[str], Expr, Tuple[Optional[ForStmt], ...]]]] = {}
+        other: Set[str] = {p.name for p in fdef.params} | self._fn_borrowed_names
+
+        def _names(value: Any) -> None:
+            if isinstance(value, str):
+                other.add(value)
+            elif isinstance(value, (tuple, list)):
+                for v in value:
+                    _names(v)
+
+        def _walk(node: Any, loops: Tuple[Optional[ForStmt], ...]) -> None:
+            if isinstance(node, (tuple, list)):
+                for child in node:
+                    _walk(child, loops)
+                return
+            if not is_dataclass(node) or isinstance(node, (SourceSpan, IdentExpr, LitExpr, TypeExpr)):
+                return
+            if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+                decls.setdefault(node.bind.name, []).append((node, len(loops)))
+                _walk(node.init, loops)
+                return
+            if isinstance(node, FieldExpr):
+                _walk(node.target, loops)
+                return
+            if isinstance(node, AssignStmt):
+                if isinstance(node.target, IdentExpr):
+                    writes.setdefault(node.target.name, []).append((node.op, node.value, loops))
+                elif not isinstance(node.target, (FieldExpr, IndexExpr)):
+                    other.update(n.name for n in _walk_nodes(node.target) if isinstance(n, IdentExpr))
+            for f in fields(node):
+                _names(getattr(node, f.name))
+            if isinstance(node, ForStmt):
+                _walk((node.start, node.end, node.invariants, node.decreases), loops)
+                _walk(node.body, (*loops, node))
+                return
+            # these may run what they hold any number of times
+            many = isinstance(node, (WhileStmt, ForEachStmt, ParForStmt, ParReduceExpr, ClosureExpr, ParallelExpr))
+            inside = (*loops, None) if many else loops
+            for f in fields(node):
+                _walk(getattr(node, f.name), inside)
+
+        _walk(fdef.body, ())
+        memo: Dict[str, Optional[int]] = {}
+
+        def _top(e: Expr, depth: int = 0) -> Optional[int]:
+            """An upper bound of `e`, which is then also known not to be negative."""
+            if depth > 12:
+                return None
+            if isinstance(e, LitExpr):
+                ok = e.kind in ("int", "byte") and isinstance(e.value, int) and 0 <= e.value < limit
+                return e.value if ok else None
+            if isinstance(e, IdentExpr):
+                return _bound(e.name, depth + 1)
+            if isinstance(e, FieldExpr) and e.field == "len":
+                ty = self.tc.type_of(e.target)
+                if isinstance(ty, FixedArrayTy):
+                    return ty.size
+                return 0xFFFFFFFF if isinstance(ty, SliceTy) else None
+            if isinstance(e, CastExpr):
+                src, dst = self.tc.type_of(e.expr), self.tc.type_of(e)
+                if dst not in (I32_TY, I64_TY) or not is_int_type(src):
+                    return None
+                if src in (U8_TY, U16_TY) or (src == U32_TY and dst == I64_TY):
+                    return _INT_TYPE_BOUNDS[src.name][1]
+                if src == I32_TY or src == dst:
+                    return _top(e.expr, depth + 1)
+                return None
+            if isinstance(e, BinExpr) and e.op in ("+", "*", "&"):
+                a, b = _top(e.left, depth + 1), _top(e.right, depth + 1)
+                if e.op == "&":
+                    mask = self._const_int_expr(e.right)
+                    return mask if mask is not None and 0 <= mask < limit else None
+                if a is None or b is None:
+                    return None
+                r = a + b if e.op == "+" else a * b
+                return r if r < limit else None
+            return None
+
+        def _trips(loop: Optional[ForStmt]) -> Optional[int]:
+            if loop is None or loop.var in writes:
+                return None
+            first = self._const_int_expr(loop.start)
+            if first is None:
+                first = 0 if _top(loop.start) is not None else None
+            end = _top(loop.end)
+            if first is None or first < 0 or end is None:
+                return None
+            return max(0, end - first + (1 if loop.inclusive else 0))
+
+        def _bound(name: str, depth: int = 0) -> Optional[int]:
+            if name in memo:
+                return memo[name]
+            memo[name] = None  # a name that depends on itself has no bound
+            if name in other or len(decls.get(name, ())) != 1:
+                return None
+            let, at = decls[name][0]
+            unset = let.init is None or let.is_uninit or isinstance(let.init, UninitExpr)
+            base = None if unset else _top(let.init, depth)
+            if base is None:
+                return None
+            grown = 0
+            for op, value, loops in writes.get(name, ()):
+                if op is None and isinstance(value, BinExpr) and value.op == "+" and \
+                        isinstance(value.left, IdentExpr) and value.left.name == name:
+                    op, value = "+", value.right
+                step = _top(value, depth)
+                if step is None or op not in (None, "+"):
+                    return None
+                if op is None:
+                    base = max(base, step)
+                    continue
+                for loop in loops[at:]:
+                    n = _trips(loop)
+                    if n is None:
+                        return None
+                    step *= n
+                    if step >= limit:
+                        return None
+                grown += step
+            if base + grown >= limit:
+                return None
+            memo[name] = base + grown
+            return memo[name]
+
+        # by binding, so that a body emitted apart cannot pick up another's bound
+        return {id(decls[n][0][0]): b for n in writes if (b := _bound(n)) is not None}
 
     def _collect_always_nonneg_names(self, fdef: FnDef) -> Set[str]:
         """Locals of `fdef` that can never hold a negative value.
