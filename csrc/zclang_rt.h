@@ -22,6 +22,9 @@
  * the test is always false, warns about iterations that never run, and `-Werror` rejects a
  * program that would have stopped on its own check. */
 #  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
+ * 32 byte write past an array on a path that the index check has already stopped. */
+#  pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
 #if !defined(_WIN32)
