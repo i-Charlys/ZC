@@ -169,7 +169,7 @@ typedef struct ZcSplitGroup {
     int64_t lost_ps;   /* what they took beyond that: trials, checks and a CPU
                         * waking, less what the device saved */
     int64_t open_lost; /* lost_ps when the trials under way started */
-    uint32_t need;     /* what such a series may lose, in thousandths of a CPU call; 0 = 2000 */
+    uint32_t need;     /* what such a series may lose, in thousandths of a CPU call; 0 = the first one */
     uint8_t open;      /* a series of checks and trials is under way: 1 = begun, 2 = device woken */
     uint8_t cpu_calls; /* CPU calls timed, up to 2 */
     uint8_t calls;     /* calls looked at for their length, up to 3 */
@@ -203,6 +203,9 @@ typedef struct ZcSplit {
      * 0 = never. */
     uint64_t long_cpu_ns;
     uint32_t budget_permille; /* what trials may lose of the CPU time done; 0 = 30 */
+    /* Many inner-loop turns per byte moved: the first series comes as soon as the
+     * budget can pay for a quarter of a call. It does not choose the way. */
+    bool heavy;
 } ZcSplit;
 
 static inline uint64_t zc_split_mul(uint64_t a, uint64_t b) {
@@ -699,19 +702,26 @@ static inline void zc_split_account(ZcSplitGroup *g, uint64_t ref, uint64_t ps) 
 
 /* Trials never lose more than a share of the CPU time done in the loop: can a
  * series expected to lose what the last ones did start? */
+/* What the series under way, or the next one, may lose. */
+static inline uint32_t zc_split_need(const ZcSplit *s, const ZcSplitGroup *g) {
+    return g->need != 0u ? g->need : s->heavy ? 250u : 2000u;
+}
+
 static inline bool zc_split_can_pay(const ZcSplit *s, const ZcSplitGroup *g, uint64_t cpu_ps) {
     uint64_t permille = s->budget_permille != 0u ? s->budget_permille : 30u;
     int64_t left = (int64_t)zc_split_mul(g->done_ps / 1000u, permille) - g->lost_ps;
-    return left >= (int64_t)zc_split_mul(cpu_ps / 1000u, g->need != 0u ? g->need : 2000u);
+    return left >= (int64_t)zc_split_mul(cpu_ps / 1000u, zc_split_need(s, g));
 }
 
 /* The series is over. One that found nothing makes the next one ask for twice
- * the budget, so failed trials come further and further apart. */
-static inline void zc_split_close(ZcSplitGroup *g, uint64_t cpu_ps, bool won) {
+ * the budget, so failed trials come further and further apart. An early one
+ * (s->heavy) that found nothing leaves the usual first series to come. */
+static inline void zc_split_close(const ZcSplit *s, ZcSplitGroup *g, uint64_t cpu_ps, bool won) {
     uint64_t lost = g->lost_ps > g->open_lost ? (uint64_t)(g->lost_ps - g->open_lost) : 0u;
     uint64_t seen = cpu_ps >= 1000u ? lost / (cpu_ps / 1000u) : 0u;
+    bool early = g->need == 0u && s->heavy;
     uint64_t need = g->need != 0u ? g->need : 2000u;
-    need = won ? 1000u : (seen > need ? seen : need) * 2u;
+    need = won ? 1000u : early ? 2000u : (seen > need ? seen : need) * 2u;
     g->need = (uint32_t)(need < 64000u ? need : 64000u);
     g->open = 0u;
     g->in_trial = 0u;
@@ -1048,13 +1058,13 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
                            ((g->tried & (1u << ZC_SPLIT_BOTH)) == 0u && zc_split_shares(g)) ||
                            (g->retry_gap != 0u && g->turns >= g->retry_at);
     if (g->open != 0u) {
-        uint64_t asked = zc_split_mul(cpu_ps / 1000u, g->need != 0u ? g->need : 2000u);
+        uint64_t asked = zc_split_mul(cpu_ps / 1000u, zc_split_need(s, g));
         if (!wants) {
             uint64_t c = g->way_row_ps[ZC_SPLIT_CPU], d = g->way_row_ps[ZC_SPLIT_DEVICE], b = g->way_row_ps[ZC_SPLIT_BOTH];
             uint64_t better = c - zc_split_mul(c / 1000u, margin);
-            zc_split_close(g, cpu_ps, (d != 0u && d < better) || (b != 0u && b < better));
+            zc_split_close(s, g, cpu_ps, (d != 0u && d < better) || (b != 0u && b < better));
         } else if (g->lost_ps - g->open_lost > (int64_t)zc_split_mul(asked, 2u)) {
-            zc_split_close(g, cpu_ps, false);
+            zc_split_close(s, g, cpu_ps, false);
         }
     } else if (wants && zc_split_can_pay(s, g, cpu_ps)) {
         g->open = 1u;
@@ -1067,7 +1077,7 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
             zc_split_verify(s, g, w->first, n, cpu_ps, g->open == 1u);
             g->open = 2u;
             if (g->hold != 0u) {
-                zc_split_close(g, cpu_ps, false); /* late: not this time */
+                zc_split_close(s, g, cpu_ps, false); /* late: not this time */
             }
         } else {
             g->hold -= g->hold != 0u ? 1u : 0u;

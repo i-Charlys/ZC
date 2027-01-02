@@ -721,14 +721,20 @@ int main(void) {
             Scenario sc;
             const uint64_t *sleep;
             uint64_t pause_ms, cold_back_ms;
-            bool naps, on_card;
+            bool naps, on_card, heavy;
         } REST[] = {
-            {{"i7 all pairs", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 0, 0, true, true},
-            {{"i7 all pairs, 150 ms apart", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 150, 0, false, false},
-            {{"i7 bench", 1, {100000}, {98000}, {222000}, {0}, {0}, 0}, BENCH_I7, 0, 0, true, false},
-            {{"i7 bench, 150 ms apart", 1, {100000}, {98000}, {222000}, {0}, {0}, 0}, BENCH_I7, 150, 0, false, false},
-            {{"M1 bench", 1, {100000}, {260000}, {235000}, {0}, {0}, 0}, BENCH_M1, 0, 50, false, true},
-            {{"M1 bench, 150 ms apart", 1, {100000}, {260000}, {235000}, {0}, {0}, 0}, BENCH_M1, 150, 0, false, false},
+            {{"i7 all pairs", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 0, 0, true, true, false},
+            {{"i7 all pairs, 150 ms apart", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 150, 0, false, false, false},
+            {{"i7 bench", 1, {100000}, {98000}, {222000}, {0}, {0}, 0}, BENCH_I7, 0, 0, true, false, false},
+            {{"i7 bench, 150 ms apart", 1, {100000}, {98000}, {222000}, {0}, {0}, 0}, BENCH_I7, 150, 0, false, false, false},
+            {{"M1 bench", 1, {100000}, {260000}, {235000}, {0}, {0}, 0}, BENCH_M1, 0, 50, false, true, false},
+            {{"M1 bench, 150 ms apart", 1, {100000}, {260000}, {235000}, {0}, {0}, 0}, BENCH_M1, 150, 0, false, false, false},
+            /* the hint: many turns per byte, whether the card turns out faster or not */
+            {{"i7 all pairs, hinted", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 0, 0, true, true, true},
+            {{"hinted, 150 ms apart", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 150, 0, false, false, true},
+            {{"hinted, card 5x slower", 1, {16384}, {342000}, {1710000}, {0}, {0}, 0}, PAIRS, 0, 0, true, false, true},
+            {{"hinted, slow and asleep", 1, {16384}, {342000}, {1710000}, {0}, {0}, 0}, PAIRS, 150, 0, false, false, true},
+            {{"M1 bench, hinted", 1, {100000}, {260000}, {235000}, {0}, {0}, 0}, BENCH_M1, 0, 50, false, true, true},
         };
         for (size_t i = 0u; i < sizeof(REST) / sizeof(REST[0]); ++i) {
             const Scenario *sc = &REST[i].sc;
@@ -736,9 +742,10 @@ int main(void) {
             Run r;
             run_init(&r, sc);
             r.split.budget_permille = 0u; /* the default: 3 % of the CPU time done */
+            r.split.heavy = REST[i].heavy;
             r.sim->sleep_us = REST[i].sleep;
             r.sim->naps = REST[i].naps;
-            r.sim->disturb = i >= 4u ? 2u : 0u; /* an M1 shares its memory: a split gains nothing */
+            r.sim->disturb = REST[i].sleep == BENCH_M1 ? 2u : 0u; /* an M1 shares its memory: a split gains nothing */
             r.sim->drag = true;
             r.sim->cold_back_ps = REST[i].cold_back_ms * UINT64_C(1000000000);
             /* totals after 45, 200 and 1000 calls, against the CPU alone */
@@ -761,11 +768,17 @@ int main(void) {
                    sc->name, (unsigned long long)(at[0] / (cpu / 100u * 45u)),
                    (unsigned long long)(at[1] / (cpu / 100u * 200u)), (unsigned long long)(at[2] / (cpu / 100u * 1000u)),
                    first_use, (unsigned long long)(worst / 1000000u), (unsigned long long)(cpu / 1000000u));
-            assert(at[0] <= cpu * 45u + cpu * 45u / 20u);
+            /* A hint given to a loop whose device is no faster may cost its
+             * cold start twice by call 45. */
+            assert(at[0] <= cpu * 45u + cpu * 45u / (REST[i].heavy && !REST[i].on_card ? 16u : 20u) ||
+                   (REST[i].heavy && REST[i].sleep == BENCH_M1 && at[0] <= cpu * 45u + cpu * 45u / 14u));
             assert(at[1] <= cpu * 200u + cpu * 200u / 20u);
             assert(at[2] <= cpu * 1000u + cpu * 1000u / 30u);
             if (REST[i].on_card) {
                 assert(at[2] < cpu * 1000u - cpu * 50u); /* and the device is found */
+            }
+            if (i == 6u) { /* hinted and faster: found early, ahead within 45 calls */
+                assert(first_use > 0 && first_use <= 25 && at[0] < cpu * 45u);
             }
             free(r.sim);
         }

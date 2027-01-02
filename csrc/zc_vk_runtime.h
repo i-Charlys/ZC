@@ -2095,8 +2095,14 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
                              zc_vk_dev_ready_ns,
                              true,
                              zc_vk_dev_patience};
+    uint64_t moved = 1u; /* bytes a call sends or copies back */
+    for (uint32_t i = 0; i < l->k->nargs; ++i) {
+        moved = zc_split_add(moved, zc_split_mul(l->args[i].count, 4u));
+    }
     const ZcSplit split = {.device = &device,
                            .align = l->k->local,
+                           /* this much work for each byte moved: try the device early */
+                           .heavy = work_size / moved >= 1000u,
                            /* off unless asked: such a call is checked on few of its rows */
                            .long_cpu_ns = (uint64_t)zc_vk_env("ZC_VK_LONG", 0) * 1000000u,
                            /* a lowered floor asks to see the device used, as before */
@@ -2111,9 +2117,9 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
     work.group->cpu_ctx = NULL; /* `l` does not outlive this call */
     if (zc_vk_trace()) {
         const ZcSplitGroup *g = work.group;
-        fprintf(stderr, "zc-vk: auto split: %lld rows, %llu to the device after measuring, %llu us",
+        fprintf(stderr, "zc-vk: auto split: %lld rows, %llu to the device after measuring, %llu us%s",
                 (long long)(hi - first), (unsigned long long)work.device_rows,
-                (unsigned long long)((zc_vk_now() - t0) / 1000u));
+                (unsigned long long)((zc_vk_now() - t0) / 1000u), split.heavy ? ", heavy rows" : "");
         /* what it has learned, in picoseconds: why the device is or is not used */
         fprintf(stderr, " (whole calls per row: cpu %llu, device %llu, both %llu, kept %s%s)\n",
                 (unsigned long long)g->way_row_ps[ZC_SPLIT_CPU], (unsigned long long)g->way_row_ps[ZC_SPLIT_DEVICE],
