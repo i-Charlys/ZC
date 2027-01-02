@@ -236,10 +236,29 @@ fn main() -> i32 {
         assert res.returncode == 0, (cc, res.returncode, res.stderr)
 
 
+def test_skipped_branch_never_traps() -> None:
+    """Checked arithmetic in a `?:` arm or a `||` right side runs only when reached."""
+    code = """
+fn opq(v: i32) -> i32 { v }
+fn mul(a: i32) -> i32 { return (a < -429496729i32) ? a : (a * 5i32) }
+fn neg(a: i32) -> i32 { return (a == -2147483647i32 - 1i32) ? a : (-a) }
+fn big(a: i32) -> bool { return a < -429496729i32 || a * 5i32 > 0i32 }
+fn main() -> i32 {
+    if mul(opq(-826591510i32)) >= 0i32 { return 1i32 }
+    if neg(opq(-2147483647i32 - 1i32)) >= 0i32 { return 2i32 }
+    if !big(opq(-826591510i32)) { return 3i32 }
+    0i32
+}
+"""
+    for cc in ("gcc", "clang"):
+        res = _run_zc(code, cc, "O3")
+        assert res.returncode == 0, (cc, res.returncode, res.stderr)
+
+
 if __name__ == "__main__":
     for fn in [test_signed_overflow_traps_across_cc_and_opt, test_i64_add_sub_boundaries,
                test_recursion_turned_into_a_loop_still_traps, test_wrapping_ops_wrap_cleanly,
-               test_rewritten_arithmetic_keeps_the_checks]:
+               test_rewritten_arithmetic_keeps_the_checks, test_skipped_branch_never_traps]:
         fn()
         print(f"PASS {fn.__name__}")
-    print("ALL 5/5 PASSED")
+    print("ALL 6/6 PASSED")

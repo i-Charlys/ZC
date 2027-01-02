@@ -846,6 +846,70 @@ static inline ZcConcStatus zc_spsc_try_pop_u64(ZcSpscChan *ch, uint64_t *out_wor
     return ZC_CONC_OK;
 }
 
+/* Scalar pipes. The value and the mark that says it is there sit in the same
+ * cache line, so a message moves one line from core to core: `ZcSpscChan` moves
+ * two, the consumer's look at `tail` and then the slot.
+ *
+ * `seq` of the slot of position `p` is `2p` when free for `p`, `2p + 1` when it
+ * holds the value of `p`, and `2(p + cap)` once that value was taken. */
+typedef struct {
+    atomic_uint_least64_t seq;
+    uint64_t val;
+} ZcSpscSlot;
+
+/* A small pipe gives each message its own 64 B line; a large one packs four. */
+#define ZC_SPSC_SLOT_STRIDE(cap) ((cap) <= 1024u ? 4u : 1u)
+
+typedef struct {
+    _Alignas(ZC_CACHELINE_ALIGN) ZcSpscSlot *slots; /* cap * stride entries */
+    uint32_t mask;
+    uint32_t stride;
+    _Alignas(ZC_CACHELINE_ALIGN) uint64_t tail; /* the producer's alone */
+    _Alignas(ZC_CACHELINE_ALIGN) uint64_t head; /* the consumer's alone */
+} ZcSpscSlotChan;
+
+static inline ZcConcStatus zc_spsc_slot_init(ZcSpscSlotChan *ch, ZcSpscSlot *slots, uint32_t cap) {
+    if (!ch || !slots || !zc_conc_is_pow2_u32(cap)) {
+        return ZC_CONC_ERR_CAPACITY;
+    }
+    memset(ch, 0, sizeof(*ch));
+    ch->slots  = slots;
+    ch->mask   = cap - 1u;
+    ch->stride = ZC_SPSC_SLOT_STRIDE(cap);
+    for (uint32_t i = 0u; i < cap; ++i) {
+        ZcSpscSlot *s = &slots[(size_t)i * ch->stride];
+        atomic_init(&s->seq, (uint_least64_t)i * 2u);
+        s->val = 0u;
+    }
+    return ZC_CONC_OK;
+}
+
+static inline ZcConcStatus zc_spsc_slot_try_push(ZcSpscSlotChan *ch, uint64_t raw_word) {
+    if (!ch || !ch->slots) return ZC_CONC_ERR_INVALID_ARG;
+    uint64_t t = ch->tail;
+    ZcSpscSlot *s = &ch->slots[(size_t)(t & (uint64_t)ch->mask) * ch->stride];
+    if (atomic_load_explicit(&s->seq, memory_order_acquire) != t * 2u) {
+        return ZC_CONC_ERR_FULL;
+    }
+    s->val = raw_word;
+    atomic_store_explicit(&s->seq, t * 2u + 1u, memory_order_release);
+    ch->tail = t + 1u;
+    return ZC_CONC_OK;
+}
+
+static inline ZcConcStatus zc_spsc_slot_try_pop(ZcSpscSlotChan *ch, uint64_t *out_word) {
+    if (!ch || !ch->slots || !out_word) return ZC_CONC_ERR_INVALID_ARG;
+    uint64_t h = ch->head;
+    ZcSpscSlot *s = &ch->slots[(size_t)(h & (uint64_t)ch->mask) * ch->stride];
+    if (atomic_load_explicit(&s->seq, memory_order_acquire) != h * 2u + 1u) {
+        return ZC_CONC_ERR_EMPTY;
+    }
+    *out_word = s->val;
+    atomic_store_explicit(&s->seq, (h + (uint64_t)ch->mask + 1u) * 2u, memory_order_release);
+    ch->head = h + 1u;
+    return ZC_CONC_OK;
+}
+
 /** Linear-token Wait-Free `O(1)` SPSC push: consumes `tok->active = 0` on success,
     preserves `tok->active = 1` intact if `ZC_CONC_ERR_FULL`. */
 static inline ZcConcStatus zc_spsc_try_push(ZcSpscChan *ch, ZcOwnedExtent *tok) {
