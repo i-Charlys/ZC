@@ -11412,6 +11412,15 @@ class TypeChecker:
             )
         if "zc_flow_open" not in self.extern_fns:
             raise ZcError.single(code="E2001", message='`flow_sum` needs `import "std/flow"`', span=expr.span)
+        from .flow_loops import _reaches_table
+
+        table = _reaches_table(self.prog, info.ast_node.body)
+        if table is not None:
+            raise ZcError.single(
+                code="E5101",
+                message=f"`flow_sum` runs its rule on several threads: it cannot use the table `{table}`",
+                span=expr.span,
+            )
         self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], OpaqueTy("Flow")))
         self._with_extern_arg(False, lambda: self._synth_expr(rule))
         for arg, elem in ((expr.args[2], PrimTy("u64")), (expr.args[3], PrimTy("u8"))):

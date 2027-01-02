@@ -166,6 +166,27 @@ def test_flow_loops() -> None:
             assert not moved and got == plain, (why, moved, got, plain)
             assert "W5002" in said and why in said, (why, said)
 
+        # a rule written by hand runs on several threads too
+        (d / "hand.zc").write_text(
+            PROGRAM.split("fn run(")[0]
+            + """#[caps()]
+fn counts(lines: const u8[], totals: u64[]) {
+    totals[0] += note(u64(len(lines)))
+}
+
+fn main() -> i32 ! i32 {
+    f := flow_open("x")?
+    t := [0u64; 1]
+    b := [0u8; 64]
+    _ := flow_sum(f, counts, t, b)
+    flow_close(f)
+    0
+}
+"""
+        )
+        built = subprocess.run(ZC_BIN + ["hand.zc", "-o", "hand", "--emit-c", "hand.c"], capture_output=True, text=True, cwd=str(d))
+        assert built.returncode != 0 and "cannot use the table `Seen`" in built.stdout + built.stderr, built
+
 
 if __name__ == "__main__":
     test_flow_loops()
