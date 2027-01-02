@@ -686,7 +686,7 @@ results do not change.
 
 ### Columns that only pay for the bytes they use
 
-Write `i64`. When ZC can see every use of a table, its `i64` columns are stored in
+Write `i64`, `i32` or `u32`. When ZC can see every use of a table, those columns are stored in
 blocks (`csrc/zc_col.h`): each block keeps `base + delta` on 0, 1, 2, 4 or 8 bytes and
 widens by itself. Nothing changes in the program, only its memory and speed.
 
@@ -697,7 +697,8 @@ widens by itself. Nothing changes in the program, only its memory and speed.
   column stays a plain array.
 * Blocks are chosen only if every loop over the table that reads or writes the column is
   one they run faster: sums whose terms read one column (`s += e.x`, `s -= e.x * 3`,
-  `if e.k > 0 { s += e.x }`) and `e.x += k` or `e.x -= k` for a constant or a local.
+  `s += e.hp as i64`, `if e.k > 0 { s += e.x }`, one accumulator per sum) and `e.x += k`
+  or `e.x -= k`, checked or wrapping, for a constant or a local of the column's type.
   Any other body (a cap, `e.x += e.v`, a product of two columns, a call) keeps plain
   arrays, because walking rows through blocks was measured up to 2.8 times slower.
 * Overflow is still checked: once for 512 rows when the block's range allows it,

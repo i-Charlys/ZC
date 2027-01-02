@@ -169,20 +169,6 @@ static int check_pairs(void) {
                     CHECK((v < 0 ? 0u - (uint64_t)v : (uint64_t)v) <= (top ? top : 1u));
                 }
             }
-            /* `+= d` in place, all or nothing, only on blocks of width 8 */
-            int64_t d = rng() % 3u ? (int64_t)(rng() % 2001u) - 1000 : rng() % 2u ? INT64_MAX : INT64_MIN;
-            bool wide = x.meta[first >> ZC_COL_BLOCK_LOG2].width == 8u, fits = true;
-            for (uint32_t k = 0u; k < n; ++k) {
-                int64_t v;
-                fits &= zc_col_add_i64(shadow[first + k], d, &v);
-            }
-            CHECK(zc_col_add_chunk(&x, first, n, d) == (wide && fits));
-            if (wide && fits && rng() % 2u) zc_col_sub_chunk(&x, first, n, d);
-            else if (wide && fits) for (uint32_t k = 0u; k < n; ++k) shadow[first + k] += d;
-            for (uint32_t k = 0u; k < n; ++k) {
-                int64_t v;
-                CHECK(zc_col_get(&x, first + k, &v) == ZC_COL_OK && v == shadow[first + k]);
-            }
         }
         zc_col_close(&x);
         zc_col_close(&y);
@@ -190,8 +176,113 @@ static int check_pairs(void) {
     return 0;
 }
 
+/* `+= d` on whole blocks, checked and wrapping, for each column type. */
+static int check_adds(void) {
+    static const int64_t limits[3][2] = {{INT64_MIN, INT64_MAX}, {INT32_MIN, INT32_MAX}, {0, UINT32_MAX}};
+    for (int seed = 0; seed < 240; ++seed) {
+        rng_s = 0x9E3779B97F4A7C15ull * (uint64_t)(seed + 1) + 1u;
+        int type = seed % 3, kind = (seed / 3) % 5;
+        int64_t tmin = limits[type][0], tmax = limits[type][1];
+        uint64_t span = (uint64_t)tmax - (uint64_t)tmin; /* 2^bits - 1 */
+        ZcCol c;
+        CHECK(zc_col_open(&c, ROWS) == ZC_COL_OK);
+        if (type) zc_col_limit(&c, tmin, tmax);
+        uint64_t rows = seed % 2 ? 1u + rng() % (2u * ZC_COL_BLOCK) : ZC_COL_BLOCK + 100u;
+        int64_t centre = rng() % 2u ? (rng() % 2u ? tmin : tmax) : 0;
+        for (uint64_t i = 0u; i < rows; ++i) {
+            /* a value of the type: around a centre, or anywhere */
+            uint64_t off = kind == 0 ? 0u : kind == 1 ? rng() % 200u : kind == 2 ? rng() % 60000u
+                         : kind == 3 ? rng() % 3000000u : rng();
+            int64_t v = (int64_t)((uint64_t)centre + (rng() % 2u ? off : 0u - off));
+            if (type == 1) v = (int32_t)(uint32_t)(uint64_t)v;
+            if (type == 2) v = (int64_t)(uint32_t)(uint64_t)v;
+            CHECK(zc_col_push(&c, v) == ZC_COL_OK);
+            shadow[i] = v;
+        }
+        for (int op = 0; op < 60; ++op) {
+            uint64_t first = rng() % ((rows + ZC_COL_BLOCK - 1u) / ZC_COL_BLOCK) * ZC_COL_BLOCK;
+            uint64_t end = first + ZC_COL_BLOCK < rows ? first + ZC_COL_BLOCK : rows;
+            uint64_t pick = rng() % 6u;
+            int64_t d = pick < 3u ? (int64_t)(rng() % 2001u) - 1000
+                      : pick == 3u ? (int64_t)(rng() % span)
+                      : pick == 4u ? -(int64_t)(rng() % span)
+                                   : (rng() % 2u ? tmax : tmin);
+            if (rng() % 4u == 0u && type) {
+                /* land the block's extreme value on a limit, or just past it */
+                bool up = rng() % 2u;
+                int64_t edge = shadow[first];
+                for (uint64_t k = first; k < end; ++k) {
+                    if (up ? shadow[k] > edge : shadow[k] < edge) edge = shadow[k];
+                }
+                d = up ? tmax - edge + (int64_t)(rng() % 2u) : tmin - edge - (int64_t)(rng() % 2u);
+            }
+            switch (rng() % 4u) {
+            case 0:
+            case 1: {
+                /* checked: all rows or none */
+                bool fits = true;
+                for (uint64_t k = first; k < end; ++k) {
+                    int64_t r = 0;
+                    fits &= zc_col_add_i64(shadow[k], d, &r) && r >= tmin && r <= tmax;
+                }
+                int how = zc_col_try_add(&c, first, d);
+                /* 32-bit bounds are exact; an i64 window may refuse early */
+                if (type) CHECK(how == (fits ? 1 : 0));
+                if (how) CHECK(fits);
+                if (how && rng() % 4u == 0u) {
+                    zc_col_add_undo(&c, first, d, how);
+                } else if (how) {
+                    zc_col_add_commit(&c, first, d, how);
+                    for (uint64_t k = first; k < end; ++k) shadow[k] += d;
+                }
+                break;
+            }
+            case 2:
+                CHECK(zc_col_wrap_add(&c, first, d));
+                for (uint64_t k = first; k < end; ++k) {
+                    uint64_t r = (uint64_t)shadow[k] + (uint64_t)d;
+                    shadow[k] = type == 1 ? (int64_t)(int32_t)(uint32_t)r
+                              : type == 2 ? (int64_t)(uint32_t)r : (int64_t)r;
+                }
+                break;
+            default: {
+                uint64_t i = first + rng() % (end - first);
+                int64_t v = rng() % 2u ? shadow[first + rng() % (end - first)] : rng() % 2u ? tmin : tmax;
+                CHECK(zc_col_set(&c, i, v) == ZC_COL_OK);
+                shadow[i] = v;
+                break;
+            }
+            }
+            for (uint64_t k = first; k < end; ++k) {
+                int64_t v;
+                CHECK(zc_col_get(&c, k, &v) == ZC_COL_OK && v == shadow[k]);
+            }
+            if (type) CHECK(c.meta[first >> ZC_COL_BLOCK_LOG2].width <= 4u);
+        }
+        zc_col_close(&c);
+    }
+    /* a 32-bit window that shifts then misses is re-based, never widened */
+    for (int seed = 1; seed < 3; ++seed) {
+        int type = seed;
+        int64_t tmin = limits[type][0], tmax = limits[type][1];
+        ZcCol c;
+        CHECK(zc_col_open(&c, ROWS) == ZC_COL_OK);
+        zc_col_limit(&c, tmin, tmax);
+        CHECK(zc_col_push(&c, tmin + 100) == ZC_COL_OK && zc_col_push(&c, tmax - 100) == ZC_COL_OK);
+        for (int turn = 0; turn < 20; ++turn) {
+            int how = zc_col_try_add(&c, 0u, 50);
+            CHECK(how == 1);
+            zc_col_add_commit(&c, 0u, 50, how);
+            CHECK(zc_col_set(&c, 0u, tmin) == ZC_COL_OK && zc_col_set(&c, 0u, tmin + 100) == ZC_COL_OK);
+            CHECK(zc_col_set(&c, 1u, tmax - 100) == ZC_COL_OK && c.meta[0].width == 4u);
+        }
+        zc_col_close(&c);
+    }
+    return 0;
+}
+
 int main(void) {
-    if (check_pairs() != 0) return 1;
+    if (check_pairs() != 0 || check_adds() != 0) return 1;
     for (int seed = 1; seed <= 60; ++seed) {
         rng_s = 0x1234567ull * (uint64_t)seed + 1u;
         ZcCol c;

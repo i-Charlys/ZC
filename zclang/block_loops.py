@@ -3,10 +3,12 @@
 A block column knows a window its values lie in. Two kinds of loop body let that
 window settle a chunk without handing its rows out:
 
-  * sums whose terms read one column, `acc += e.x`, `acc -= e.x * k`, possibly
-    under `if e.y > k`: one overflow test for the chunk (`zc_rt_i64_sum_fits`, as
+  * sums whose terms read one column, `acc += e.x`, `acc -= e.x * k` (or
+    `e.x as i64` on an `i32`/`u32` column), possibly under `if e.y > k`: one overflow test for the chunk (`zc_rt_i64_sum_fits`, as
     array sums use), then a kernel over the block's deltas;
-  * `e.x += k` alone: a block where nothing can overflow only gets a new base.
+  * `e.x += k` alone on `i64`, `i32` or `u32` columns, checked or wrapping (as
+    unsigned always is): a block gets a new base, or its deltas are added to in
+    one pass.
 
 Every other body reads and writes rows, and was measured slower on blocks than on
 a plain array, so `block_columns.choose` keeps those columns plain. A chunk a
@@ -22,6 +24,7 @@ from zclang.ast import (
     AssignStmt,
     BinExpr,
     Block,
+    CastExpr,
     ExprStmt,
     FieldExpr,
     ForEachStmt,
@@ -30,7 +33,10 @@ from zclang.ast import (
     LitExpr,
     UnaryExpr,
 )
-from zclang.typesys import I64_TY
+from zclang.typesys import I32_TY, I64_TY, U32_TY
+
+# The column types a block can hold.
+BLOCK_TYPES = (I64_TY, I32_TY, U32_TY)
 
 _MIRROR = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
 
@@ -57,6 +63,7 @@ class Shift:
     column: str
     minus: bool
     value: Any  # loop-invariant expression
+    wrap: bool
 
 
 @dataclass(frozen=True)
@@ -103,11 +110,16 @@ def shortcut(
     def column_of(e: Any) -> Optional[str]:
         return _column(e, stmt.var, columns)
 
+    def invariant(e: Any, ty: Any) -> bool:
+        return _invariant(e, stmt.var, assigned, type_of, is_local, ty)
+
     def factor(e: Any) -> Optional[Factor]:
-        column = column_of(e)
+        # `e.x`, or `e.x as i64` on a narrower column: the block hands out i64 either way.
+        inner = e.expr if isinstance(e, CastExpr) else e
+        column = column_of(inner)
         if column is not None:
-            return Factor(column=column)
-        return Factor(expr=e) if _invariant(e, stmt.var, assigned, type_of, is_local) else None
+            return Factor(column=column) if type_of(e) == I64_TY and type_of(inner) in BLOCK_TYPES else None
+        return Factor(expr=e) if invariant(e, I64_TY) else None
 
     sums: List[Accumulate] = []
     shifts: List[Shift] = []
@@ -139,14 +151,16 @@ def shortcut(
                 return None
         if op not in ("+", "-", "+%", "-%"):
             return None
+        # Unsigned `+` and `-` wrap in ZC: only signed ones can trap.
         minus, wrap = op.startswith("-"), op.endswith("%")
         if column is not None:
             # A row a condition leaves alone would have to be looked at: not a shift.
-            if condition is not None or not _invariant(value, stmt.var, assigned, type_of, is_local):
+            ty = type_of(st.target)
+            if condition is not None or not invariant(value, ty):
                 return None
             if any(s.column == column for s in shifts):
                 return None
-            shifts.append(Shift(column, minus, value))
+            shifts.append(Shift(column, minus, value, wrap or ty == U32_TY))
             continue
         wrap_mul = False
         parts = [value]
@@ -183,19 +197,24 @@ def _column(e: Any, var: str, columns: Container[str]) -> Optional[str]:
 
 
 def _invariant(
-    e: Any, var: str, assigned: Container[str], type_of: Callable[[Any], Any], is_local: Callable[[str], bool]
+    e: Any,
+    var: str,
+    assigned: Container[str],
+    type_of: Callable[[Any], Any],
+    is_local: Callable[[str], bool],
+    ty: Any,
 ) -> bool:
-    """An `i64` literal, or a local the body does not assign: reading it cannot trap."""
+    """A literal of type `ty`, or such a local the body does not assign: reading it cannot trap."""
     if isinstance(e, UnaryExpr):
-        return e.op == "-" and isinstance(e.operand, LitExpr) and e.operand.kind == "int" and type_of(e) == I64_TY
+        return e.op == "-" and isinstance(e.operand, LitExpr) and e.operand.kind == "int" and type_of(e) == ty
     if isinstance(e, LitExpr):
-        return e.kind == "int" and type_of(e) == I64_TY
+        return e.kind == "int" and type_of(e) == ty
     return (
         isinstance(e, IdentExpr)
         and e.name != var
         and e.name not in assigned
         and is_local(e.name)
-        and type_of(e) == I64_TY
+        and type_of(e) == ty
     )
 
 
@@ -206,6 +225,7 @@ def _condition(
         return None
     for left, right, op in ((cond.left, cond.right, cond.op), (cond.right, cond.left, _MIRROR[cond.op])):
         column = _column(left, var, columns)
-        if column is not None and _invariant(right, var, (), type_of, is_local):
+        ty = type_of(left) if column is not None else None
+        if ty in BLOCK_TYPES and _invariant(right, var, (), type_of, is_local, ty):
             return Condition(column, op, right)
     return None

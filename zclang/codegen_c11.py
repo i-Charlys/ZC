@@ -844,8 +844,8 @@ class _C11Codegen:
         self._situation_sink = situation_sink
         # Filled once the phases are analysed: (table, state, column) -> C name of its ZcCol.
         self._block_cols: Dict[Tuple[str, str, str], str] = {}
-        # Inside a block loop: (row, column) -> C expression of the row's value.
-        self._block_rows: Dict[Tuple[str, str], str] = {}
+        # Inside a block loop: (row, column) -> C expressions that read and write the row's value.
+        self._block_rows: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self._situation_seen: List[object] = []
         self._threaded_table_loops = situations and table_loops_may_run_in_parallel(prog.items)
         self.uses_lazy_rows = False
@@ -15502,7 +15502,7 @@ class _C11Codegen:
                 if isinstance(expr.target, IdentExpr):
                     held = self._block_rows.get((expr.target.name, expr.field))
                     if held is not None:
-                        return held
+                        return held[0]
                     ptr = self._direct_cols.get((expr.target.name, expr.field))
                     if ptr is not None:
                         return f"zc_tbl_{tm}_load_col_{cid}({ptr}, ({rv_val}).dense_idx)"
@@ -21711,7 +21711,7 @@ class _C11Codegen:
             self._table_patch_bytes[tname] = poff
 
     def _emit_block_col_accessors(
-        self, defs: List[str], tm: str, cid: int, blocks: List[Tuple[int, str]]
+        self, defs: List[str], tm: str, cid: int, c_ty: str, blocks: List[Tuple[int, str]]
     ) -> None:
         """Same getter and setter names as a plain column, over one ZcCol per state."""
         for _sid, sym in blocks:
@@ -21719,16 +21719,16 @@ class _C11Codegen:
         names = ("", "raw_") if self.uses_zc20_phases else ("",)
         for raw in names:
             defs.append(
-                f"static inline ZC_MAYBE_UNUSED int64_t zc_tbl_{tm}_{raw}get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_{raw}get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
             )
             defs.append("    int64_t v = 0;")
             defs.append("    (void)tbl;")
             for sid, sym in blocks:
                 defs.append(f"    if (st == {sid}u) {{ (void)zc_col_get(&{sym}, di, &v); }}")
-            defs.append("    return v;")
+            defs.append(f"    return ({c_ty})v;")
             defs.append("}")
             defs.append(
-                f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_{raw}set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, int64_t v) {{"
+                f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_{raw}set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
             )
             defs.append("    (void)tbl;")
             for sid, sym in blocks:
@@ -21861,7 +21861,7 @@ class _C11Codegen:
                     and (tname, st.name, col.name) in self._block_cols
                 ]
                 if blocks:
-                    self._emit_block_col_accessors(defs, tm, cid, blocks)
+                    self._emit_block_col_accessors(defs, tm, cid, c_ty, blocks)
                     continue
                 defs.append(
                     f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
@@ -21943,9 +21943,15 @@ class _C11Codegen:
             defs.append(f"static ZC_MAYBE_UNUSED void zc_tbl_{tm}_init(void) {{")
             defs.append(f"    if (zc_tbl_{tm}_ready) {{ return; }}")
             defs.append(f"    zc_tbl_{tm}_init_instance(&zc_tbl_{tm}, zc_tbl_{tm}_arena, sizeof(zc_tbl_{tm}_arena));")
-            for (bt, _bs, _bc), sym in self._block_cols.items():
-                if bt == tname:
-                    defs.append(f"    zc_rt_assert(zc_col_open(&{sym}, UINT64_C({tinfo.capacity})) == ZC_COL_OK, \"column reserve\");")
+            for (bt, bs, bc), sym in self._block_cols.items():
+                if bt != tname:
+                    continue
+                defs.append(f"    zc_rt_assert(zc_col_open(&{sym}, UINT64_C({tinfo.capacity})) == ZC_COL_OK, \"column reserve\");")
+                limits = {"int32_t": "INT32_MIN, INT32_MAX", "uint32_t": "0, UINT32_MAX"}.get(
+                    self._c_val_type(tinfo.state_map[bs].col_map[bc].ty)
+                )
+                if limits:
+                    defs.append(f"    zc_col_limit(&{sym}, {limits});")
             defs.append(f"    zc_tbl_{tm}_ready = true;")
             defs.append("}")
 
@@ -22918,7 +22924,9 @@ class _C11Codegen:
         saved_writes = self._situation_writes
         outer_held = dict(self._block_rows)
         for col, _sym, _buf, rows, _written in held:
-            self._block_rows[(stmt.var, col)] = f"{rows}[{di_tmp} - {first}]"
+            slot = f"{rows}[{di_tmp} - {first}]"
+            col_c = self._c_val_type(sinfo.col_map[col].ty)
+            self._block_rows[(stmt.var, col)] = (slot if col_c == "int64_t" else f"(({col_c}){slot})", slot)
         if sit is not None:
             self._emit_situation_lookup(sit, fe, sinfo, row_c, di_tmp, stop)
         for sub_st in stmt.body.stmts:
@@ -22977,7 +22985,7 @@ class _C11Codegen:
             self._emit_line(f"const int {how} = zc_col_match_range({_col(cond.column)}, {first}, {rng});")
             self._emit_line(f"if ({how} == 0) {{ continue; }}")
         if short.shifts:
-            self._emit_block_shifts(short, _col, _value, first, many, done)
+            self._emit_block_shifts(short, _col, _value, first, done)
         elif cond is None:
             self._emit_block_sums(short.sums, _col, _value, first, many, None)
         elif not any(f.column for a in short.sums for f in a.factors):
@@ -23005,49 +23013,48 @@ class _C11Codegen:
         col: Callable[[str], str],
         value: Callable[[Expr], str],
         first: str,
-        many: str,
         done: str,
     ) -> None:
-        """`e.x += k`: a new base for the block, else the rows added in one pass.
+        """`e.x += k`: a whole block at its first chunk, every column or none.
 
-        `first` still goes chunk by chunk over a shifted block: moving it here
-        makes GCC emit a slower loop for the blocks that are not.
+        `first` still goes chunk by chunk over a block already done: moving it
+        here makes GCC emit a slower loop for the blocks that are not.
         """
         self._emit_line(f"if ({first} < {done}) {{ continue; }}")
-        steps: List[Tuple[str, str]] = []
-        tests: List[str] = []
+        checked: List[Tuple[str, str]] = []
+        wrapping: List[Tuple[str, str]] = []
+        tests = [f"({first} & (ZC_COL_BLOCK - 1u)) == 0u"]
         for sh in short.shifts:
             step = self._fresh_tmp("step")
             self._emit_line(f"int64_t {step} = {value(sh.value)};")
             if sh.minus:
-                # -INT64_MIN does not exist: then the rows are walked as written.
-                tests.append(f"{step} != INT64_MIN")
-                self._emit_line(f"{step} = {step} == INT64_MIN ? {step} : (int64_t)(0u - (uint64_t){step});")
-            steps.append((col(sh.column), step))
-        self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests) or '1'})) {{")
+                # -INT64_MIN does not exist: a checked `-=` then walks the rows.
+                # Wrapping, it is its own opposite.
+                if not sh.wrap:
+                    tests.append(f"{step} != INT64_MIN")
+                self._emit_line(f"{step} = (int64_t)(0u - (uint64_t){step});")
+            (wrapping if sh.wrap else checked).append((col(sh.column), step))
+        self._emit_line(f"if ({' && '.join(tests)}) {{")
         self._indent += 1
-        shiftable = " && ".join(f"zc_col_can_shift({sym}, {first}, {step})" for sym, step in steps)
-        self._emit_line(f"if (({first} & (ZC_COL_BLOCK - 1u)) == 0u && {shiftable}) {{")
-        self._indent += 1
-        for sym, step in steps:
-            self._emit_line(f"zc_col_shift({sym}, {first}, {step});")
+        # A checked step that may overflow leaves every column as it was for the
+        # loop that traps on the right row.
+        hows: List[str] = []
+        for sym, step in checked:
+            how = self._fresh_tmp("how")
+            self._emit_line(f"const int {how} = zc_col_try_add({sym}, {first}, {step});")
+            self._emit_line(f"if ({how}) {{")
+            self._indent += 1
+            hows.append(how)
+        for (sym, step), how in zip(checked, hows):
+            self._emit_line(f"zc_col_add_commit({sym}, {first}, {step}, {how});")
+        for sym, step in wrapping:
+            self._emit_line(f"zc_rt_assert(zc_col_wrap_add({sym}, {first}, {step}), \"column store\");")
         self._emit_line(f"{done} = (uint64_t){first} + ZC_COL_BLOCK;")
         self._emit_line("continue;")
-        self._indent -= 1
-        self._emit_line("}")
-        # A block of width 8 holds the values themselves: add in place, or leave
-        # every column as it was for the loop that traps on the right row.
-        adds = [f"zc_col_add_chunk({sym}, {first}, {many}, {step})" for sym, step in steps]
-        undo = [f"zc_col_sub_chunk({sym}, {first}, {many}, {step});" for sym, step in steps]
-        for i, add in enumerate(adds):
-            self._emit_line(f"if ({add}) {{")
-            self._indent += 1
-        self._emit_line("continue;")
-        for i in reversed(range(len(adds))):
+        for (sym, step), how in reversed(list(zip(checked, hows))):
             self._indent -= 1
             self._emit_line("}")
-            if i:
-                self._emit_line(undo[i - 1])
+            self._emit_line(f"zc_col_add_undo({sym}, {first}, {step}, {how});")
         self._indent -= 1
         self._emit_line("}")
 
@@ -23234,7 +23241,7 @@ class _C11Codegen:
         return plan, cache, lazy
 
     def _choose_block_columns(self, situations: bool, sink: Optional[List[Dict[str, Any]]]) -> None:
-        """Pick the `i64` columns stored in blocks (see `block_columns.py`)."""
+        """Pick the integer columns stored in blocks (see `block_columns.py`)."""
 
         def situation_of(loop: ForEachStmt) -> Optional[int]:
             plan, _why = self._purity.plan(loop, lambda n: n not in self.tc.consts)
@@ -23455,7 +23462,7 @@ class _C11Codegen:
             old_tmp = self._fresh_tmp("oldv")
             loaded = self._direct_cols.get((row_name, target.field))
             if (row_name, target.field) in self._block_rows:
-                old_val = self._block_rows[(row_name, target.field)]
+                old_val = self._block_rows[(row_name, target.field)][0]
             elif loaded is not None:
                 old_val = f"zc_tbl_{tm}_load_col_{cid}({loaded}, {rv_tmp}.dense_idx)"
             else:
@@ -23473,7 +23480,7 @@ class _C11Codegen:
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, -1);")
         store = self._direct_stores.get((row_name, target.field))
         if (row_name, target.field) in self._block_rows:
-            self._emit_line(f"{self._block_rows[(row_name, target.field)]} = {new_tmp};")
+            self._emit_line(f"{self._block_rows[(row_name, target.field)][1]} = {new_tmp};")
         elif store is not None:
             ptr, each = store
             self._emit_line(f"zc_tbl_{tm}_store_col_{cid}({ptr}, {rv_tmp}.dense_idx, {new_tmp});")

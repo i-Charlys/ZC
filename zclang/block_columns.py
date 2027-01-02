@@ -49,7 +49,7 @@ from zclang.ast import (
     UnaryExpr,
     WhileStmt,
 )
-from zclang.block_loops import shortcut
+from zclang.block_loops import BLOCK_TYPES, shortcut
 from zclang.situations import table_loops_may_run_in_parallel
 
 MIN_ROWS = 65536
@@ -130,7 +130,7 @@ def choose(
     tables_in_waves: Set[str],
     situation_cost: int,
 ) -> List[ColumnChoice]:
-    """One verdict per `i64` column of the program.
+    """One verdict per `i64`, `i32` or `u32` column of the program.
 
     `situation_of(loop)` is the cost of a row if the loop can run per distinct
     situation, else None; pass None when situations are off. The code generator
@@ -190,7 +190,7 @@ def choose(
         decls.update({("", c.name): c for c in tdef.columns})
         for state in tinfo.states:
             for col in state.columns:
-                if str(col.ty) != "i64":
+                if col.ty not in BLOCK_TYPES:
                     continue
                 decl = decls.get((state.name, col.name)) or decls.get(("", col.name))
                 why = refused.get(name, "")

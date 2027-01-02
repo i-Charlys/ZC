@@ -1,5 +1,5 @@
 /*
- * zc_col.h - i64 column that only pays for the bytes its values need.
+ * zc_col.h - i64, i32 or u32 column that only pays for the bytes its values need.
  *
  * Rows are cut in blocks of one OS page of rows. Each block stores
  * `base + delta` with deltas of 0, 1, 2, 4 or 8 bytes (0: every row equals
@@ -80,6 +80,8 @@ typedef struct ZcColMeta {
     int64_t base;    /* lower bound of the block; 0 when width is 8 */
     uint8_t width;   /* delta bytes: 0, 1, 2, 4 or 8 */
     uint8_t rebased; /* re-bases since the width last changed */
+    uint8_t bounded; /* `lo` and `hi` are right: no row was written since */
+    uint32_t lo, hi; /* least and greatest delta, for a width below 8 */
     uint8_t pad[6];
 } ZcColMeta;
 
@@ -91,6 +93,8 @@ typedef struct ZcCol {
     uint64_t len;
     uint64_t max_rows;
     size_t blocks;
+    int64_t tmin, tmax; /* the limits of the column's type */
+    unsigned widest;    /* bytes of that type: 4 or 8 */
 } ZcCol;
 
 ZC_COL_FN uint64_t zc_col_mask(unsigned width) {
@@ -160,6 +164,9 @@ ZC_COL_FN int zc_col_open(ZcCol *c, uint64_t max_rows) {
     c->meta = (ZcColMeta *)(void *)(c->data + data_len);
     c->max_rows = max_rows;
     c->blocks = blocks;
+    c->tmin = INT64_MIN;
+    c->tmax = INT64_MAX;
+    c->widest = 8u;
 #if defined(_WIN32)
     if (VirtualAlloc(c->meta, meta_len, MEM_COMMIT, PAGE_READWRITE) == NULL) {
         VirtualFree(m, 0, MEM_RELEASE);
@@ -172,6 +179,13 @@ ZC_COL_FN int zc_col_open(ZcCol *c, uint64_t max_rows) {
     (void)madvise(c->data, data_len, MADV_NOHUGEPAGE);
 #endif
     return ZC_COL_OK;
+}
+
+/* The values are i32 or u32: no block ever takes more than 4 bytes a row. */
+ZC_COL_FN void zc_col_limit(ZcCol *c, int64_t tmin, int64_t tmax) {
+    c->tmin = tmin;
+    c->tmax = tmax;
+    c->widest = 4u;
 }
 
 ZC_COL_FN void zc_col_close(ZcCol *c) {
@@ -216,6 +230,7 @@ ZC_COL_FN void zc_col_recode(ZcCol *c, size_t b, unsigned width, int64_t base) {
     }
     m->width = (uint8_t)width;
     m->base = base;
+    m->bounded = 0u;
 }
 
 /* `v` does not fit block `b`: take the real bounds, then a new base and width. */
@@ -239,7 +254,7 @@ ZC_COL_FN int zc_col_refit(ZcCol *c, size_t b, int64_t v) {
     while (w < 8u && span > zc_col_mask(w)) w *= 2u;
     /* After 8 re-bases at one width, ask for 1/8 of slack: a window that
      * drifts would otherwise be rewritten at every step. */
-    if (w == old && m->rebased >= 8u && w < 8u && span > zc_col_mask(w) - zc_col_mask(w) / 8u) {
+    if (w == old && m->rebased >= 8u && w < c->widest && span > zc_col_mask(w) - zc_col_mask(w) / 8u) {
         w *= 2u;
     }
     if (!zc_col_commit(c, b, w)) return ZC_COL_ENOMEM;
@@ -249,7 +264,9 @@ ZC_COL_FN int zc_col_refit(ZcCol *c, size_t b, int64_t v) {
         m->rebased++;
     }
     int64_t base = 0;
-    if (w < 8u) {
+    if (w == 4u && c->widest == 4u) {
+        base = c->tmin; /* the whole type: this block is never re-based again */
+    } else if (w < 8u) {
         /* Centre the values in the window so both directions have room. */
         int64_t slack = (int64_t)((zc_col_mask(w) - span) / 2u);
         int64_t top = INT64_MAX - (int64_t)zc_col_mask(w);
@@ -269,6 +286,7 @@ ZC_COL_FN int zc_col_store(ZcCol *c, uint64_t i, int64_t v) {
         int rc = zc_col_refit(c, b, v);
         if (rc != ZC_COL_OK) return rc;
     }
+    m->bounded = 0u;
     if (m->width != 0u) {
         zc_col_write(zc_col_at(c, b, j * m->width), m->width, 0u,
                      (uint64_t)v - (uint64_t)m->base);
@@ -310,7 +328,7 @@ ZC_COL_FN void zc_col_load(const ZcCol *c, uint64_t first, uint32_t n, int64_t *
 ZC_COL_FN int zc_col_save(ZcCol *c, uint64_t first, uint32_t n, const int64_t *in) {
     size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
     size_t j = (size_t)first & (ZC_COL_BLOCK - 1u);
-    const ZcColMeta *m = &c->meta[b];
+    ZcColMeta *m = &c->meta[b];
     uint64_t base = (uint64_t)m->base;
     uint64_t any = 0u;
     for (uint32_t i = 0u; i < n; ++i) any |= (uint64_t)in[i] - base;
@@ -323,6 +341,7 @@ ZC_COL_FN int zc_col_save(ZcCol *c, uint64_t first, uint32_t n, const int64_t *i
         return ZC_COL_OK;
     }
     if (m->width == 0u) return ZC_COL_OK;
+    m->bounded = 0u;
     uint8_t *p = zc_col_at(c, b, j * m->width);
     switch (m->width) {
     case 1:
@@ -609,28 +628,119 @@ ZC_COL_FN void zc_col_shift(ZcCol *c, uint64_t first, int64_t d) {
     m->base = (int64_t)((uint64_t)m->base + (uint64_t)d);
 }
 
-/* `+= d` in place over rows of a block of width 8: false, with the rows as they
- * were, if the block is narrower or a row overflows. One pass, vectorized. */
-ZC_COL_FN bool zc_col_add_chunk(ZcCol *c, uint64_t first, uint32_t n, int64_t d) {
-    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
-    if (c->meta[b].width != 8u) return false;
-    zc_col_u64 *p = (zc_col_u64 *)(void *)zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * 8u);
-    uint64_t k = (uint64_t)d, out = 0u;
-    for (uint32_t i = 0u; i < n; ++i) {
-        uint64_t a = p[i], r = a + k;
-        out |= (r ^ a) & (r ^ k); /* its top bit: the sign flipped away from both */
-        p[i] = r;
+/* ---- `+= d` on a whole block --------------------------------------------- */
+
+/* Least and greatest delta of the rows of a block narrower than 8 bytes, read
+ * once after writes: a base that moves leaves them right. */
+ZC_COL_FN void zc_col_bound(ZcCol *c, size_t b) {
+    ZcColMeta *m = &c->meta[b];
+    size_t n = zc_col_rows_in(c, b), w = m->width;
+    uint32_t lo = UINT32_MAX, hi = 0u;
+    if (w == 0u) lo = 0u;
+    for (size_t at = 0u; at < n * w; at += ZC_COL_BLOCK) {
+        size_t rows = (n * w - at < ZC_COL_BLOCK ? n * w - at : ZC_COL_BLOCK) / w;
+        const uint8_t *p = zc_col_at(c, b, at);
+        if (w == 1u) {
+            for (size_t i = 0u; i < rows; ++i) {
+                lo = p[i] < lo ? p[i] : lo;
+                hi = p[i] > hi ? p[i] : hi;
+            }
+        } else if (w == 2u) {
+            const zc_col_u16 *q = (const zc_col_u16 *)(const void *)p;
+            for (size_t i = 0u; i < rows; ++i) {
+                lo = q[i] < lo ? q[i] : lo;
+                hi = q[i] > hi ? q[i] : hi;
+            }
+        } else {
+            const zc_col_u32 *q = (const zc_col_u32 *)(const void *)p;
+            for (size_t i = 0u; i < rows; ++i) {
+                lo = q[i] < lo ? q[i] : lo;
+                hi = q[i] > hi ? q[i] : hi;
+            }
+        }
     }
-    if ((out >> 63) == 0u) return true;
-    for (uint32_t i = 0u; i < n; ++i) p[i] -= k;
-    return false;
+    m->lo = lo;
+    m->hi = hi;
+    m->bounded = 1u;
 }
 
-/* Undo a zc_col_add_chunk that returned true. */
-ZC_COL_FN void zc_col_sub_chunk(ZcCol *c, uint64_t first, uint32_t n, int64_t d) {
+/* Add `d`, modulo the width, to every delta of a block of width 4 or 8, a page
+ * at a time. For width 8 the result has its top bit set if a row overflowed
+ * i64: base is 0 there, so the deltas are the values. */
+ZC_COL_FN uint64_t zc_col_add_deltas(ZcCol *c, size_t b, uint64_t d) {
+    ZcColMeta *m = &c->meta[b];
+    size_t n = zc_col_rows_in(c, b), w = m->width;
+    uint64_t out = 0u;
+    m->bounded = 0u;
+    for (size_t at = 0u; at < n * w; at += ZC_COL_BLOCK) {
+        size_t rows = (n * w - at < ZC_COL_BLOCK ? n * w - at : ZC_COL_BLOCK) / w;
+        uint8_t *p = zc_col_at(c, b, at);
+        if (w == 8u) {
+            zc_col_u64 *q = (zc_col_u64 *)(void *)p;
+            for (size_t i = 0u; i < rows; ++i) {
+                uint64_t a = q[i], r = a + d;
+                out |= (r ^ a) & (r ^ d); /* the sign flipped away from both */
+                q[i] = r;
+            }
+        } else {
+            zc_col_u32 *q = (zc_col_u32 *)(void *)p;
+            for (size_t i = 0u; i < rows; ++i) q[i] += (uint32_t)d;
+        }
+    }
+    return out;
+}
+
+/* Every value of the block stays in the column's type once `d` is added. */
+ZC_COL_FN bool zc_col_stays(ZcCol *c, size_t b, int64_t d) {
+    ZcColMeta *m = &c->meta[b];
+    if (m->width >= 8u) return false;
+    if (c->widest == 8u) return zc_col_can_shift(c, (uint64_t)b << ZC_COL_BLOCK_LOG2, d);
+    /* 32-bit values and steps: no sum here leaves i64 */
+    if (!m->bounded) zc_col_bound(c, b);
+    return m->base + (int64_t)m->lo + d >= c->tmin && m->base + (int64_t)m->hi + d <= c->tmax;
+}
+
+/* A checked `+= d` on the block that holds `first`, in two steps, so that a
+ * loop over several columns changes all of them or none. The first answers 0: a
+ * row may overflow and nothing changed; 1: no row does; 2: no row does and `d`
+ * is already added (a block of i64 values on 8 bytes). */
+ZC_COL_FN int zc_col_try_add(ZcCol *c, uint64_t first, int64_t d) {
     size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
-    zc_col_u64 *p = (zc_col_u64 *)(void *)zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * 8u);
-    for (uint32_t i = 0u; i < n; ++i) p[i] -= (uint64_t)d;
+    if (c->meta[b].width == 8u) {
+        if ((zc_col_add_deltas(c, b, (uint64_t)d) >> 63) == 0u) return 2;
+        (void)zc_col_add_deltas(c, b, 0u - (uint64_t)d);
+        return 0;
+    }
+    return zc_col_stays(c, b, d) ? 1 : 0;
+}
+
+ZC_COL_FN void zc_col_add_commit(ZcCol *c, uint64_t first, int64_t d, int how) {
+    if (how == 1) zc_col_shift(c, first, d);
+}
+
+ZC_COL_FN void zc_col_add_undo(ZcCol *c, uint64_t first, int64_t d, int how) {
+    if (how == 2) (void)zc_col_add_deltas(c, (size_t)(first >> ZC_COL_BLOCK_LOG2), 0u - (uint64_t)d);
+}
+
+/* `+= d` wrapping at the type. A block that already spans the whole type adds to
+ * its deltas, which wraps as the values do; else a new base where no value
+ * wraps, else the block is first re-coded over the whole type. False when the
+ * pages cannot be committed. */
+ZC_COL_FN bool zc_col_wrap_add(ZcCol *c, uint64_t first, int64_t d) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    ZcColMeta *m = &c->meta[b];
+    int64_t whole = c->widest == 8u ? 0 : c->tmin;
+    if (m->width != c->widest || m->base != whole) {
+        if (zc_col_stays(c, b, d)) {
+            zc_col_shift(c, first, d);
+            return true;
+        }
+        if (!zc_col_commit(c, b, c->widest)) return false;
+        zc_col_recode(c, b, c->widest, whole);
+        m->rebased = 0u;
+    }
+    (void)zc_col_add_deltas(c, b, (uint64_t)d);
+    return true;
 }
 
 /* ---- Loops over two columns ------------------------------------------------ */

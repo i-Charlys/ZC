@@ -81,6 +81,32 @@ fn main() -> i64 {
 
 HEAD = "table T [cap 70000] { x: i64 }\nfn main() -> i64 {\n    h := T.spawn(1)\n"
 
+# 32-bit columns: `+=` (unsigned wraps), and sums that widen to i64.
+NARROW = """
+import "std/io"
+
+table U [cap 70000] { state A { age: u32, hp: i32 } }
+
+fn main() -> i64 {
+    for i in 0..69000 { _ := U.spawn_A(4294967000u32, (i % 300) as i32 - 100i32) }
+    for _t in 0..9 {
+        for e in U.A { e.age += 100u32; e.hp -= 2i32 }
+        for e in U.A { e.hp = e.hp +% 2000000000i32 }
+        for e in U.A { e.hp = e.hp -% 2000000000i32 }
+    }
+    a := 0
+    h := 0
+    for e in U.A { a += e.age as i64; h += e.hp as i64 }
+    n := 0
+    for e in U.A { if e.hp > 100i32 { n += 1 } }
+    print_i64("age", a)
+    print_i64("hp", h)
+    print_i64("over", n)
+    for e in U.A { e.hp += 2147483600i32 }
+    0
+}
+"""
+
 # name -> (program, part of the reason)
 REFUSED = {
     # the second loop goes by situations, which block writes would not tell
@@ -135,7 +161,7 @@ def main() -> int:
         d = Path(td)
         for name, program, extra in (
             ("loops", LOOPS, ()), ("phases", PHASES, ()), ("phases, no situations", PHASES, ("--no-situations",)),
-            ("trap", TRAP, ()),
+            ("trap", TRAP, ()), ("narrow", NARROW, ()),
         ):
             chosen = zc(program, d, "--dump-columns", *extra).stdout
             if ": blocks" not in chosen:
