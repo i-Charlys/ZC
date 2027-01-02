@@ -2219,6 +2219,7 @@ class TypeChecker:
                         if (
                             efn.name in self.extern_fns
                             and self.extern_fns[efn.name].fn_type == resolved_ext.fn_type
+                            and self.extern_fns[efn.name].is_variadic == resolved_ext.is_variadic
                         ):
                             # Prefer cimport origin so codegen does not emit conflicting extern proto
                             if (
@@ -2875,6 +2876,7 @@ class TypeChecker:
         fn_ty = FnTy(params=tuple(p.ty for p in params), return_type=ret_ty)
         return ExternFnInfo(
             name=efn.name,
+            is_variadic=efn.is_variadic,
             params=tuple(params),
             return_type=ret_ty,
             fn_type=fn_ty,
@@ -8075,10 +8077,23 @@ class TypeChecker:
                     )
                 efn = self.extern_fns[name]
                 self._record_expr(callee, efn.fn_type)
+                named = expr.args
+                # Nothing checks the extra arguments against the format that reads them.
+                if efn.is_variadic and self._raw_depth <= 0:
+                    raise ZcError.single(
+                        code="E2008",
+                        message=f"calling the variadic function `{name}` is only allowed inside a `raw {{ ... }}` block",
+                        span=expr.span,
+                        hint="wrap the call in `raw { ... }`",
+                    )
+                if efn.is_variadic and len(expr.args) >= len(efn.params):
+                    named = expr.args[: len(efn.params)]
+                    for arg in expr.args[len(efn.params) :]:
+                        self._check_variadic_arg(name, arg)
                 self._check_fn_call_args(
                     name,
                     efn.fn_type,
-                    expr.args,
+                    named,
                     expr.span,
                     is_extern=True,
                     def_span=efn.ast_node.span,
@@ -8481,6 +8496,31 @@ class TypeChecker:
             return fn()
         finally:
             self._in_extern_arg = saved
+
+    def _check_variadic_arg(self, fn_name: str, arg: Expr) -> None:
+        """An argument C passes through `...`: its own type decides what is read back."""
+        want: Optional[Type] = None
+        number = arg.operand if isinstance(arg, UnaryExpr) and arg.op == "-" else arg
+        if isinstance(arg, BytesLitExpr):
+            want = CSTR_TY  # a C string, as for a `cstr` parameter
+        elif (
+            isinstance(number, LitExpr)
+            and number.kind == "int"
+            and number.suffix is None
+            and 0 <= number.value < 2**31
+        ):
+            want = I32_TY  # as in C: a small constant is an `int`
+        got = self._with_extern_arg(
+            True, lambda: self._check_expr(arg, want) if want else self._synth_expr(arg)
+        )
+        scalar = is_int_type(got) or is_float_type(got) or got in (BOOL_TY, CSTR_TY)
+        if not (scalar or isinstance(got, PtrTy)):
+            raise ZcError.single(
+                code="E2005",
+                message=f"`{got.pretty()}` cannot be passed to the variadic function `{fn_name}`",
+                span=arg.span,
+                hint="pass a number, a boolean or a raw pointer",
+            )
 
     def _check_fn_call_args(
         self,

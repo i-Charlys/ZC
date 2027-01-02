@@ -235,6 +235,7 @@ class ExternFn(AstNode):
     params: Tuple[Param, ...]
     return_type: Optional[TypeExpr]
     span: SourceSpan
+    is_variadic: bool = False  # the C prototype ends in `, ...`
 
 
 @dataclass(frozen=True)

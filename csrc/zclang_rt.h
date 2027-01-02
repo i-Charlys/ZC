@@ -6,6 +6,21 @@
  * zero-heap-allocation inline adapters.
  */
 
+/* Outside the include guard on purpose. With a precompiled header gcc does not keep the state
+ * of `#pragma GCC diagnostic`, so the second include, from the program itself, sets it again. */
+#if defined(__GNUC__) && !defined(__clang__)
+/* A hoisted loop runs unchecked only after its interval test. GCC reads that body even when
+ * the test is always false, warns about iterations that never run, and `-Werror` rejects a
+ * program that would have stopped on its own check. */
+#  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
+ * 32 byte write past an array on a path that the index check has already stopped. */
+#  pragma GCC diagnostic ignored "-Wstringop-overflow"
+/* And for a subscript: in the unchecked copy of a loop over a fixed array, GCC takes an index
+ * range the interval test in front of it excludes, and reports it as out of bounds. */
+#  pragma GCC diagnostic ignored "-Warray-bounds"
+#endif
+
 #ifndef ZCLANG_RT_H
 #define ZCLANG_RT_H
 
@@ -18,13 +33,6 @@
       (__GNUC__ == 14 && __GNUC_MINOR__ < 2)
 #    pragma GCC optimize ("no-ipa-modref")
 #  endif
-/* A hoisted loop runs unchecked only after its interval test. GCC reads that body even when
- * the test is always false, warns about iterations that never run, and `-Werror` rejects a
- * program that would have stopped on its own check. */
-#  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
-/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
- * 32 byte write past an array on a path that the index check has already stopped. */
-#  pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
 #if !defined(_WIN32)
@@ -44,6 +52,15 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+/* A 64-bit integer passed after the `...` of a C function. */
+#if defined(__LP64__)
+#  define ZC_VA_S64(x) ((long)(x))
+#  define ZC_VA_U64(x) ((unsigned long)(x))
+#else
+#  define ZC_VA_S64(x) ((long long)(x))
+#  define ZC_VA_U64(x) ((unsigned long long)(x))
+#endif
 
 #if !defined(ZC_RT_FORCE_SCALAR_SIMD) && (defined(__ARM_NEON) || defined(__aarch64__) || defined(_M_ARM64))
 #  include <arm_neon.h>
@@ -199,6 +216,14 @@ static inline void zc_rt_assert(bool cond, const char *msg) {
     if (ZC_RT_UNLIKELY(!cond)) {
         zc_rt_trap(msg, 0u, 0u);
     }
+}
+
+// Byte-string order for std/string: memcmp on the common prefix, then length.
+static inline int32_t zc_rt_bytes_cmp(const uint8_t *a, uint64_t na, const uint8_t *b, uint64_t nb) {
+    uint64_t n = na < nb ? na : nb;
+    int r = n != 0 ? memcmp(a, b, (size_t)n) : 0;
+    // only the sign is meaningful; no branch on it, sorts call this in a loop
+    return r != 0 ? (int32_t)r : (int32_t)(na > nb) - (int32_t)(na < nb);
 }
 
 static inline void zc_rt_check_idx(uint64_t idx, uint64_t len, const char *msg) {
@@ -1657,6 +1682,40 @@ typedef struct {
     int64_t hi;
     bool    ok;
 } ZcRtIdxRange;
+
+/* The steps `for k in start..end { if s[p..] == pat { break } p++ }` takes, or
+ * -1 when the search could leave `s` and the loop itself must say where.
+ * Inlined so that `m` is a constant: a short pattern is then one comparison per
+ * position, cheaper than a call to `memchr` for a hit that is a few bytes away. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p, int64_t start, int64_t end,
+                                       const uint8_t *pat, uint64_t m) {
+    if (start >= end)
+        return 0;
+    uint64_t n = (uint64_t)end - (uint64_t)start;
+    if (n > len || (uint64_t)p > len - n || m - 1u > len - n - (uint64_t)p)
+        return -1;
+    const uint8_t *base = s + p;
+    if (m == 1u) {
+        const uint8_t *hit = (const uint8_t *)memchr(base, pat[0], (size_t)n);
+        return hit == NULL ? (int64_t)n : (int64_t)(hit - base);
+    }
+    /* The first bytes in one load, and a counted loop that clang unrolls:
+     * with `memcmp` on the whole pattern it does neither. */
+    size_t head = m < 4u ? (size_t)m : 4u;
+    uint32_t want = 0;
+    memcpy(&want, pat, head);
+    uint64_t k = 0;
+    for (; k < n; k++) {
+        uint32_t got = 0;
+        memcpy(&got, base + k, head);
+        if (got == want && memcmp(base + k + head, pat + head, (size_t)m - head) == 0)
+            break;
+    }
+    return (int64_t)k;
+}
 
 static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
 

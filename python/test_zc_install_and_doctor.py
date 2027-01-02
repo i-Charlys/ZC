@@ -117,7 +117,10 @@ def test_smart_cc_auto_resolution() -> None:
     }
     with mock.patch("zclang.driver.shutil.which", side_effect=lambda k: fake_all.get(k)):
         kind_nat, pref_nat, be_nat = resolve_cc_kind_and_prefix("auto", target=None, resolve_in_path=True)
-        assert (kind_nat, pref_nat, be_nat) == ("gcc", ["/usr/bin/gcc"], "c11")
+        # clang first, except under Windows and for sanitizer builds, which stay on gcc.
+        native = "gcc" if sys.platform == "win32" else "clang"
+        assert (kind_nat, pref_nat, be_nat) == (native, [f"/usr/bin/{native}"], "c11")
+        assert resolve_cc_kind_and_prefix("auto", resolve_in_path=True, sanitize="ubsan")[0] == "gcc"
 
         kind_x, pref_x, be_x = resolve_cc_kind_and_prefix(
             "auto", target="aarch64-linux-musl", resolve_in_path=True

@@ -17,16 +17,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass, fields, is_dataclass, replace
 import re
-from typing import Dict, List, Optional, Set, Tuple
+from typing import Callable, Dict, List, Optional, Set, Tuple
 
 from zclang.c_lift_native64 import _extract_kernel_directives
 from zclang.c_lift_layout import DataObject, LayoutError, ask as ask_layout, compile_data, read_object, string_at
 from zclang.c_lift_ast import (
     CAsmStmt, CAssign, CBinOp, CBlock, CBreak, CCall, CCast, CCharLit, CComma, CContinue,
-    CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CIdent, CIf, CIndex,
-    CBaseTypeNode, CCase, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
-    CSizeof, CStmtExpr, CStrLit, CTernary, CType,
-    CUnaryOp, CVarDecl, CWhile,
+    CDoWhile, CEmptyStmt, CExpr, CExprStmt, CFor, CFuncDecl, CGoto, CIdent, CIf, CIndex,
+    CBaseTypeNode, CCase, CGlobalVar, CInitList, CIntLit, CLabel, CLiftUnit, CMember, CPtrNode, CReturn, CStmt,
+    CSizeof, CStmtExpr, CStrLit, CSwitch, CTernary, CType,
+    COffsetof, CUnaryOp, CVarDecl, CWhile,
 )
 
 FOREVER = "0u64..18446744073709551615u64"
@@ -99,6 +99,30 @@ INT = Ty("i32")
 U64 = Ty("u64")
 BOOL = Ty("bool")
 VOID = Ty("void")
+
+
+_OUT, _IN = Ty("void", 1), Ty("void", 1, True)
+# GCC builtins with a fixed signature. Their names are reserved, so declaring
+# them `extern` with that signature still gets the compiler's own expansion.
+_BUILTINS: Dict[str, Tuple[Tuple[Ty, ...], Ty]] = {
+    "__builtin_unreachable": ((), VOID),
+    "__builtin_trap": ((), VOID),
+    "__builtin_bswap16": ((Ty("u16"),), Ty("u16")),
+    "__builtin_bswap32": ((Ty("u32"),), Ty("u32")),
+    "__builtin_bswap64": ((U64,), U64),
+    "__builtin_memcpy": ((_OUT, _IN, U64), _OUT),
+    "__builtin_memmove": ((_OUT, _IN, U64), _OUT),
+    "__builtin_memset": ((_OUT, INT, U64), _OUT),
+    "__builtin_memcmp": ((_IN, _IN, U64), INT),
+    "__builtin_prefetch": ((_IN,), VOID),
+    "__builtin_isdigit": ((INT,), INT),
+    **{f"__builtin_{op}{size}": ((ty,), INT)
+       for op in ("clz", "ctz", "popcount")
+       for size, ty in (("", Ty("u32")), ("l", U64), ("ll", U64))},
+    **{f"__builtin_ffs{size}": ((ty,), INT)
+       for size, ty in (("", INT), ("l", Ty("i64")), ("ll", Ty("i64")))},
+}
+_OVERFLOW_BUILTINS = {f"__builtin_{op}_overflow": op for op in ("add", "sub", "mul")}
 
 
 def _from_ctype(ct: CType, enums: Optional[Dict[str, str]] = None) -> Ty:
@@ -209,33 +233,142 @@ def _zc_string(c_source: str) -> str:
             return chr(int(esc, 8))
         return _C_ESCAPES[esc]
 
+    # Work on bytes: a character typed as such in the source stands for its UTF-8 bytes.
+    return _zc_bytes(_C_ESCAPE_RE.sub(decode, c_source.encode("utf-8").decode("latin-1")))
+
+
+def _zc_bytes(text: str) -> str:
+    """A ZC string literal holding these bytes (one per character of `text`).
+
+    ZC strings are text, stored as UTF-8, so other byte sequences have no spelling.
+    """
+    try:
+        text = text.encode("latin-1").decode("utf-8")
+    except UnicodeError:
+        raise ZC64Error("string with bytes that are not UTF-8 is not supported yet") from None
     out = []
-    for ch in _C_ESCAPE_RE.sub(decode, c_source):
+    for ch in text:
         if ch in ('"', "\\"):
             out.append("\\" + ch)
         elif ch == "\n":
             out.append("\\n")
         elif ch == "\t":
             out.append("\\t")
-        elif 32 <= ord(ch) < 127:
+        elif 32 <= ord(ch) < 127 or ord(ch) > 127:
             out.append(ch)
-        elif ord(ch) < 256:
-            out.append(f"\\x{ord(ch):02x}")
         else:
-            out.append(ch)
+            out.append(f"\\x{ord(ch):02x}")
     return '"' + "".join(out) + '"'
 
 
-def _ends_in_endless_loop(st) -> bool:
+def _is_test(e: CExpr) -> bool:
+    """True if C gives `e` the type `int` for being a truth value."""
+    if isinstance(e, CBinOp):
+        return e.op in ("==", "!=", "<", ">", "<=", ">=", "&&", "||")
+    return isinstance(e, CUnaryOp) and e.op == "!"
+
+
+def _renamed(node, old: str, new: str):
+    """`node` with every use of the identifier `old` naming `new`."""
+    if isinstance(node, tuple):
+        out = tuple(_renamed(x, old, new) for x in node)
+        return node if all(a is b for a, b in zip(node, out)) else out
+    if isinstance(node, CIdent):
+        return replace(node, name=new) if node.name == old else node
+    if not isinstance(node, (CExpr, CStmt)) or not is_dataclass(node):
+        return node
+    changes = {}
+    for f in fields(node):
+        value = getattr(node, f.name)
+        other = _renamed(value, old, new)
+        if other is not value:
+            changes[f.name] = other
+    return replace(node, **changes) if changes else node
+
+
+def _own_jumps(node, kind):
+    """The `break`s (or `continue`s) in `node` that leave the construct around it."""
+    if isinstance(node, (tuple, list)):
+        for item in node:
+            yield from _own_jumps(item, kind)
+        return
+    if not isinstance(node, (CExpr, CStmt)):
+        return
+    if isinstance(node, kind):
+        yield node
+    if isinstance(node, (CFor, CWhile, CDoWhile)) or kind is CBreak and isinstance(node, CSwitch):
+        return
+    for f in fields(node):
+        yield from _own_jumps(getattr(node, f.name), kind)
+
+
+def _without_last_break(stmts):
+    """The arm without the `break` it ends on, which ends it anyway."""
+    if not stmts:
+        return ()
+    last = stmts[-1]
+    if isinstance(last, CBreak):
+        return stmts[:-1]
+    if isinstance(last, CBlock):
+        return stmts[:-1] + (replace(last, stmts=_without_last_break(last.stmts)),)
+    return stmts
+
+
+def _nested_or_apart(a, b) -> bool:
+    (s1, e1), (s2, e2) = sorted((a[:2], b[:2]))
+    return s1 == s2 or e1 <= s2 or e2 <= e1
+
+
+def _arms(st: CSwitch) -> List[Tuple[list, bool, tuple, bool]]:
+    """`(case values, is default, statements, runs into the next arm)` for each arm."""
+    arms, values, default = [], [], False
+    for case in st.cases:
+        if case.is_default:
+            default = True
+        else:
+            values.append(case.value)
+        if case.falls_through and all(isinstance(x, CEmptyStmt) for x in case.stmts):
+            continue  # a label stacked on the next one, `fallthrough;` included
+        arms.append((values, default, tuple(case.stmts), case.falls_through))
+        values, default = [], False
+    if values or default:
+        arms.append((values, default, (), False))
+    return arms
+
+
+def _is_if_chain(arms) -> bool:
+    """True if no arm reaches the next and `break` only ever ends an arm."""
+    return not any(falls for *_, falls in arms[:-1]) and not any(
+        any(_own_jumps(_without_last_break(stmts), CBreak)) for _, _, stmts, _ in arms
+    )
+
+
+def _surely_returns(st) -> bool:
+    """True if ZC can see that `st` returns on every path.
+
+    C also gets there by an endless loop, a `switch` or a call that never comes
+    back. ZC does not know about those and wants a value after them.
+    """
+    if isinstance(st, CLabel):
+        return st.stmt is not None and _surely_returns(st.stmt)
+    if isinstance(st, CReturn):
+        return True
     if isinstance(st, CBlock):
-        return bool(st.stmts) and _ends_in_endless_loop(st.stmts[-1])
-    if isinstance(st, (CFor, CWhile, CDoWhile)):
-        return st.cond is None or _static_truth(st.cond) is True
+        return bool(st.stmts) and _surely_returns(st.stmts[-1])
+    if isinstance(st, CIf):
+        return st.else_branch is not None and _surely_returns(st.then_branch) and _surely_returns(st.else_branch)
+    if isinstance(st, CSwitch):
+        arms = _arms(st)
+        return (
+            _is_if_chain(arms)
+            and any(default for _, default, _, _ in arms)
+            and all(stmts and _surely_returns(stmts[-1]) for _, _, stmts, _ in arms)
+        )
     return False
 
 
 # Pointer work and asm; everything else the translator writes is checked code.
-_RAW_ONLY = r"\b(?:raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_ptr|asm|asm_volatile|null)\b|\bas \*|\bas const \*"
+_RAW_ONLY = r"\b(?:addr_of|raw_read|raw_write|volatile_read|volatile_write|ptr_add|as_ptr|asm|asm_volatile|null)\b|\bas \*|\bas const \*"
 
 
 _PLAIN_NAME_RE = re.compile(r"[A-Za-z_]\w*")
@@ -287,13 +420,19 @@ class _Fn:
 
     def __init__(self, tr: "Translator", fn: CFuncDecl) -> None:
         self.tr = tr
-        self.fn = fn
+        self.fn = fn = replace(fn, body=tr.hoist_statics(fn.name, fn.body))
         self.ret = tr.by_value(tr.ty(fn.ret_type))
         self.scope: Dict[str, Ty] = {}
         self.struct_locals: Set[str] = set()
         self.pre: List[str] = []
         self.out: List[str] = []
         self.depth = 0
+        self.unchecked = False  # something only `raw` allows, which the text may not show
+        # The loops standing for C loops, `switch`es and `goto`s, innermost last:
+        # `["loop", label once needed]`, `["switch", label]`, `["goto", label, C label, word]`.
+        self.exits: List[list] = []
+        self.targets = {n.label for n in _walk(fn.body) if isinstance(n, CGoto)}
+        self.retries = False  # a backward `goto` left a loop ZC cannot see through
 
     def emit(self, line: str) -> None:
         self.out.append("    " * self.depth + line)
@@ -316,6 +455,7 @@ class _Fn:
             if src.base == "bool" and not src.ptr:
                 return f"{dst.base}({s})"
             if src.is_address:
+                self.unchecked = True
                 addr = f"({s} as u64)"
                 return addr if dst.base == "u64" else f"{dst.base}{addr}"
             return f"{dst.base}({s})"
@@ -334,6 +474,7 @@ class _Fn:
         if ty.base == "bool" and not ty.ptr:
             return s
         if ty.is_address:
+            self.unchecked = True
             return f"(({s} as u64) != 0u64)"
         return f"({s} != {_lit(0, ty)})"
 
@@ -341,11 +482,29 @@ class _Fn:
         s, t, lit = self.expr(e)
         return self.cast(s, t, dst, lit)
 
+    def offset_of(self, e: COffsetof) -> int:
+        """`offsetof(T, a.b)`, from the layout the C compiler gave `T`."""
+        ty, offset = self.ctype(e.target_type), 0
+        for name in e.field.split("."):
+            if ty.base != "struct" or ty.ptr or not _PLAIN_NAME_RE.fullmatch(name):
+                raise ZC64Error(f"unsupported `offsetof(.., {e.field})` in `{self.fn.name}`")
+            agg = self.tr.aggregate(ty.name)
+            member = agg.members.get(name)
+            if member is None or member.bitfield:
+                raise ZC64Error(f"unsupported `offsetof(.., {e.field})` in `{self.fn.name}`")
+            offset += member.offset
+            if name != e.field.split(".")[-1]:
+                ty = self.tr.member_type(agg, name)
+        return offset
+
     def size_of(self, e: CSizeof) -> int:
         """LP64 size of a scalar or pointer; aggregates are refused, not guessed."""
         if e.target_type is not None:
             if e.target_type.array_dims:
                 raise ZC64Error(f"`sizeof` of an array is not supported yet (in `{self.fn.name}`)")
+            ct = e.target_type
+            if ct.kind == "struct" and not (ct.name or ct.inline_fields or ct.ptr_depth):
+                return 0  # GNU C: an empty struct, as in the kernel's `__must_be_array`
             ty = self.ctype(e.target_type)
         else:
             named = e.expr
@@ -453,6 +612,9 @@ class _Fn:
         if isinstance(e, CSizeof):
             size = self.size_of(e)
             return _lit(size, U64), U64, size
+        if isinstance(e, COffsetof):
+            offset = self.offset_of(e)
+            return _lit(offset, U64), U64, offset
         if isinstance(e, CIdent):
             if e.name in self.scope:
                 ty = self.scope[e.name]
@@ -469,13 +631,21 @@ class _Fn:
                 value = self.tr.enum_values[e.name]
                 ty = INT if -(1 << 31) <= value < (1 << 31) else Ty("i64" if value < (1 << 63) else "u64")
                 return _lit(value, ty), ty, value
+            if e.name == "__func__":
+                return self.expr(CStrLit(value=self.fn.name))
+            if e.name in self.tr.defined or e.name in self.tr.prototypes:
+                return self.function_value(e.name)
             raise ZC64Error(f"`{e.name}` is not a local, a parameter or a global in `{self.fn.name}`")
+        if isinstance(e, CStrLit):
+            # C strings are `char *`, though writing through one is undefined.
+            char = "u8" if self.tr.unit.plain_char_unsigned else "i8"
+            return f"(addr_of({_zc_bytes(e.value)}) as *{char})", Ty(char, 1), None
         if isinstance(e, CBinOp):
             return self.binop(e)
         if isinstance(e, CUnaryOp):
             return self.unary(e)
         if isinstance(e, CAssign):
-            return self.assign(e), self.expr(e.target)[1], None
+            return self.assign(e), self.peek(e.target)[1], None  # typing it must not run it again
         if isinstance(e, CCast):
             if e.target_type.kind == "void" and not e.target_type.ptr_depth:
                 s, _, _ = self.expr(e.expr)
@@ -582,9 +752,14 @@ class _Fn:
         else:
             _, base, _ = self.peek(named)
         volatile = inner.is_volatile or base.volatile
-        if volatile and (base.ptr + depth != 1 or base.base in ("struct", "fn")):
+        # `READ_ONCE(p)` reads the pointer `p` itself through `volatile typeof(p) *`.
+        pointer_object = inner.is_volatile and not base.volatile and depth == 1 and base.ptr and not base.is_fnptr
+        if volatile and not pointer_object and (base.ptr + depth != 1 or base.base in ("struct", "fn")):
             raise ZC64Error("`volatile` is only supported behind one pointer to a scalar")
-        return Ty(base.base, base.ptr + depth, base.const or inner.is_const, base.name, base.params, base.ret, volatile)
+        # On a pointer type, `const typeof(p)` makes the pointer const, not what it
+        # points at; ZC's `const` would say the latter.
+        const = base.const or inner.is_const and not base.ptr
+        return Ty(base.base, base.ptr + depth, const, base.name, base.params, base.ret, volatile)
 
     def global_value(self, name: str) -> Tuple[str, Ty, Optional[int]]:
         var = self.tr.use_global(name)
@@ -612,6 +787,23 @@ class _Fn:
             return f"(ptr_add({self.cast(s, t, byte)}, {off}) as {t.zc()})"
         return f"ptr_add({s}, {off})"
 
+    def difference(self, ls: str, lt: Ty, rs: str, rt: Ty) -> Tuple[str, Ty, None]:
+        """`p - q` counts elements, as a `ptrdiff_t`; on `void *` it counts bytes."""
+        element = lt.deref()
+        if element.ptr or element.is_fnptr:
+            size = 8
+        elif element.base == "struct":
+            size = self.tr.aggregate(element.name).size
+        elif element.base == "void":
+            size = 1
+        else:
+            size = 1 if element.base == "bool" else _INT_BITS[element.base][0] // 8
+        a, b = self.cast(ls, lt, U64), self.cast(rs, rt, U64)
+        result = f"i64({a} -% {b})"
+        if size != 1:
+            result = f"({result} / {size}i64)"
+        return result, Ty("i64"), None
+
     def binop(self, e: CBinOp) -> Tuple[str, Ty, Optional[int]]:
         op = e.op
         if op in ("&&", "||"):
@@ -630,6 +822,10 @@ class _Fn:
         if lt.is_address or rt.is_address:
             if op == "+" and lt.ptr and not rt.is_address:
                 return self.offset(ls, lt, self.cast(rs, rt, U64, rl)), lt, None
+            if op == "+" and rt.ptr and not lt.is_address:
+                return self.offset(rs, rt, self.cast(ls, lt, U64, ll)), rt, None
+            if op == "-" and lt.ptr and rt.ptr and not lt.is_fnptr:
+                return self.difference(ls, lt, rs, rt)
             if op == "-" and lt.ptr and not rt.is_address:
                 return self.offset(ls, lt, f"(0u64 -% {self.cast(rs, rt, U64, rl)})"), lt, None
             raise ZC64Error(f"pointer operator `{op}` is not supported in `{self.fn.name}`")
@@ -697,6 +893,9 @@ class _Fn:
                 raise ZC64Error(f"address of a function pointer is not supported yet (in `{self.fn.name}`)")
             return Ty(t.base, t.ptr + 1, t.const, t.name)
 
+        if isinstance(e, CIdent) and e.name not in self.scope and e.name not in self.tr.globals \
+                and (e.name in self.tr.defined or e.name in self.tr.prototypes):
+            return self.function_value(e.name)  # `&f` is `f`
         if isinstance(e, CIdent) and e.name in self.scope:
             ty = self.scope[e.name]
             if e.name in self.struct_locals:
@@ -712,11 +911,14 @@ class _Fn:
                 ty = replace(pointer_to(var.ty), const=not var.mutable)
                 return (f"({s} as {ty.zc()})" if var.ty.is_address else s), ty, None
         if isinstance(e, CMember):
-            ptr, field_ty, count = self.field_ptr(e)
+            ptr, field_ty, count, const = self.field_ptr(e)
+            pt = pointer_to(field_ty)
             if field_ty.is_address:
-                # The field is stored as u64: say what it points at.
-                return f"({ptr} as {pointer_to(field_ty).zc()})", pointer_to(field_ty), None
-            return ptr, pointer_to(field_ty), None
+                # The field is stored as u64: say what it points at. ZC has no
+                # spelling for "only the outer pointer is const", so go through u64.
+                ptr = f"({ptr} as u64)" if const else ptr
+                return f"({ptr} as {pt.zc()})", pt, None
+            return ptr, replace(pt, const=const or pt.const), None
         if isinstance(e, CIndex):
             s, t = self.element(e.base, e.index)
             return s, t, None
@@ -762,7 +964,7 @@ class _Fn:
             s, pty = self.element(t.base, t.index)
             ptr = s
         elif isinstance(t, CMember):
-            ptr, field_ty, count = self.field_ptr(t)
+            ptr, field_ty, count, _ = self.field_ptr(t)
             if count is not None:
                 raise ZC64Error(f"assigning a whole array member is not supported (in `{self.fn.name}`)")
             if field_ty.is_address:
@@ -806,8 +1008,8 @@ class _Fn:
               and self.scope[e.base.name].base == "struct" and not self.scope[e.base.name].ptr):
             s, t = f"as_ptr({_ident(e.base.name)})", Ty("struct", 1, False, self.scope[e.base.name].name)
         elif isinstance(e.base, CMember):
-            s, inner, _ = self.field_ptr(e.base)
-            t = Ty(inner.base, inner.ptr + 1, inner.const, inner.name)
+            s, inner, _, const = self.field_ptr(e.base)
+            t = Ty(inner.base, inner.ptr + 1, inner.const or const and not inner.ptr, inner.name)
         elif isinstance(e.base, CUnaryOp) and e.base.op == "*":
             s, t, _ = self.expr(e.base.operand)
         elif isinstance(e.base, CIndex):
@@ -818,8 +1020,9 @@ class _Fn:
             raise ZC64Error(f"member access on something that is not a struct pointer in `{self.fn.name}`")
         return s, t.name, t.const
 
-    def field_ptr(self, e: CMember) -> Tuple[str, Ty, Optional[int]]:
-        """(ZC pointer to the member, its type, element count if it is an array)."""
+    def field_ptr(self, e: CMember) -> Tuple[str, Ty, Optional[int], bool]:
+        """(ZC pointer to the member, its type, element count if it is an array,
+        whether the struct it is in is const, and so that pointer too)."""
         base, struct_name, const = self.member_base(e)
         agg = self.tr.aggregate(struct_name)
         member = agg.members.get(e.field)
@@ -834,7 +1037,7 @@ class _Fn:
         if not _PLAIN_NAME_RE.fullmatch(base):
             base = f"({base})"  # no temporary: the access may sit behind `&&` or `||`
         if e.field in agg.named:
-            return f"as_ptr({base}.{_ident(e.field)})", ty, count
+            return f"as_ptr({base}.{_ident(e.field)})", ty, count, const
         # Not spelled out in the declaration (array, aggregate, overlap): by offset.
         qual = "const " if const else ""
         if ty.base == "struct" and not ty.ptr:
@@ -845,14 +1048,15 @@ class _Fn:
         bytes_ = f"({base} as {qual}*u8)"
         if member.offset:
             bytes_ = f"ptr_add({bytes_}, {member.offset}u64)"
-        return f"({bytes_} as {qual}*{core})", ty, count
+        return f"({bytes_} as {qual}*{core})", ty, count, const
 
     def member_value(self, e: CMember) -> Tuple[str, Ty, Optional[int]]:
-        ptr, ty, count = self.field_ptr(e)
+        ptr, ty, count, const = self.field_ptr(e)
         if count is not None:  # an array used as a value is a pointer to its first element
             if ty.is_address:
+                ptr = f"({ptr} as u64)" if const else ptr
                 return f"({ptr} as *{ty.zc()})", Ty(ty.base, ty.ptr + 1, ty.const, ty.name), None
-            return ptr, Ty(ty.base, 1, ty.const, ty.name), None
+            return ptr, Ty(ty.base, 1, const or ty.const, ty.name), None
         read = f"{'volatile' if ty.volatile and not ty.ptr else 'raw'}_read({ptr})"
         if ty.is_address:
             return f"({read} as {ty.zc()})", ty, None
@@ -867,14 +1071,21 @@ class _Fn:
                 # GCC may always answer 0; a literal is the one case that is certain.
                 known = int(isinstance(e.args[0], (CIntLit, CCharLit)))
                 return _lit(known, INT), INT, known
+            if callee.name in _OVERFLOW_BUILTINS and len(e.args) == 3:
+                return self.checked_arithmetic(callee.name, e.args)
+            if callee.name in _BUILTINS:
+                params, ret = _BUILTINS[callee.name]
+                return self.builtin(callee.name, params, ret, e.args)
             target = self.tr.defined.get(callee.name)
             if target is not None:
                 self.tr.needed.add(callee.name)
             if target is None:
                 target = self.tr.prototypes.get(callee.name)
                 _require_symbol(callee.name)
-                if target is None or callee.name.startswith("__builtin_") or target.is_variadic:
+                if target is None or callee.name.startswith("__builtin_"):
                     raise ZC64Error(f"call to `{callee.name}`, which is not defined in this file, is not supported yet")
+                if target.is_variadic:
+                    self.tr.variadic.add(callee.name)
                 self.tr.externs[callee.name] = (
                     [self.tr.by_value(self.tr.ty(p.type)) for p in target.params],
                     self.tr.by_value(self.tr.ty(target.ret_type)),
@@ -882,16 +1093,74 @@ class _Fn:
             params = [self.tr.ty(p.type) for p in target.params]
             ret = self.tr.ty(target.ret_type)
             head = _ident(callee.name)
+            variadic = target.is_variadic
         else:
             s, t, _ = self.expr(callee)
             if not t.is_fnptr:
                 raise ZC64Error(f"call through a non function pointer in `{self.fn.name}`")
+            self.unchecked = True  # a bare `f(x)` does not show that it is a pointer
             params, ret = list(t.params), t.ret or VOID
             head = s if re.fullmatch(r"\w+", s) else f"({s})"
-        if len(params) != len(e.args):
+            variadic = False
+        if len(params) != len(e.args) and not (variadic and len(e.args) > len(params)):
             raise ZC64Error(f"argument count mismatch calling `{head}`")
-        args = ", ".join(self.value(a, p) for a, p in zip(e.args, params))
-        return f"{head}({args})", ret, None
+        args = [self.value(a, p) for a, p in zip(e.args, params)]
+        args += [self.variadic_value(a, head) for a in e.args[len(params) :]]
+        return f"{head}({', '.join(args)})", ret, None
+
+    def variadic_value(self, e: CExpr, callee: str) -> str:
+        """An argument passed through `...`, in the type C's default promotions give it."""
+        s, t, lit = self.expr(e)
+        if t.is_fnptr or (t.base == "struct" and not t.ptr) or not (t.ptr or t.base == "bool" or t.is_int):
+            raise ZC64Error(f"cannot pass `{t.zc()}` to the variadic `{callee}` in `{self.fn.name}` yet")
+        return self.cast(s, t, _promote(t), lit)
+
+    def builtin(self, name: str, params: Tuple[Ty, ...], ret: Ty, args) -> Tuple[str, Ty, None]:
+        """A call to a GCC builtin: declared with its own signature, GCC still expands it."""
+        if len(params) != len(args):
+            raise ZC64Error(f"`{name}` with {len(args)} arguments in `{self.fn.name}` is not supported yet")
+        self.tr.externs[name] = (list(params), ret)
+        return f"{name}({', '.join(self.value(a, p) for a, p in zip(args, params))})", ret, None
+
+    def checked_arithmetic(self, name: str, args) -> Tuple[str, Ty, None]:
+        """`__builtin_{add,sub,mul}_overflow`, through the builtin for the result's type.
+
+        The generic one computes in infinite precision. The typed one converts
+        the operands first, so both must already fit that type.
+        """
+        _, pointer, _ = self.peek(args[2])
+        result = pointer.deref() if pointer.ptr and not pointer.is_fnptr else None
+        if result is None or result.ptr or result.base not in ("i32", "u32", "i64", "u64"):
+            raise ZC64Error(f"`{name}` into `{pointer.zc()}` in `{self.fn.name}` is not supported yet")
+        bits, signed = _INT_BITS[result.base]
+        for arg in args[:2]:
+            _, t, lit = self.peek(arg)
+            if lit is not None:
+                fits = -(1 << (bits - 1)) <= lit < (1 << (bits - 1)) if signed else 0 <= lit < (1 << bits)
+            else:
+                width, negative = (1, False) if t.base == "bool" else _INT_BITS.get(t.base, (128, True))
+                fits = not t.ptr and (width <= bits if negative == signed else not negative and width < bits)
+            if not fits:
+                raise ZC64Error(f"`{name}` on mixed types in `{self.fn.name}` is not supported yet")
+        typed = f"__builtin_{'s' if signed else 'u'}{_OVERFLOW_BUILTINS[name]}{'l' if bits == 64 else ''}_overflow"
+        return self.builtin(typed, (result, result, Ty(result.base, 1)), BOOL, args)
+
+    def function_value(self, name: str) -> Tuple[str, Ty, None]:
+        """A function named without being called: the address C can call it by."""
+        target = self.tr.defined.get(name)
+        if target is None:
+            target = self.tr.prototypes[name]
+            _require_symbol(name)
+            if name.startswith("__builtin_") or target.is_variadic:
+                raise ZC64Error(f"address of `{name}` in `{self.fn.name}` is not supported yet")
+        params = [self.tr.by_value(self.tr.ty(p.type)) for p in target.params]
+        ret = self.tr.by_value(self.tr.ty(target.ret_type))
+        if name in self.tr.defined:
+            self.tr.needed.add(name)
+        else:
+            self.tr.externs[name] = (params, ret)
+        ty = Ty("fn", 1, params=tuple(params), ret=ret)
+        return f"(addr_of({_ident(name)}) as {ty.zc()})", ty, None
 
     # -- statements ------------------------------------------------------
 
@@ -906,8 +1175,9 @@ class _Fn:
             for sub in e.exprs:
                 self.effect(sub)
         elif isinstance(e, CCall):
-            s, _, _ = self.call(e)
-            self.pre.append(s)
+            s, t, _ = self.call(e)
+            # Left bare, a value on the last line would become the block's result.
+            self.pre.append(s if t.base == "void" and not t.ptr else f"_ := {s}")
         elif isinstance(e, CStmtExpr):
             s, _, _ = self.statement_expr(e)
             if s:
@@ -917,14 +1187,41 @@ class _Fn:
                 self.pre.append(f"_ := {self.expr(e.expr)[0]}")
             else:
                 self.effect(e.expr)
-        else:
+        elif not self.is_inert(e):
             raise ZC64Error(f"unsupported expression statement {type(e).__name__} in `{self.fn.name}`")
+
+    def is_inert(self, e: CExpr) -> bool:
+        """True if evaluating `e` reads no memory and changes nothing, so it can go.
+
+        Kernel macros leave such statements behind: `typecheck()` compares the
+        addresses of two locals only to make the compiler compare their types.
+        """
+        if isinstance(e, (CIntLit, CCharLit, CSizeof, CStrLit)):
+            return True
+        if isinstance(e, CIdent):
+            return e.name in self.scope and not self.scope[e.name].volatile or e.name in self.tr.enum_values
+        if isinstance(e, CUnaryOp):
+            if e.op == "&":
+                return self.is_inert_place(e.operand)
+            return e.op in ("-", "+", "~", "!") and self.is_inert(e.operand)
+        if isinstance(e, CBinOp):  # no division: it may trap
+            return e.op not in ("/", "%") and self.is_inert(e.left) and self.is_inert(e.right)
+        if isinstance(e, CCast):
+            return self.is_inert(e.expr)
+        return False
+
+    def is_inert_place(self, e: CExpr) -> bool:
+        """True if taking the address of `e` is only arithmetic on inert values."""
+        if isinstance(e, CIdent):
+            return True
+        if isinstance(e, CMember):
+            return self.is_inert(e.base) if e.is_arrow else self.is_inert_place(e.base)
+        return False
 
     def block(self, st: CStmt) -> None:
         self.depth += 1
         outer = dict(self.scope)
-        for sub in st.stmts if isinstance(st, CBlock) else (st,):
-            self.stmt(sub)
+        self.sequence(st.stmts if isinstance(st, CBlock) else (st,))
         self.scope = outer
         self.depth -= 1
 
@@ -934,8 +1231,11 @@ class _Fn:
         if st.type.array_dims:
             self.declare_array(st)
             return
+        if st.type.kind == "struct" and st.type.name == "__auto_type" and not st.type.ptr_depth:
+            self.declare_inferred(st)
+            return
         if st.type.kind == "struct" and not st.type.name and st.type.inline_fields:
-            ty = self.tr.anonymous_struct(st.type, st.span.line)
+            ty = self.tr.anonymous_struct(st.type, st.span.line, self.ctype)
         else:
             ty = self.ctype(st.type)
         name = _ident(st.name)
@@ -951,6 +1251,20 @@ class _Fn:
         self.flush()
         self.scope[st.name] = ty
         self.emit(f"{name}: {ty.zc()} := {init}")
+
+    def declare_inferred(self, st: CVarDecl) -> None:
+        """`__auto_type x = e;`: the type of `e`, as a value."""
+        if st.init is None or isinstance(st.init, CInitList):
+            raise ZC64Error(f"`__auto_type {st.name}` without a value in `{self.fn.name}`")
+        s, t, lit = self.expr(st.init)
+        if t.base == "struct" and not t.ptr:
+            raise ZC64Error(f"`__auto_type` of a struct is not supported yet (`{st.name}`)")
+        # ZC types a comparison `bool`; in C it is an `int`.
+        dst = INT if t.base == "bool" and not t.ptr and _is_test(st.init) else replace(t, count=None)
+        value = self.cast(s, t, dst, lit)
+        self.flush()
+        self.scope[st.name] = dst
+        self.emit(f"{_ident(st.name)}: {dst.zc()} := {value}")
 
     def declare_array(self, st: CVarDecl) -> None:
         dims = st.type.array_dims
@@ -1073,6 +1387,8 @@ class _Fn:
         if has_continue and late:
             flag = self.tr.fresh("_again")
             self.emit(f"{flag} := false")
+        header = len(self.out)
+        exit_ = ["loop", None]
         self.emit(f"for _ in {FOREVER} {{")
         self.depth += 1
         if flag:
@@ -1089,7 +1405,11 @@ class _Fn:
         if cond is not None and test_first:
             self.stop_unless(cond)
         self.depth -= 1
+        self.exits.append(exit_)
         self.block(body)
+        self.exits.pop()
+        if exit_[1]:
+            self.out[header] = self.out[header].replace("for ", f"{exit_[1]}: for ", 1)
         self.depth += 1
         if not flag:
             if step is not None:
@@ -1107,12 +1427,200 @@ class _Fn:
         self.emit("    stop")
         self.emit("}")
 
+    def switch(self, st: CSwitch) -> None:
+        if st.nested_cases:
+            raise ZC64Error(f"`case` label inside a nested statement in `{self.fn.name}` is not supported yet")
+        outer = dict(self.scope)
+        for sub in st.body.stmts if st.body else ():
+            # Before the first label only a declaration means anything: nothing runs there.
+            if isinstance(sub, CVarDecl) and sub.init is None:
+                self.declare(sub)
+            elif not isinstance(sub, CEmptyStmt):
+                raise ZC64Error(f"statement before the first `case` in `{self.fn.name}` is not supported")
+        arms = _arms(st)
+        declared: Set[str] = set()
+        for _, _, stmts, _ in arms:
+            if declared and any(isinstance(n, CIdent) and n.name in declared for n in _walk(stmts)):
+                raise ZC64Error(f"variable shared between `case` arms in `{self.fn.name}` is not supported yet")
+            declared |= {x.name for x in stmts if isinstance(x, CVarDecl)}
+        s, t, lit = self.expr(st.expr)
+        if not t.is_int and t.base != "bool" or t.ptr:
+            raise ZC64Error(f"`switch` on `{t.zc()}` in `{self.fn.name}` is not supported")
+        kind = _promote(t)
+        subject = self.cast(s, t, kind, lit)
+        self.flush()
+        if not (re.fullmatch(r"\w+", subject) and subject in self.scope):
+            name = self.tr.fresh("_sw")
+            self.emit(f"{name} := {subject}")
+            subject = name
+        tests = [" || ".join(self.case_test(subject, v, kind) for v in values) for values, *_ in arms]
+        if _is_if_chain(arms):
+            self.switch_as_if(arms, tests)
+        else:
+            self.switch_with_fallthrough(arms, tests)
+        self.scope = outer
+
+    def case_test(self, subject: str, value: CExpr, kind: Ty) -> str:
+        if isinstance(value, CBinOp) and value.op == "...":
+            low, high = self.value(value.left, kind), self.value(value.right, kind)
+            return f"({subject} >= {low} && {subject} <= {high})"
+        return f"{subject} == {self.value(value, kind)}"
+
+    def switch_as_if(self, arms, tests: List[str]) -> None:
+        default = next((stmts for _, is_default, stmts, _ in arms if is_default), None)
+        default = _without_last_break(default or ())
+        head = "if"
+        for (_, is_default, stmts, _), test in zip(arms, tests):
+            stmts = _without_last_break(stmts)
+            # An empty arm matters only if it keeps its values away from `default`.
+            if is_default or not stmts and not default:
+                continue
+            self.emit(f"{head} {test} {{")
+            self.block(CBlock(stmts=stmts))
+            head = "} else if"
+        if default:
+            self.emit("if true {" if head == "if" else "} else {")
+            self.block(CBlock(stmts=default))
+        elif head == "if":
+            return
+        self.emit("}")
+
+    def switch_with_fallthrough(self, arms, tests: List[str]) -> None:
+        """Number the arms and run each one from the first that matched, in order."""
+        start, label = self.tr.fresh("_from"), self.tr.fresh("_switch")
+        other = next((i for i, arm in enumerate(arms) if arm[1]), len(arms))
+        chain = [f"if {test} {{ {i}i32 }}" for i, (test, arm) in enumerate(zip(tests, arms)) if not arm[1]]
+        self.emit(f"{start} := {' else '.join(chain + [f'{{ {other}i32 }}'])}" if chain else f"{start} := {other}i32")
+        self.emit(f"{label}: for _ in 0..1 {{")
+        self.depth += 1
+        self.exits.append(["switch", label])
+        for i, (_, _, stmts, _) in enumerate(arms):
+            if i == len(arms) - 1:
+                stmts = _without_last_break(stmts)
+            if stmts:
+                self.emit(f"if {start} <= {i}i32 {{")
+                self.block(CBlock(stmts=stmts))
+                self.emit("}")
+        self.exits.pop()
+        self.depth -= 1
+        self.emit("}")
+
+    def leave(self, st: CStmt) -> str:
+        """ZC for a C `break` or `continue` where it stands."""
+        word, targets = ("stop", ("loop", "switch")) if isinstance(st, CBreak) else ("next", ("loop",))
+        wrapped = False  # by a loop that stands for something else in C
+        for exit_ in reversed(self.exits):
+            if exit_[0] in targets:
+                if exit_[0] == "switch":
+                    return f"{word} {exit_[1]}"
+                if not wrapped:
+                    return word
+                exit_[1] = exit_[1] or self.tr.fresh("_loop")
+                return f"{word} {exit_[1]}"
+            wrapped = True
+        raise ZC64Error(f"`{'break' if word == 'stop' else 'continue'}` outside a loop in `{self.fn.name}`")
+
+    def jump(self, name: str) -> str:
+        """ZC for `goto name`: it leaves, or restarts, the loop wrapped around that part."""
+        for exit_ in reversed(self.exits):
+            if exit_[0] == "goto" and exit_[2] == name:
+                return f"{exit_[3]} {exit_[1]}"
+        raise ZC64Error(f"`goto {name}` in `{self.fn.name}` jumps into or across a block: not supported")
+
+    def sequence(self, stmts) -> None:
+        """A list of statements, with its labels turned into loops.
+
+        A forward `goto L` leaves a loop that holds everything before `L`; a
+        backward one restarts a loop that begins at `L`.
+        """
+        items, labels = [], {}
+        for st in stmts:
+            names = []
+            while isinstance(st, CLabel):
+                names.append(st.name)
+                st = st.stmt
+            for name in names:
+                if name in self.targets:
+                    labels[name] = len(items)
+            # `int a, b;` arrives as a block, but declares in this one.
+            if isinstance(st, CBlock) and st.stmts and all(isinstance(x, CVarDecl) for x in st.stmts):
+                items.extend(st.stmts)
+            else:
+                items.append(st if st is not None else CEmptyStmt())
+        if not labels:
+            for st in items:
+                self.stmt(st)
+            return
+        jumps = [{n.label for n in _walk(st) if isinstance(n, CGoto)} for st in items]
+        spans = []  # (first item, end, C label, how `goto` gets there)
+        for name, at in labels.items():
+            if any(name in found for found in jumps[:at]):
+                spans.append((0, at, name, "stop"))
+            back = [i for i in range(at, len(items)) if name in jumps[i]]
+            if back:
+                spans.append((at, back[-1] + 1, name, "next"))
+        if not all(_nested_or_apart(a, b) for a in spans for b in spans):
+            raise ZC64Error(f"crossing `goto`s in `{self.fn.name}` are not supported")
+
+        # A C declaration reaches to the end of its block, past the loops' ends.
+        late = {}
+        for i, st in enumerate(items):
+            if not isinstance(st, CVarDecl):
+                continue
+            ends = [end for first, end, _, _ in spans if first <= i < end]
+            if not ends or not any(
+                isinstance(n, CIdent) and n.name == st.name for x in items[min(ends):] for n in _walk(x)
+            ):
+                continue
+            if any(isinstance(n, CIdent) and n.name == st.name for x in items[:i] for n in _walk(x)):
+                raise ZC64Error(f"`{st.name}` means two things around a label in `{self.fn.name}`")
+            if st.init is not None and (st.type.array_dims or st.type.kind == "struct" and not st.type.ptr_depth
+                                        or isinstance(st.init, CInitList)):
+                raise ZC64Error(f"initialised aggregate `{st.name}` before a label in `{self.fn.name}` is not supported yet")
+            self.declare(replace(st, init=None))
+            late[i] = CEmptyStmt() if st.init is None else CExprStmt(
+                expr=CAssign(op="=", target=CIdent(name=st.name), value=st.init))
+        for i, st in late.items():
+            items[i] = st
+
+        def run(first: int, end: int, inner: list) -> None:
+            at = first
+            while at < end:
+                here = [x for x in inner if x[0] == at]
+                if not here:
+                    self.stmt(items[at])
+                    at += 1
+                    continue
+                span = max(here, key=lambda x: x[1])
+                _, stop_at, name, word = span
+                label = self.tr.fresh(f"_{name}")
+                self.emit(f"{label}: for _ in {'0..1' if word == 'stop' else FOREVER} {{")
+                self.depth += 1
+                self.exits.append(["goto", label, name, word])
+                run(at, stop_at, [x for x in inner if x is not span and x[1] <= stop_at])
+                if word == "next":
+                    self.retries = self.retries or stop_at == len(items)
+                    if not isinstance(items[stop_at - 1], (CGoto, CReturn)):
+                        self.emit("stop")
+                self.exits.pop()
+                self.depth -= 1
+                self.emit("}")
+                at = stop_at
+
+        run(0, len(items), spans)
+
     def stmt(self, st: CStmt) -> None:
         if isinstance(st, CEmptyStmt):
             return
         if isinstance(st, CBlock):
-            for sub in st.stmts:
-                self.stmt(sub)
+            self.sequence(st.stmts)
+        elif isinstance(st, CLabel):
+            if st.name in self.targets:
+                raise ZC64Error(f"`goto` into a statement in `{self.fn.name}` is not supported")
+            if st.stmt is not None:
+                self.stmt(st.stmt)
+        elif isinstance(st, CGoto):
+            self.emit(self.jump(st.label))
         elif isinstance(st, CVarDecl):
             self.declare(st)
         elif isinstance(st, CExprStmt):
@@ -1129,10 +1637,10 @@ class _Fn:
                 v = self.value(st.value, self.ret)
                 self.flush()
                 self.emit(f"return {v}")
-        elif isinstance(st, CBreak):
-            self.emit("stop")
-        elif isinstance(st, CContinue):
-            self.emit("next")
+        elif isinstance(st, (CBreak, CContinue)):
+            self.emit(self.leave(st))
+        elif isinstance(st, CSwitch):
+            self.switch(st)
         elif isinstance(st, CIf):
             self.if_chain(st, "if")
         elif isinstance(st, CAsmStmt):
@@ -1156,7 +1664,7 @@ class _Fn:
         words = [name for name in self.tr.externs]
         words += [g.name for g in self.tr.used_globals.values() if g.mutable]
         guarded = _RAW_ONLY + (rf"|\b(?:{'|'.join(map(re.escape, words))})\b" if words else "")
-        return any(re.search(guarded, line) for line in body)
+        return self.unchecked or any(re.search(guarded, line) for line in body)
 
     def address(self, e: CExpr) -> str:
         """ZC pointer to the C lvalue `e`, for an asm operand that lives in memory."""
@@ -1219,7 +1727,7 @@ class _Fn:
             self.emit("}")
             return
         if isinstance(other, CIf):
-            mark, saved = len(self.out), self.pre
+            mark, saved = len(self.out), list(self.pre)
             self.if_chain(other, "} else if")
             # A side effect in the nested condition cannot sit between `}` and `else`.
             if not self.out[mark].lstrip().startswith("} else if"):
@@ -1256,11 +1764,16 @@ class _Fn:
                 assigned.add(node.base.name)
             if isinstance(node, CAsmStmt):
                 assigned |= {e.name for _, _, e in node.outputs or () if isinstance(e, CIdent)}
-        params = []
+        params, copies = [], []
         for p in fn.params:
             ty = self.tr.by_value(self.tr.ty(p.type))
             self.scope[p.name] = ty
-            params.append(f"{'mut ' if p.name in assigned else ''}{_ident(p.name)}: {ty.zc()}")
+            name, mut = _ident(p.name), p.name in assigned
+            if mut and ty.base == "struct" and not ty.ptr:
+                # On a struct, ZC's `mut` passes a reference: C passes a copy.
+                copies.append(f"{name}: {ty.zc()} := {name}_arg")
+                name, mut = f"{name}_arg", False
+            params.append(f"{'mut ' if mut else ''}{name}: {ty.zc()}")
         ret = "" if self.ret.base == "void" and not self.ret.ptr else f" -> {self.ret.zc()}"
         vis = 'pub extern "C" ' if self.tr.emits_symbol(fn) else ""
         if self.tr.is_weak(fn):
@@ -1271,9 +1784,13 @@ class _Fn:
         self.depth += 1
         opening = len(self.out)
         self.emit("raw {")
+        self.depth += 1
+        for line in copies:
+            self.emit(line)
+        self.depth -= 1
         self.block(fn.body)
-        if ret and _ends_in_endless_loop(fn.body):
-            # ZC wants a value here; C only leaves that loop by returning from it.
+        if ret and (self.retries or not _surely_returns(fn.body)):
+            # ZC wants a value here. C never reaches it, or nothing reads it.
             self.depth += 1
             self.emit(f"return {self.cast('0', INT, self.ret, 0)}")
             self.depth -= 1
@@ -1342,6 +1859,7 @@ class Translator:
         self.defined = {f.name: replace(f, body=_prune(f.body)) for f in unit.functions if f.body is not None}
         self.source = source
         self.structs = {s.name: s for s in unit.structs if not s.is_forward and s.name}
+        self.static_locals: Set[str] = set()
         self.unions = {u.name: u for u in unit.unions if not u.is_forward and u.name}
         self.unnamed: Dict[str, Tuple[str, Tuple]] = {}
         self.laid_out: Dict[str, _Agg] = {}
@@ -1367,6 +1885,7 @@ class Translator:
             self.enum_types[enum.name] = base
         # External functions this module calls, declared once at the top.
         self.externs: Dict[str, Tuple[List[Ty], Ty]] = {}
+        self.variadic: Set[str] = set()  # externs whose prototype ends in `, ...`
         self.used_globals: Dict[str, _Global] = {}
         self.needed: Set[str] = set()  # functions the output has to hold
         self.packed: Dict[tuple, str] = {}
@@ -1389,7 +1908,7 @@ class Translator:
             todo += [*t.params, *([t.ret] if t.ret else [])]
         return result
 
-    def anonymous_struct(self, ct: CType, line: int) -> Ty:
+    def anonymous_struct(self, ct: CType, line: int, resolve: Callable[[CType], Ty]) -> Ty:
         """`struct { T x; } __packed *`: how the kernel reads unaligned memory."""
         if not 0 < line <= len(self.source_lines) or "packed" not in self.source_lines[line - 1]:
             raise ZC64Error("anonymous struct types are only supported when packed")
@@ -1398,7 +1917,7 @@ class Translator:
         members: Dict[str, _Member] = {}
         offset = 0
         for f in ct.inline_fields:
-            ty = self.ty(f.type)
+            ty = resolve(f.type)  # `typeof(*ptr) x`, as `get_unaligned` writes it
             if ty.base == "struct" and not ty.ptr:
                 raise ZC64Error("nested struct in an anonymous struct is not supported yet")
             size = 8 if ty.is_address else 1 if ty.base == "bool" else _INT_BITS[ty.base][0] // 8
@@ -1635,7 +2154,17 @@ class Translator:
         self.used_globals[name] = var  # first, as data may point back at itself
         section = g.link_section
 
-        if is_object and defined:
+        empty = g.init is None or isinstance(g.init, CInitList) and not g.init.items
+        if is_object and name in self.static_locals and empty:
+            # The compiler cannot be asked about a name the file does not have: all zero.
+            count = None if element is None else ct.array_dims[0]
+            if element is not None and not isinstance(count, int):
+                raise ZC64Error(f"`static` array `{name}` needs a constant size")
+            size = 8 * (count or 1) if ty.is_address else self.aggregate(ty.name).size * (count or 1)
+            slots = max(1, (size + 7) // 8)
+            value, zc_type = f"[0u64; {slots}]", f"u64[{slots}]"
+            var.length = count
+        elif is_object and defined:
             obj, asm, align, count = self.emitted(name, element is not None)
             value, zc_type = self.words_of(name, obj, asm, align)
             constant = g.is_const and not ct.ptr_depth  # in a section of its own
@@ -1646,6 +2175,12 @@ class Translator:
         elif is_object:  # defined elsewhere: only its address is known
             var.length = None if element is None else next((d for d in ct.array_dims if isinstance(d, int)), 0)
             zc_type = "u8"
+            if element is None and not ct.ptr_depth:
+                # With its real size, GCC does not take the accesses to be out of bounds.
+                try:
+                    zc_type = f"u8[{self.aggregate(ct.name).size}]"
+                except ZC64Error:
+                    pass  # an opaque type: nothing here reads it
         elif element is not None:
             items: Optional[List[int]] = []
             if isinstance(g.init, CStrLit):
@@ -1788,6 +2323,56 @@ class Translator:
             spelled = f"const *{var.ty.zc()}"
         return f"(as_ptr({var.name}) as {spelled})", ty
 
+    def hoist_statics(self, function: str, node):
+        """`node` with each `static` local turned into a global of its own."""
+        if isinstance(node, tuple):
+            out = tuple(self.hoist_statics(function, x) for x in node)
+            return node if all(a is b for a, b in zip(node, out)) else out
+        if not isinstance(node, (CExpr, CStmt)) or not is_dataclass(node):
+            return node
+        if isinstance(node, CBlock):
+            stmts = []
+            for st in node.stmts:  # `static int a, b;` arrives as a block, but declares in this one
+                decls = isinstance(st, CBlock) and st.stmts and all(isinstance(x, CVarDecl) for x in st.stmts)
+                stmts.extend(st.stmts if decls else (st,))
+            for i, st in enumerate(stmts):
+                if isinstance(st, CVarDecl) and st.is_static:
+                    rest = tuple(stmts[i + 1 :])
+                    if any(isinstance(n, CVarDecl) and n.name == st.name for n in _walk(rest)):
+                        raise ZC64Error(f"`{st.name}` is declared again under a `static` in `{function}`")
+                    name = self.static_local(function, st)
+                    stmts[i + 1 :] = _renamed(rest, st.name, name)
+                    stmts[i] = CEmptyStmt()
+            if any(a is not b for a, b in zip(stmts, node.stmts)) or len(stmts) != len(node.stmts):
+                node = replace(node, stmts=tuple(stmts))
+        changes = {}
+        for f in fields(node):
+            value = getattr(node, f.name)
+            other = self.hoist_statics(function, value)
+            if other is not value:
+                changes[f.name] = other
+        return replace(node, **changes) if changes else node
+
+    def static_local(self, function: str, st: CVarDecl) -> str:
+        """Declare the global that stands for the `static` local `st`; returns its name."""
+        name = base = f"{function}__{st.name}"
+        count = 1
+        while name in self.globals or name in self.defined:
+            count += 1
+            name = f"{base}{count}"
+        # The declaration's own text, for the section the AST drops (`.data..once`).
+        lines = self.source_lines[st.span.line - 1 : st.span.line + 2]
+        text = "\n".join(lines)[st.span.col - 1 :].split(";", 1)[0] if lines else ""
+        section = re.search(r'(?:\b|__)section(?:__)?\s*\(((?:\s*"[^"]*")+)\s*\)', text)
+        if not section and re.search(r"(?:\b|__)section(?:__)?\s*\(", text):
+            raise ZC64Error(f"section of the `static` local `{st.name}` in `{function}` is not understood")
+        self.globals[name] = CGlobalVar(
+            name=name, type=st.type, init=st.init, is_static=True, is_const=st.is_const, span=st.span,
+            link_section="".join(re.findall(r'"([^"]*)"', section.group(1))) if section else "",
+        )
+        self.static_locals.add(name)
+        return name
+
     def check_module_level(self) -> None:
         """Fail on what is neither a function nor a global: the object would lose it."""
         if any(".initcall" in line for line in self.source_lines):
@@ -1834,6 +2419,8 @@ class Translator:
             head.append('extern "C" {')
             for name, (params, ret) in self.externs.items():
                 args = ", ".join(f"a{i}: {ty.zc()}" for i, ty in enumerate(params))
+                if name in self.variadic:
+                    args += ", ..."
                 suffix = "" if ret.base == "void" and not ret.ptr else f" -> {ret.zc()}"
                 head.append(f"    fn {_ident(name)}({args}){suffix}")
             head.append("}")

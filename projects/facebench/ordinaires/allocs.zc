@@ -1,0 +1,94 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+struct Node {
+    key: i64
+    next: i64
+}
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+// no heap in ZC: nodes come from one array, freed ones go on a free list
+fn churn(rng: &u64, table: i64[], pool: Node[], keys: i64, ops: i64) -> i64 {
+    cap := table.len
+    live := 0
+    removed := 0
+    used := 0
+    free := -1
+    for _i in 0..ops {
+        key := i64(next(&rng) % u64(2 * keys))
+        b := key & (cap - 1)
+        prev := -1
+        at := table[b]
+        // walking a chain with `while` is refused (E5001): bounded by the pool
+        for _step in 0..pool.len {
+            if at < 0 || pool[at].key == key { break }
+            prev = at
+            at = pool[at].next
+        }
+        if at >= 0 {
+            if prev < 0 { table[b] = pool[at].next } else { pool[prev].next = pool[at].next }
+            pool[at].next = free
+            free = at
+            live -= 1
+            removed += 1
+        } else {
+            n := free
+            if n >= 0 {
+                free = pool[n].next
+            } else {
+                n = used
+                used += 1
+            }
+            pool[n] = Node { key: key, next: -1 }
+            if prev < 0 { table[b] = n } else { pool[prev].next = n }
+            live += 1
+        }
+    }
+    answer := live + removed * 1000
+    for s in 0..table.len {
+        at := table[s]
+        for _step in 0..pool.len {
+            if at < 0 { break }
+            answer += pool[at].key
+            at = pool[at].next
+        }
+    }
+    answer
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, keys: i64, ops: i64) -> i32 ! i32 {
+    cap := 1
+    for _bit in 0..62 {
+        if cap >= keys { break }
+        cap *= 2
+    }
+    tab_p := arena_carve_ptr(arena, u64(cap * 8), 64u64)?
+    pool_p := arena_carve_ptr(arena, u64(2 * keys) * u64(sizeof(Node)), 64u64)?
+    table: i64[] := raw { raw_slice(tab_p, cap) }
+    pool: Node[] := raw { raw_slice(pool_p, 2 * keys) }
+    for i in 0..table.len { table[i] = -1 }
+    t := now_ns()
+    answer := churn(&rng, table, pool, keys, ops)
+    report(name, msname, t, answer)
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 28u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"allocs_petit", c"allocs_petit_ms", 10000, 10000000)?
+    _b := one(arena, &rng, c"allocs_grand", c"allocs_grand_ms", 2000000, 10000000)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

@@ -203,7 +203,8 @@ jobs:
 
           python -B scripts/zc_ci_verify.py --zero-malloc-audit --check-docs-truth
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python -B scripts/zc_ci_verify.py --run-tests-dir --portable-only
+          # test_ai_oracle_cli.py alone takes 130 to over 180 seconds on this runner.
+          python -B scripts/zc_ci_verify.py --run-tests-dir --portable-only --timeout 420
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -B python/test_zc_lsp_and_fmt.py
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -244,7 +245,8 @@ jobs:
         run: |
           set -euo pipefail
           python3 -B scripts/zc_ci_verify.py --zero-malloc-audit --check-rustc-bridge --check-docs-truth
-          python3 -B scripts/zc_ci_verify.py --run-tests-dir --portable-only
+          # test_block_loops.py builds some hundred programs: six to eight minutes alone.
+          python3 -B scripts/zc_ci_verify.py --run-tests-dir --portable-only --timeout 900
           python3 -B python/test_zc_install_and_doctor.py
           python3 -B python/test_zc_lsp_and_fmt.py
           python3 -B python/test_dataplane.py
@@ -298,4 +300,5 @@ jobs:
           python3 -B python/test_magic_div_gen.py
 
       - name: Run ALL auto-discovered tests/test_*.py suites (0 skips on Linux)
-        run: python3 -B scripts/zc_ci_verify.py --run-tests-dir
+        # test_block_loops.py builds some hundred programs: six to eight minutes alone.
+        run: python3 -B scripts/zc_ci_verify.py --run-tests-dir --timeout 900

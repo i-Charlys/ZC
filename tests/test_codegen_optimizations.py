@@ -140,6 +140,9 @@ def _expect_error(src: str, code: str, *, substr: str = "") -> list:
 
 
 def _extract_c_fn(c_code: str, fn_name: str) -> str:
+    # a function with an AVX2 copy keeps its code in `<name>__body`
+    if f"{fn_name}__body(" in c_code:
+        fn_name += "__body"
     m = re.search(
         rf"^[^\n]*\b{re.escape(fn_name)}\([^;\n]*\)\s*\{{.*?^\}}",
         c_code,

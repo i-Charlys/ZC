@@ -1,0 +1,89 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn bfs(const first: i64[], const edges: i32[], dist: i32[], queue: i32[], sources: i64) -> i64 {
+    v := dist.len
+    answer := 0
+    for k in 0..sources {
+        for i in 0..dist.len { dist[i] = -1i32 }
+        head := 0
+        tail := 0
+        s := k * 7919 % v
+        dist[s] = 0i32
+        queue[tail] = i32(s)
+        tail += 1
+        // `while head < tail` is refused (E5001): every vertex enters the queue once
+        for _q in 0..dist.len {
+            if head >= tail { break }
+            u := i64(queue[head])
+            head += 1
+            answer += i64(dist[u])
+            for i in first[u]..first[u + 1] {
+                w := i64(edges[i])
+                if dist[w] < 0i32 {
+                    dist[w] = dist[u] + 1i32
+                    queue[tail] = i32(w)
+                    tail += 1
+                }
+            }
+        }
+        answer += tail
+    }
+    answer
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, v: i64, sources: i64) -> i32 ! i32 {
+    e := v * 8
+    src_p := arena_carve_ptr(arena, u64(e * 4), 64u64)?
+    dst_p := arena_carve_ptr(arena, u64(e * 4), 64u64)?
+    edg_p := arena_carve_ptr(arena, u64(e * 4), 64u64)?
+    que_p := arena_carve_ptr(arena, u64(v * 4), 64u64)?
+    dis_p := arena_carve_ptr(arena, u64(v * 4), 64u64)?
+    fir_p := arena_carve_ptr(arena, u64((v + 1) * 8), 64u64)?
+    fil_p := arena_carve_ptr(arena, u64(v * 8), 64u64)?
+    src: i32[] := raw { raw_slice(src_p, e) }
+    dst: i32[] := raw { raw_slice(dst_p, e) }
+    edges: i32[] := raw { raw_slice(edg_p, e) }
+    queue: i32[] := raw { raw_slice(que_p, v) }
+    dist: i32[] := raw { raw_slice(dis_p, v) }
+    first: i64[] := raw { raw_slice(fir_p, v + 1) }
+    fill: i64[] := raw { raw_slice(fil_p, v) }
+    for i in 0..first.len { first[i] = 0 }
+    for i in 0..e {
+        src[i] = i32(next(&rng) % u64(v))
+        dst[i] = i32(next(&rng) % u64(v))
+        first[i64(src[i]) + 1] += 1
+    }
+    for i in 0..v { first[i + 1] += first[i] }
+    for i in 0..v { fill[i] = first[i] }
+    for i in 0..e {
+        s := i64(src[i])
+        edges[fill[s]] = dst[i]
+        fill[s] += 1
+    }
+    t := now_ns()
+    answer := bfs(first, edges, dist, queue, sources)
+    report(name, msname, t, answer)
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 30u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"graphe_petit", c"graphe_petit_ms", 10000, 500)?
+    _b := one(arena, &rng, c"graphe_grand", c"graphe_grand_ms", 2000000, 5)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

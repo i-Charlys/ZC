@@ -286,7 +286,10 @@ static void run(void (*f)(long, long, uint32_t), int dynamic, int t, uint32_t k)
         for (long p = 0; p < N / PACKET; p++) f(p * PACKET, (p + 1) * PACKET, k);
     } else {
 #pragma omp parallel for schedule(static, 1) num_threads(t)
-        for (int p = 0; p < t; p++) f((long)N / t * p, p == t - 1 ? N : (long)N / t * (p + 1), k);
+        for (int p = 0; p < t; p++) {
+            long part = (long)N / 128 / t * 128; /* a multiple of the lane width */
+            f(part * p, p == t - 1 ? N : part * (p + 1), k);
+        }
     }
 }
 static int64_t now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }
