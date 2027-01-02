@@ -34,6 +34,7 @@ from zclang.ast import (
     ComptimeIfTop,
     CondInit,
     ConstDef,
+    StaticDef,
     ContinueStmt,
     ContractDecl,
     ContractMethod,
@@ -522,6 +523,8 @@ class Parser:
                         message=f'unsupported extern ABI `{abi_tok.str_value}`; only `"C"` is supported',
                         span=abi_tok.span,
                     )
+                if self._is_static_start():
+                    return self._parse_static_def(attrs, is_pub=True, extern_c=True, start=pub_tok.span)
                 return self._parse_fn_def(attrs, is_pub=True, extern_abi="C", start_span_override=pub_tok.span)
             if ntok.kind == TokenKind.IDENT and ntok.lexeme == "linear" and self._peek(1).kind in (
                 TokenKind.KW_STRUCT,
@@ -604,10 +607,17 @@ class Parser:
             return self._parse_struct_def(attrs, layout="auto")
         if tok.kind == TokenKind.KW_CONST:
             return self._parse_const_def(attrs)
+        if self._is_static_start():
+            return self._parse_static_def(attrs, is_pub=False, extern_c=False, start=tok.span)
         if tok.kind == TokenKind.KW_EXTERN:
             if self._peek(1).kind == TokenKind.KW_STRUCT:
                 ekw = self._advance()
                 return self._parse_struct_def(attrs, layout="extern", start_span_override=ekw.span)
+            if self._peek(1).kind == TokenKind.STR_LIT and self._peek(2).lexeme == "static":
+                ekw = self._advance()
+                if self._advance().str_value != "C":
+                    raise ZcError.single(code="E1008", message='only `extern "C" static` is supported', span=ekw.span)
+                return self._parse_static_def(attrs, is_pub=False, extern_c=True, start=ekw.span)
             return self._parse_extern_block(attrs)
         if tok.kind == TokenKind.KW_IMPORT:
             return self._parse_import_decl(attrs)
@@ -690,6 +700,44 @@ class Parser:
             init=init,
             span=start_span.merge(end_span),
             is_pub=is_pub,
+        )
+
+    def _is_static_start(self) -> bool:
+        """`static` is a word only at item level: `static name:` or `static mut name:`."""
+        tok = self._cur()
+        if tok.kind != TokenKind.IDENT or tok.lexeme != "static":
+            return False
+        return self._peek(1).kind in (TokenKind.IDENT, TokenKind.KW_MUT)
+
+    def _parse_static_def(
+        self,
+        attrs: Tuple[Attr, ...],
+        *,
+        is_pub: bool,
+        extern_c: bool,
+        start: SourceSpan,
+    ) -> StaticDef:
+        self._advance()  # `static`
+        is_mut = self._at(TokenKind.KW_MUT)
+        if is_mut:
+            self._advance()
+        name_tok = self._expect_ident_like("expected variable name after `static`")
+        self._expect(TokenKind.COLON, "a `static` needs an explicit type")
+        type_expr = self._parse_type()
+        init: Optional[Expr] = None
+        if self._at(TokenKind.COLON_EQ) or self._at(TokenKind.EQ):
+            self._advance()
+            init = self._parse_expr()
+        end_span = self._consume_stmt_term("`static` declaration")
+        return StaticDef(
+            attrs=attrs,
+            name=name_tok.lexeme,
+            type_expr=type_expr,
+            init=init,
+            span=(attrs[0].span if attrs else start).merge(end_span),
+            is_mut=is_mut,
+            is_pub=is_pub,
+            extern_c=extern_c,
         )
 
     def _parse_import_decl(self, attrs: Tuple[Attr, ...]) -> ImportDecl:
@@ -1334,6 +1382,9 @@ class Parser:
         transitions: List[PhaseTransition] = []
         exec_space = "auto"
         seen_on = False
+        every: Optional[Expr] = None
+        after: Optional[Expr] = None
+        optional = False
 
         while not self._at(TokenKind.LBRACE) and not self._at(TokenKind.EOF):
             ct = self._cur()
@@ -1395,6 +1446,21 @@ class Parser:
                 self._expect(
                     TokenKind.RPAREN, "expected `)` or `,` inside `phase` `transitions(...)` clause"
                 )
+            elif ct.kind == TokenKind.IDENT and ct.lexeme == "optional" and not optional:
+                self._advance()  # contextual `optional`
+                optional = True
+            elif ct.kind == TokenKind.IDENT and ct.lexeme == "every":
+                if every is not None:
+                    raise ZcError.single(
+                        code="E1005",
+                        message=f"duplicate `every` clause on `phase {name_tok.lexeme}`",
+                        span=ct.span,
+                    )
+                self._advance()  # contextual `every`
+                every = self._parse_phase_count("every")
+                if self._cur().kind == TokenKind.IDENT and self._cur().lexeme == "after":
+                    self._advance()  # contextual `after`
+                    after = self._parse_phase_count("after")
             elif ct.kind == TokenKind.IDENT and ct.lexeme == "on":
                 if seen_on:
                     raise ZcError.single(
@@ -1421,7 +1487,7 @@ class Parser:
                 raise ZcError.single(
                     code="E1005",
                     message=(
-                        f"expected `reads(...)`, `writes(...)`, `transitions(...)`, `on <space>`, or `{{` "
+                        f"expected `reads(...)`, `writes(...)`, `transitions(...)`, `every N [after K]`, `optional`, `on <space>`, or `{{` "
                         f"in `phase {name_tok.lexeme}`, found `{ct.lexeme or ct.kind.value}`"
                     ),
                     span=ct.span,
@@ -1439,7 +1505,19 @@ class Parser:
             span=start_span.merge(body.span),
             is_pub=is_pub,
             exec_space=exec_space,
+            every=every,
+            after=after,
+            optional=optional,
         )
+
+    def _parse_phase_count(self, clause: str) -> Expr:
+        """A whole number or a const name: what follows `every` and `after` on a phase."""
+        tok = self._cur()
+        if tok.kind == TokenKind.INT_LIT:
+            self._advance()
+            return LitExpr(kind="int", value=tok.int_value, suffix=tok.int_suffix, span=tok.span)
+        name = self._expect_ident_like(f"expected a whole number or a const name after `{clause}`")
+        return IdentExpr(name=name.lexeme, span=name.span)
 
     def _parse_flags_def(
         self,
@@ -2832,6 +2910,9 @@ class Parser:
         start_span = attrs[0].span if attrs else (start_span_override or kw.span)
         cond_inits, cond, is_bare = self._parse_cond_with_inits()
         invariants, decreases = self._parse_loop_contracts()
+        repeat_guard = isinstance(decreases, IdentExpr) and decreases.name == "_"
+        if repeat_guard:
+            decreases = None
         body = self._parse_block()
         return WhileStmt(
             cond=cond,
@@ -2843,6 +2924,7 @@ class Parser:
             attrs=attrs,
             invariants=invariants,
             decreases=decreases,
+            repeat_guard=repeat_guard,
         )
 
     def _parse_for_stmt(
@@ -2872,7 +2954,11 @@ class Parser:
                 invariants=invariants,
                 decreases=decreases,
             )
-        if isinstance(range_expr, (IdentExpr, FieldExpr)):
+        if isinstance(range_expr, (IdentExpr, FieldExpr)) or (
+            isinstance(range_expr, CallExpr)
+            and isinstance(range_expr.callee, FieldExpr)
+            and range_expr.callee.field == "upto"  # rows of a `min` view up to a limit
+        ):
             invariants, decreases = self._parse_loop_contracts()
             if decreases is not None:
                 raise ZcError.single(

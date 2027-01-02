@@ -68,6 +68,7 @@ from zclang.ast import (
 )
 from zclang.errors import Diagnostic, SourceSpan, ZcError
 from zclang.qtt_regions import FbipCandidate, FnQttRegionInfo, IntervalInfo, QttRegionReport
+from zclang.phase_cycle import with_phase_fns
 from zclang.typesys import (
     ZC_IM_CELL_BYTES,
     ChanTy,
@@ -1113,6 +1114,7 @@ def analyze_storage_coloring(
     elided_let_ids: Optional[Set[int]] = None,
 ) -> StorageColorReport:
     """Run Pass 3: O(I) storage-coloring inference & FBIP reuse analysis."""
+    prog = with_phase_fns(prog, tc)
     expr_by_id, match_by_id = _index_program_nodes(prog)
     fbip_enums = _collect_fbip_enums(prog, tc, qr, match_by_id)
 

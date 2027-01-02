@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Dict, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     Attr,
@@ -717,6 +717,27 @@ class IncrementalViewInfo:
     is_pub: bool = False
 
 
+# A wave goes to several cores only if that can save at least this much: waking
+# sleeping workers costs some microseconds.
+PHASE_WAVE_MIN_GAIN_NS = 50_000
+
+
+@dataclass(frozen=True)
+class PhaseTraits:
+    """What a phase does beyond the columns it declares, through its calls too.
+
+    Two phases of a wave share no column, but they may still meet on a table's rows,
+    on an incremental view or in C code."""
+
+    structural: Tuple[str, ...] = ()  # tables whose rows or snapshot buffers it changes
+    touched: Tuple[str, ...] = ()  # every table it uses at all
+    written: Tuple[str, ...] = ()
+    views: Tuple[str, ...] = ()  # views it reads or syncs
+    extern: bool = False  # calls C
+    raw: bool = False
+    whole: Tuple[str, ...] = ()  # tables it reads by whole rows (`get`, snapshots...)
+
+
 @dataclass(frozen=True)
 class PhaseInfo:
     """Resolved `phase` declaration with expanded `(table, state, column)` footprints."""
@@ -729,6 +750,9 @@ class PhaseInfo:
     exec_space: str
     ast_node: PhaseDef
     is_pub: bool = False
+    every: int = 1  # rhythm: due when the instant of `run_phases_at` % every == after
+    after: int = 0
+    optional: bool = False
 
 
 @dataclass(frozen=True)
@@ -738,13 +762,26 @@ class ForEachInfo:
     table_name: str
     state_name: str
     is_instance: bool = False
+    upto_view: Optional[str] = None  # `for e in MinView.upto(limit)`
 
 
 @dataclass(frozen=True)
 class RunPhasesInfo:
-    """Resolved `run_phases(P1, P2, ...)` schedule invocation metadata."""
+    """Resolved `run_phases(...)`, its timed and budgeted forms, or `run_until_idle(...)`."""
 
     phase_names: Tuple[str, ...]
+    timed: bool = False  # the first argument is the instant
+    budgeted: bool = False  # then comes the time budget in nanoseconds
+    # One ordinary call per phase, in the order written.
+    calls: Tuple[Any, ...] = ()
+    # `run_until_idle` only: (table, state) each phase waits for, and which ones are walls.
+    until_idle: bool = False
+    waits: Tuple[Tuple[str, str], ...] = ()
+    walls: Tuple[bool, ...] = ()
+    # Wall-less rounds after which the scheduler traps.
+    bound: int = 0
+    # `#[task]` functions it drives, as (step, due, rearm, watch) calls, also in `calls`.
+    tasks: Tuple[Tuple[Any, Any, Any, Any], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -786,6 +823,7 @@ class TypedProgram:
     call_targets: Dict[int, CallTargetInfo]
     opaques: Dict[str, OpaqueDefInfo] = field(default_factory=dict)
     consts: Dict[str, ConstDefInfo] = field(default_factory=dict)
+    statics: Dict[str, Tuple[Type, Any]] = field(default_factory=dict)  # name -> (type, StaticDef)
     cond_opt_unwraps: Dict[int, Type] = field(default_factory=dict)
     sizeof_types: Dict[int, Type] = field(default_factory=dict)
     flags: Dict[str, FlagsDefInfo] = field(default_factory=dict)
@@ -800,8 +838,13 @@ class TypedProgram:
     phases: Dict[str, PhaseInfo] = field(default_factory=dict)
     for_each_info: Dict[int, ForEachInfo] = field(default_factory=dict)
     run_phases_calls: Dict[int, RunPhasesInfo] = field(default_factory=dict)
+    # One function per phase, see `zclang.phase_cycle`.
+    phase_fns: Tuple[Any, ...] = ()
     table_apply_calls: Dict[int, TableApplyInfo] = field(default_factory=dict)
     table_move_state_calls: Dict[int, Tuple[str, str, str, Tuple[str, ...]]] = field(default_factory=dict)
+    # Columns each phase really reads (`reads(...)` may list more, `writes(...)` may hide some).
+    phase_used_reads: Dict[str, Set[Tuple[str, str, str]]] = field(default_factory=dict)
+    phase_traits: Dict[str, PhaseTraits] = field(default_factory=dict)
 
     def type_of(self, node: object) -> Type:
         nid = id(node)
@@ -858,6 +901,14 @@ class TypeCheckResult:
         return self.typed_program.ident_ctors
 
     @property
+    def phase_traits(self) -> Dict[str, PhaseTraits]:
+        return self.typed_program.phase_traits
+
+    @property
+    def phase_used_reads(self) -> Dict[str, Set[Tuple[str, str, str]]]:
+        return self.typed_program.phase_used_reads
+
+    @property
     def call_targets(self) -> Dict[int, CallTargetInfo]:
         return self.typed_program.call_targets
 
@@ -868,6 +919,10 @@ class TypeCheckResult:
     @property
     def consts(self) -> Dict[str, ConstDefInfo]:
         return self.typed_program.consts
+
+    @property
+    def statics(self) -> Dict[str, Tuple[Type, Any]]:
+        return self.typed_program.statics
 
     @property
     def cond_opt_unwraps(self) -> Dict[int, Type]:
@@ -1641,6 +1696,15 @@ def resolve_type_expr(
     )
 
 
+def _c_fn_ptr_error(fn_ty, check, enums, structs) -> Optional[str]:
+    """`*fn(A, B) -> R` is a plain C function pointer: every part of it must be C-ABI."""
+    for p in fn_ty.params:
+        err = check(p, enums, structs, is_return=False)
+        if err is not None:
+            return err
+    return check(fn_ty.return_type, enums, structs, is_return=True)
+
+
 def is_ffi_allowed_type(
     ty: Type,
     enums: Mapping[str, EnumDefInfo],
@@ -1680,6 +1744,10 @@ def is_ffi_allowed_type(
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
             return None
+        if isinstance(ty.elem, PtrTy):
+            return is_ffi_allowed_type(ty.elem, enums, structs, is_return=False)
+        if isinstance(ty.elem, FnTy):
+            return _c_fn_ptr_error(ty.elem, is_ffi_allowed_type, enums, structs)
         return f"pointer type `{ty.pretty()}` is not supported across `extern \"C\"`"
 
     if isinstance(ty, StructTy) and ty.name in structs:
@@ -1754,6 +1822,10 @@ def is_exported_c_abi_type(
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
             return is_exported_c_abi_type(ty.elem, enums, structs, is_return=False, _seen=_seen)
+        if isinstance(ty.elem, PtrTy):  # a pointer to a pointer is as good as what it ends on
+            return is_exported_c_abi_type(ty.elem, enums, structs, is_return=False, _seen=_seen)
+        if isinstance(ty.elem, FnTy):
+            return _c_fn_ptr_error(ty.elem, is_exported_c_abi_type, enums, structs)
         return f"pointer type `{ty.pretty()}` is not supported in `pub extern \"C\" fn`"
 
     if isinstance(ty, SliceTy):

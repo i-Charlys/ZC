@@ -988,10 +988,14 @@ def link_libs_for_compiler(compiler: str, *, target: Optional[str] = None) -> Li
             return []
         if "windows" in t_low or "mingw" in t_low:
             return ["-lm"]
+        if "linux" in t_low:
+            return ["-Wl,--as-needed", "-lpthread", "-lm"]
         return ["-lpthread", "-lm"]
     cc_stem = Path(compiler).stem.lower()
     if cc_stem in ("cl", "clang-cl"):
         return []
+    if sys.platform.startswith("linux") and cc_stem != "ccomp":
+        return ["-Wl,--as-needed", "-lpthread", "-lm"]
     return ["-lpthread", "-lm"]
 
 
@@ -1120,7 +1124,7 @@ def build_linker_tail_args(
             tail.extend(["-L", ld])
 
     for lb in deduped_libs:
-        tail.append(f"-l{lb}")
+        tail.append(lb if lb.startswith("-Wl,") else f"-l{lb}")
     return tail
 
 
@@ -1746,6 +1750,16 @@ def build_cc_command(
             cmd.append("-Wl,-dead_strip")
         else:
             cmd.append("-Wl,--gc-sections")
+    if (
+        eff_plat.startswith("linux")
+        and eff_backend != "compcert"
+        and not compile_only
+        and any(
+            fl in ("-fuse-ld=lld", "-fuse-ld=mold") or fl.endswith(("/ld.lld", "/mold"))
+            for fl in compile_flags
+        )
+    ):
+        cmd.append("-Wl,-z,rodynamic")
     if tiny and eff_backend != "compcert" and eff_plat != "darwin":
         if not debug_lines and sanitize == "none":
             cmd.append("-s")
@@ -2196,6 +2210,46 @@ def plan_emit_lib_commands(
     }
 
 
+def _print_critical_path(
+    prog: Any,
+    tc: Any,
+    phase_rep: Optional[Any],
+    durations_path: Optional[str],
+    cores: int,
+    svg_path: Optional[str],
+    filename: str,
+) -> None:
+    from zclang import critical_path as cp
+    from zclang.phase_parallel import wave_may_share_cores
+
+    durations = None
+    if durations_path is not None:
+        try:
+            durations = cp.load_durations(Path(durations_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            raise ZcError.single(code="E5404", message=f"cannot read durations `{durations_path}`: {exc}")
+    rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
+    if not rep_p.schedules:
+        print("Critical path: (no phases declared)")
+        return
+    for idx, plan in enumerate(rep_p.schedules, start=1):
+        subs = analyze_dbsp_views(prog, tc).subscribers if tc.incremental_views else {}
+        rep = cp.analyze(
+            cp.steps_of_schedule(plan, tc, durations),
+            cores,
+            measured=durations is not None,
+            may_share=lambda wave: wave_may_share_cores(
+                [plan.phase_order[i] for i in wave], tc.phase_traits, subs
+            ),
+        )
+        print(cp.format_report(rep))
+        if svg_path is not None:
+            out = Path(svg_path)
+            if len(rep_p.schedules) > 1:
+                out = out.with_name(f"{out.stem}_{idx}{out.suffix}")
+            out.write_text(cp.render_svg(rep, f"Critical path: {Path(filename).name}"), encoding="utf-8")
+
+
 def compile_source(
     source: str,
     *,
@@ -2236,10 +2290,21 @@ def compile_source(
     no_fusion: bool = False,
     dump_dbsp: bool = False,
     dump_phases: bool = False,
+    phase_times: bool = False,
+    critical_path: bool = False,
+    durations_path: Optional[str] = None,
+    cores: int = 4,
+    critical_svg: Optional[str] = None,
+    dump_situations: bool = False,
+    no_situations: bool = False,
+    dump_columns: bool = False,
+    no_block_columns: bool = False,
     contracts_mode: str = "check",
     emit_gpu: Optional[str] = None,
     emit_gpu_dir: Optional[str] = None,
     ram_budget: Optional[int] = None,
+    no_prefetch: bool = False,
+    vulkan: bool = False,
 ) -> Tuple[int, Optional[str], Optional[Dict[str, Any]], List[Diagnostic]]:
     """Run all ZcLang compiler passes and optionally emit/compile C11."""
     _load_compiler_imports()
@@ -2281,7 +2346,9 @@ def compile_source(
     )
     sc = analyze_storage_coloring(prog, tc, qr, elided_let_ids=elided_lets)
     contract_rep = verify_contracts(prog, tc, strict=(contracts_mode == "strict"))
-    aara = verify_aara_bounds(prog, tc, qr, elided_let_ids=elided_lets)
+    aara = verify_aara_bounds(
+        prog, tc, qr, elided_let_ids=elided_lets, static_memory_asked=ram_budget is not None
+    )
     dbsp_rep: Optional[DbspPlanReport] = (
         analyze_dbsp_views(prog, tc) if tc.incremental_views else None
     )
@@ -2302,7 +2369,7 @@ def compile_source(
         )
 
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     analysis_dict: Optional[Dict[str, Any]] = None
     if dump_analysis:
@@ -2328,11 +2395,16 @@ def compile_source(
         rep_p = phase_rep if phase_rep is not None else analyze_phase_schedules(prog, tc)
         print(rep_p.format_human())
 
-    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats:
+    if critical_path or critical_svg:
+        _print_critical_path(prog, tc, phase_rep, durations_path, cores, critical_svg, filename)
+
+    if check_only and emit_proof_cert_path is None and emit_gpu is None and not print_stats and not dump_situations and not dump_columns:
         return EXIT_OK, None, analysis_dict, warnings
 
     farkas_certs: List[Dict[str, Any]] = []
     gpu_bundles: List[Any] = []
+    situation_rows: List[Dict[str, Any]] = []
+    column_rows: List[Dict[str, Any]] = []
     c_code = emit_c11(
         prog,
         tc,
@@ -2351,8 +2423,41 @@ def compile_source(
         gpu_bundles_sink=gpu_bundles if emit_gpu is not None else None,
         dbsp_report=dbsp_rep,
         phase_report=phase_rep,
+        phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
+        prefetch=not no_prefetch,
+        # The cache is static memory: `--tiny` and `--ram-budget` keep the plain loop.
+        situations=not (no_situations or tiny or ram_budget is not None),
+        situation_sink=situation_rows,
+        vulkan=vulkan,
+        # Block columns reserve address space with mmap, on the host only. The Windows
+        # path of zc_col.h has never run, so tables keep plain arrays there.
+        block_columns=not (
+            no_block_columns or tiny or ram_budget is not None or target is not None
+            or eff_backend == "compcert" or target_info.os == "windows" or sys.platform == "win32"
+        ),
+        column_sink=column_rows,
     )
+
+    if dump_columns:
+        if not column_rows:
+            print("block columns: no `i64` table column to choose for")
+        for row in column_rows:
+            name = ".".join(p for p in (row["table"], row["state"], row["column"]) if p != "Default")
+            print(f"{name}: {'blocks' if row['blocks'] else 'plain i64, because ' + row['why_not']}")
+
+    if dump_situations:
+        if not situation_rows:
+            print("per-situation loops: no `for e in Table.State` loop looked at")
+        for row in situation_rows:
+            head = f"line {row['line']} `{row['in']}` over {row['table']}:"
+            how = [w for w, on in (("rows left untouched", row["rows_untouched"]), ("results cached", row["cached"])) if on]
+            if how:
+                cols = f"reads {', '.join(row['reads']) or 'nothing'}; writes {', '.join(row['writes'])}"
+                why = f"; not both, because {row['why_not']}" if row["why_not"] else ""
+                print(f"{head} {' and '.join(how)} ({cols}){why}")
+            else:
+                print(f"{head} per row, because {row['why_not']}")
 
     if print_stats:
         from zclang.ast import Block, GhostStmt, IfExpr, ForStmt, ForEachStmt, WhileStmt, ParForStmt, DeferStmt, FnDef
@@ -2389,14 +2494,17 @@ def compile_source(
         print(f"  warnings          : {len(warnings)}")
 
     if emit_gpu is not None:
-        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl"}
+        _EXT_MAP = {"opencl": ".cl", "msl": ".metal", "wgsl": ".wgsl", "spirv": ".spv"}
         if emit_gpu_dir is not None:
             out_dir = Path(emit_gpu_dir)
             out_dir.mkdir(parents=True, exist_ok=True)
             for b in gpu_bundles:
                 for d_name, d_src in b.sources.items():
                     ext = _EXT_MAP.get(d_name, f".{d_name}")
-                    (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
+                    if d_name == "spirv" and getattr(b, "spirv_binary", None) is not None:
+                        (out_dir / f"{b.kernel_name}{ext}").write_bytes(b.spirv_binary)
+                    else:
+                        (out_dir / f"{b.kernel_name}{ext}").write_text(d_src, encoding="utf-8")
         else:
             # Print emitted GPU shaders cleanly to stdout when no --emit-gpu-dir given
             for b in gpu_bundles:
@@ -2814,7 +2922,7 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "(commands: `zc doctor [--json]`, `zc --version`, `zc init`, `zc build`, `zc run [file.zc]`, "
         "`zc test`, `zc clean`, `zc verify <file.zc>`, `zc bridge <input> [--emit-rust|--emit-header|...]`, "
         "`zc fmt [--check] [--stdout] <files...>`, `zc explain <CODE>|--list`, "
-        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
+        "`zc fix <file.zc> [--dry-run]`, `zc holes <file.zc>`, `zc ask <file.zc> <fn>`, `zc synth <file.zc> [--apply]`, `zc agent-loop <file.zc>`, "
         "`zc pack <input.json> --emit-c <out.h>`, `zc mem-plan <spec.json|file.zc> [--ram-budget <bytes>]`, "
         "`zc audit <file.zc> [--ram-budget <bytes>] [--emit-cert <out.json>]`, "
         "`zc lift <file.c> [-o out.zc] [--verify] [--report] [--preprocess] [--allow-raw]`, "
@@ -2841,17 +2949,23 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
     parser.add_argument("--emit-header", dest="emit_header", default=None, help="Write standalone C11 public header to path (defaults to <out_stem>.h in --emit-lib)")
     parser.add_argument("--emit-proof-cert", dest="emit_proof_cert", default=None, help="Write Farkas proof-carrying BCE/2D-stencil/disjointness/contract certificate bundle JSON to path")
     parser.add_argument(
+        "--vulkan",
+        dest="vulkan",
+        action="store_true",
+        help="Run `par(gpu)` loops on the CPU and a Vulkan device together",
+    )
+    parser.add_argument(
         "--emit-gpu",
         dest="emit_gpu",
-        choices=["wgsl", "msl", "opencl", "all"],
+        choices=["wgsl", "msl", "opencl", "spirv", "all"],
         default=None,
-        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, or `all`)",
+        help="Emit portable GPU compute shaders (`wgsl`, `msl`, `opencl`, `spirv`, or `all`)",
     )
     parser.add_argument(
         "--emit-gpu-dir",
         dest="emit_gpu_dir",
         default=None,
-        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`) into directory",
+        help="Write emitted GPU shader files (`.cl`/`.metal`/`.wgsl`/`.spv`) into directory",
     )
     parser.add_argument(
         "--dump-fusion",
@@ -2866,10 +2980,64 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         help="Print ZC 2.0 DBSP algebraic auto-differentiation plan (operators, complexity, invertibility)",
     )
     parser.add_argument(
+        "--walls",
+        action="store_true",
+        help="List every wait of each `#[task]` and whether it is a wall (stops the program) or not",
+    )
+    parser.add_argument(
         "--dump-phases",
         dest="dump_phases",
         action="store_true",
         help="Print ZC 2.0 effect-phase conflict DAG and minimal parallel wave schedule",
+    )
+    parser.add_argument(
+        "--phase-times",
+        dest="phase_times",
+        action="store_true",
+        help="Time every phase; the program writes the totals to $ZC_PHASE_TIMES (or stderr) on exit",
+    )
+    parser.add_argument(
+        "--critical-path",
+        dest="critical_path",
+        action="store_true",
+        help="Print the PERT table of each run_phases call: earliest/latest start, slack, longest chain",
+    )
+    parser.add_argument(
+        "--durations",
+        dest="durations",
+        default=None,
+        help="Phase durations for --critical-path (the file a --phase-times program wrote)",
+    )
+    parser.add_argument("--cores", dest="cores", type=int, default=4, help="Core count for --critical-path")
+    parser.add_argument(
+        "--critical-svg",
+        dest="critical_svg",
+        default=None,
+        help="Draw the critical path chart to this SVG file",
+    )
+    parser.add_argument(
+        "--dump-situations",
+        dest="dump_situations",
+        action="store_true",
+        help="Say which table loops work per distinct row situation instead of per row, and why the others do not",
+    )
+    parser.add_argument(
+        "--no-situations",
+        dest="no_situations",
+        action="store_true",
+        help="Compute every table row, never reuse the result of an identical one",
+    )
+    parser.add_argument(
+        "--dump-columns",
+        dest="dump_columns",
+        action="store_true",
+        help="Say which i64 table columns are stored in blocks at the width their values need, and why the others are not",
+    )
+    parser.add_argument(
+        "--no-block-columns",
+        dest="no_block_columns",
+        action="store_true",
+        help="Store every table column as a plain array",
     )
     parser.add_argument(
         "--no-fusion",
@@ -2934,6 +3102,12 @@ def _parse_cli_args(argv: Sequence[str], *, prog: str = "zclang") -> argparse.Na
         "--tiny",
         action="store_true",
         help="Tiny executable mode (`-Os -ffunction-sections -fdata-sections` + GC/dead-strip, or MSVC `/O1 /Gw /Gy /OPT:REF /OPT:ICF`)",
+    )
+    parser.add_argument(
+        "--no-prefetch",
+        dest="no_prefetch",
+        action="store_true",
+        help="Do not ask for a loop's indirect memory reads ahead of time",
     )
     parser.add_argument(
         "-g",
@@ -3461,7 +3635,7 @@ def cmd_verify(argv: Sequence[str], *, prog: str = "zc") -> int:
     elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
 
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     if warnings and ns.diag == "human":
         print(
@@ -4690,7 +4864,7 @@ def cmd_audit(argv: Sequence[str], *, prog: str = "zc") -> int:
 
     elapsed_ms = (time.perf_counter_ns() - t0_ns) // 1_000_000
     warnings: List[Diagnostic] = (
-        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings)
+        list(tc.warnings) + list(qr.warnings) + list(sc.warnings) + list(contract_rep.warnings) + list(aara.warnings)
     )
     mem_diags = list(mem_rep.diagnostics)
     all_diags = warnings + mem_diags
@@ -4845,6 +5019,9 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     parser.add_argument("--report", action="store_true", help="Print lifting telemetry report")
     parser.add_argument("--preprocess", action="store_true", help="Run `gcc -E` preprocessing before C11 parsing")
     parser.add_argument("--allow-raw", action="store_true", help="Allow `raw {}` blocks for genuinely unliftable constructs")
+    parser.add_argument("--flat", action="store_true", help="Use agnostic linear-memory flat lifter (`c_lift_flat`) for arbitrary C11")
+    parser.add_argument("-D", "--define", dest="defines", action="append", default=[], metavar="NAME[=VAL]", help="Macro definition for `--preprocess` (repeatable)")
+    parser.add_argument("-I", "--include-dir", dest="include_dirs", action="append", default=[], metavar="DIR", help="Include directory for `--preprocess` (repeatable)")
 
     try:
         ns = parser.parse_args(list(argv))
@@ -4853,7 +5030,7 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
 
     c_path = Path(ns.file)
     if not c_path.is_file():
-        print(f"{prog} lift: error[E0002]: C input file not found: `{c_path}`", file=sys.stderr)
+        print(f"{prog} lift: error[E0002]: input file not found: `{c_path}`", file=sys.stderr)
         return EXIT_CLI_IO
 
     # Strictly lazy-import `zclang.c_lift` inside `cmd_lift` so `zc --version`/`zc doctor` stay fast!
@@ -4865,11 +5042,51 @@ def cmd_lift(argv: Sequence[str], *, prog: str = "zc") -> int:
     )
     from zclang.c_lift_parser import CLiftParseError
 
+    if ns.flat:
+        from zclang.c_lift_flat import lift_c_flat_file
+
+        try:
+            flat_src = lift_c_flat_file(
+                str(c_path),
+                preprocess=bool(ns.preprocess),
+                defines=tuple(ns.defines),
+                include_dirs=tuple(ns.include_dirs),
+            )
+        except (CLiftParseError, CLiftError, OSError) as exc:
+            print(f"{prog} lift --flat: error[E0001]: {exc}", file=sys.stderr)
+            return EXIT_CLI_IO
+        if ns.out_zc is not None:
+            out_path = Path(ns.out_zc)
+            try:
+                out_path.parent.mkdir(parents=True, exist_ok=True)
+                out_path.write_text(flat_src, encoding="utf-8")
+            except OSError as exc:
+                print(f"{prog} lift: error[E0002]: cannot write `{out_path}`: {exc}", file=sys.stderr)
+                return EXIT_CLI_IO
+        else:
+            sys.stdout.write(flat_src)
+        if ns.verify:
+            vres = verify_lifted_equivalence(c_path, flat_src, allow_raw=False)
+            v_stream = sys.stdout if ns.out_zc is not None else sys.stderr
+            if vres.passed:
+                zm_s = "0-malloc=OK" if vres.zero_malloc_ok else "0-malloc=N/A"
+                print(
+                    f"{prog} lift --flat --verify: PASS (bit-identical, UBSan=OK, {zm_s}, rc={vres.zc_rc})",
+                    file=v_stream,
+                )
+                return EXIT_OK
+            for err in vres.errors:
+                print(f"{prog} lift --flat --verify: error: {err}", file=sys.stderr)
+            return EXIT_CLI_IO
+        return EXIT_OK
+
     try:
         res = lift_c_file(
             c_path,
             preprocess=bool(ns.preprocess),
             allow_raw=bool(ns.allow_raw),
+            defines=tuple(ns.defines),
+            include_dirs=tuple(ns.include_dirs),
         )
     except (CLiftParseError, CLiftError, OSError) as exc:
         print(f"{prog} lift: error[E0001]: {exc}", file=sys.stderr)
@@ -5210,6 +5427,10 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
             return cmd_holes(raw_argv[1:], prog=cli_prog)
         if sub == "synth":
             return cmd_synth(raw_argv[1:], prog=cli_prog)
+        if sub == "ask":
+            from zclang.ask import main as ask_main
+
+            return ask_main(raw_argv[1:])
         if sub == "agent-loop":
             return cmd_agent_loop(raw_argv[1:], prog=cli_prog)
         if sub == "inspect-fn":
@@ -5304,6 +5525,17 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         )
         return EXIT_CLI_IO
 
+    if ns.walls:
+        from zclang.parser import parse_source
+        from zclang.tasks import walls
+
+        try:
+            print("\n".join(walls(parse_source(source, filename=str(zc_path)))))
+        except ZcError as exc:
+            print(exc.format_human(), file=sys.stderr)
+            return exc.exit_code
+        return 0
+
     run_tmp_dir: Optional[tempfile.TemporaryDirectory[str]] = None
     out_bin = ns.out_bin
     if run_mode:
@@ -5318,6 +5550,10 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
         and not ns.dump_fusion
         and not ns.dump_dbsp
         and not ns.dump_phases
+        and not ns.critical_path
+        and not ns.critical_svg
+        and not ns.dump_situations
+        and not ns.dump_columns
         and not ns.print_cc_cmd
         and ns.emit_c is None
         and ns.emit_header is None
@@ -5410,11 +5646,22 @@ def _run_command(raw_argv: List[str], *, prog: Optional[str]) -> int:
                 defines=ns.defines,
                 dump_fusion=ns.dump_fusion,
                 no_fusion=ns.no_fusion,
+                no_prefetch=ns.no_prefetch,
                 dump_dbsp=ns.dump_dbsp,
                 dump_phases=ns.dump_phases,
+                phase_times=ns.phase_times,
+                critical_path=ns.critical_path,
+                durations_path=ns.durations,
+                cores=ns.cores,
+                critical_svg=ns.critical_svg,
+                dump_situations=ns.dump_situations,
+                no_situations=ns.no_situations,
+                dump_columns=ns.dump_columns,
+                no_block_columns=ns.no_block_columns,
                 contracts_mode=ns.contracts_mode,
                 emit_gpu=ns.emit_gpu,
                 emit_gpu_dir=ns.emit_gpu_dir,
+                vulkan=ns.vulkan,
                 ram_budget=ns.ram_budget,
             )
         except ZcError as err:

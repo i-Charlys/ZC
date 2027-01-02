@@ -1626,6 +1626,9 @@ class _ComptimeLowerer:
                         span=item.span,
                         is_pub=item.is_pub,
                         exec_space=item.exec_space,
+                        every=item.every,
+                        after=item.after,
+                        optional=item.optional,
                     )
                 )
             else:
@@ -1795,6 +1798,7 @@ class _ComptimeLowerer:
                 attrs=stmt.attrs,
                 invariants=new_invs,
                 decreases=new_dec,
+                repeat_guard=stmt.repeat_guard,
             )
         if isinstance(stmt, ForEachStmt):
             new_iter = self._lower_expr(stmt.iterable)
@@ -2386,7 +2390,9 @@ def expand_imports_cimports_and_comptime(
         csource_files=tuple(csource_files),
         link_libs=tuple(link_libs),
     )
-    return lowered_prog, tuple(cimport_header_dirs)
+    from zclang.tasks import lower_tasks
+
+    return lower_tasks(lowered_prog), tuple(cimport_header_dirs)
 
 
 __all__ = [

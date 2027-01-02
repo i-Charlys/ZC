@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import sys
+
 from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import replace as dc_replace
 import re
-from typing import Any, Callable, Dict, FrozenSet, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple, Union
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
+from zclang.byte_search import match_byte_search
+from zclang.contract_verifier import _extract_lvalue_base_names, _walk_nodes, proofs_without_unchecked_clauses
 from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
 from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param, may_evaluate_twice
 from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address, range_declaration
@@ -85,6 +90,15 @@ from zclang.ast import (
     WhileStmt,
     WildcardPat,
 )
+from zclang.block_columns import MAX_LOOP_COLS, choose as choose_block_columns, loop_runs_by_block
+from zclang.block_loops import Accumulate, Shortcut, shortcut as block_shortcut
+from zclang.column_plan import (
+    one_thread_per_column,
+    plan_loop as plan_columns,
+    sole_writer_is_setter,
+    sums_to_test,
+    takes_diffs,
+)
 from zclang.errors import SourceSpan, ZcError
 from zclang.qtt_regions import FnQttRegionInfo, IntervalInfo, QttRegionReport
 from zclang.storage_coloring import (
@@ -94,7 +108,24 @@ from zclang.storage_coloring import (
     StorageColorReport,
     VarStorageDecision,
 )
+from zclang.typecheck import (
+    view_where_terms,
+    _EXPLICIT_CAST_BUILTINS,
+    _SIMD_LOAD_BUILTINS,
+    _SIMD_PURE_BUILTINS,
+    _SIMD_STORE_BUILTINS,
+    _WIRE_READ_BUILTINS,
+    _WIRE_WRITE_BUILTINS,
+)
+from zclang.phase_parallel import wave_may_share_cores
+from zclang.prefetch import MIN_BYTES as PREFETCH_MIN_BYTES, CArray, Renderer, plan_loop
+from zclang.situations import MIN_COST as SITUATION_MIN_COST
+from zclang.situations import SCALARS as SITUATION_SCALARS
+from zclang.situations import Analyzer as SituationAnalyzer
+from zclang.phase_cycle import PHASE_FN_PREFIX, phase_fn_name, with_phase_fns
+from zclang.situations import table_loops_may_run_in_parallel
 from zclang.typesys import (
+    PHASE_WAVE_MIN_GAIN_NS,
     BOOL_TY,
     F32_TY,
     F64_TY,
@@ -437,6 +468,64 @@ def _find_step(node: object, name: str) -> Optional[AssignStmt]:
     return None
 
 
+# Folds a pending delta buffer in place. Each element starts with `key` bytes that
+# identify it, followed by its `int32_t` weight. Removals come out first, so that a
+# view keyed by row sees the old value leave before the new one arrives.
+_DBSP_COMPACT_C: Tuple[str, ...] = tuple(
+    """\
+static ZC_MAYBE_UNUSED void zc_view_swap(unsigned char *x, unsigned char *y, size_t elem) {
+    unsigned char t[32];
+    memcpy(t, x, elem);
+    memmove(x, y, elem);
+    memcpy(y, t, elem);
+}
+static ZC_MAYBE_UNUSED void zc_view_sift(unsigned char *a, uint32_t root, uint32_t end, size_t elem, size_t key) {
+    while (root < end / 2u) {
+        uint32_t c = 2u * root + 1u;
+        if (c + 1u < end && memcmp(a + c * elem, a + (c + 1u) * elem, key) < 0) { ++c; }
+        if (memcmp(a + root * elem, a + c * elem, key) >= 0) { return; }
+        zc_view_swap(a + root * elem, a + c * elem, elem);
+        root = c;
+    }
+}
+static ZC_MAYBE_UNUSED uint32_t zc_view_compact(void *base, uint32_t n, size_t elem, size_t key) {
+    unsigned char *a = (unsigned char *)base;
+    for (uint32_t i = n / 2u; i > 0u; --i) { zc_view_sift(a, i - 1u, n, elem, key); }
+    for (uint32_t end = n; end > 1u; --end) {
+        zc_view_swap(a, a + (end - 1u) * elem, elem);
+        zc_view_sift(a, 0u, end - 1u, elem, key);
+    }
+    uint32_t m = 0u;
+    for (uint32_t i = 0u; i < n;) {
+        int32_t sum = 0;
+        uint32_t j = i;
+        for (; j < n && memcmp(a + j * elem, a + i * elem, key) == 0; ++j) {
+            int32_t w;
+            memcpy(&w, a + j * elem + key, sizeof(w));
+            sum += w;
+        }
+        if (sum != 0) {
+            memmove(a + m * elem, a + i * elem, elem);
+            memcpy(a + m * elem + key, &sum, sizeof(sum));
+            ++m;
+        }
+        i = j;
+    }
+    uint32_t removals = 0u;
+    for (uint32_t i = 0u; i < m; ++i) {
+        int32_t w;
+        memcpy(&w, a + i * elem + key, sizeof(w));
+        if (w < 0) {
+            zc_view_swap(a + i * elem, a + removals * elem, elem);
+            ++removals;
+        }
+    }
+    return m;
+}
+""".split("\n")
+)
+
+
 @dataclass
 class _HoistedArrayInfo:
     """Loop-invariant hoisted contiguous pointer & bounds for an array variable."""
@@ -451,6 +540,22 @@ class _HoistedArrayInfo:
     is_writable: bool
     unchecked_node_ids: Set[int]
     is_byte_ptr: bool = False
+
+
+# Builtins that read their integer arguments and never write them. A counter
+# passed to one of these keeps what is known about its sign.
+_VALUE_ONLY_BUILTINS: FrozenSet[str] = frozenset(
+    {"min", "max", "clamp", "abs", "sizeof", "swizzle"}
+    | set(_SIMD_LOAD_BUILTINS)
+    | set(_SIMD_STORE_BUILTINS)
+    | set(_SIMD_PURE_BUILTINS)
+    | set(_EXPLICIT_CAST_BUILTINS)
+    | set(_WIRE_READ_BUILTINS)
+    | set(_WIRE_WRITE_BUILTINS)
+)
+
+# Built-in methods that write neither their receiver nor an argument.
+_READ_ONLY_METHODS: FrozenSet[str] = frozenset({"len", "swizzle", "swizzle_xor"} | set(_EXPLICIT_CAST_BUILTINS))
 
 
 class _GuardState:
@@ -476,6 +581,9 @@ class _GuardState:
         self.nonneg_invariants: Set[str] = set()
         # c_names that no write in the whole function can make negative
         self.always_nonneg: Set[str] = set()
+        # c_names that `x < y` has shown to be below their type's maximum, so
+        # that `x + 1` fits; forgotten as soon as `x` is written
+        self.below_max: Set[str] = set()
 
     def copy(self) -> _GuardState:
         g = _GuardState()
@@ -497,9 +605,11 @@ class _GuardState:
         g.disjoint_pairs = set(self.disjoint_pairs)
         g.nonneg_invariants = set(self.nonneg_invariants)
         g.always_nonneg = set(self.always_nonneg)
+        g.below_max = set(self.below_max)
         return g
 
     def invalidate_var(self, c_name: str) -> None:
+        self.below_max.discard(c_name)
         self.var_bounds.pop(c_name, None)
         self.arr_min_len.pop(c_name, None)
         self.len_aliases.pop(c_name, None)
@@ -630,6 +740,8 @@ class _ScopeCleanup:
     c_expr: str
     extra: str = ""
     body: Optional[Block] = None
+    # Bindings in scope where a `defer` was written; its body names those.
+    scopes: Optional[List[Dict[str, Any]]] = None
 
 
 @dataclass
@@ -655,6 +767,26 @@ class _BlockFrame:
     end_used: bool = False
 
 
+_LINK_SECTION_RE = re.compile(r"^[A-Za-z0-9_.$@-]+$")
+
+
+def _cannot_trap(e: Any) -> bool:
+    """True if `e` may be evaluated even when the source would skip it.
+
+    Checked `+ - * / %`, shifts, negation and casts trap, so a branch or a
+    `&&` / `||` right side holding one has to be lowered behind its condition.
+    """
+    if isinstance(e, (LitExpr, IdentExpr)):
+        return True
+    if isinstance(e, UnaryExpr) and e.op in ("!", "~", "not"):
+        return _cannot_trap(e.operand)
+    if isinstance(e, BinExpr) and e.op in (
+        "==", "!=", "<", "<=", ">", ">=", "&", "|", "^", "+%", "-%", "*%", "&&", "||", "and", "or",
+    ):
+        return _cannot_trap(e.left) and _cannot_trap(e.right)
+    return False
+
+
 class _C11Codegen:
     """Deterministic ISO C11 emitter consuming M1-M3 typed/colored/AARA IR."""
 
@@ -677,8 +809,15 @@ class _C11Codegen:
         emit_gpu: Optional[str] = None,
         gpu_bundles_sink: Optional[List[Any]] = None,
         dbsp_report: Optional[Any] = None,
+        prefetch: bool = True,
         phase_report: Optional[Any] = None,
+        phase_times: bool = False,
         ram_budget_rep: Optional[Any] = None,
+        situations: bool = True,
+        situation_sink: Optional[List[Dict[str, Any]]] = None,
+        vulkan: bool = False,
+        block_columns: bool = False,
+        column_sink: Optional[List[Dict[str, Any]]] = None,
     ) -> None:
         self.prog = prog
         self.tc = tc
@@ -702,14 +841,60 @@ class _C11Codegen:
             set(contract_report.proved_expr_ids) if contract_report is not None else set()
         )
         self._contracts_mode = contracts_mode
+        if contracts_mode == "debug" and contract_report is not None:
+            # `NDEBUG` drops the unproved checks, so no proof may rest on them.
+            self._contract_proved_ids = proofs_without_unchecked_clauses(prog, tc, contract_report)
+        # A fused group runs its loops as one and would drop their checks.
+        for block_id, groups in list(self._fusion_groups_by_block.items()):
+            kept = {
+                k: g for k, g in groups.items()
+                if not any(
+                    isinstance(lp, ForStmt) and self._loop_checks(lp) != ((), None)
+                    for lp in g.loop_stmts
+                )
+            }
+            if len(kept) != len(groups):
+                # shortcut: one checked loop disables every fusion of the function's
+                # blocks, filter per group once dead-temp ownership is tracked per group
+                self._fusion_groups_by_block = {}
+                self._fusion_elided_let_ids = set()
+                break
         self._trap_assumes = trap_assumes
+        # Per-situation loops (`zclang/situations.py`): the analyzer, and the loop being emitted.
+        analyzer = SituationAnalyzer(
+            {
+                f.name: f
+                for f in prog.items
+                if isinstance(f, FnDef) and f.extern_abi is None and f.impl_target is None
+            },
+            set(tc.consts),
+        )
+        self._purity = analyzer  # column loops may call what it finds pure
+        self._situations = (
+            analyzer
+            if situations
+            else None
+        )
+        self._situation_sink = situation_sink
+        # Filled once the phases are analysed: (table, state, column) -> C name of its ZcCol.
+        self._block_cols: Dict[Tuple[str, str, str], str] = {}
+        # Inside a block loop: (row, column) -> C expressions that read and write the row's value.
+        self._block_rows: Dict[Tuple[str, str], Tuple[str, str]] = {}
+        self._situation_seen: List[object] = []
+        self._threaded_table_loops = situations and table_loops_may_run_in_parallel(prog.items)
+        self.uses_lazy_rows = False
+        self._situation_writes: Optional[Tuple[str, Dict[str, int], str]] = None
         self._emit_gpu = emit_gpu
+        self._vulkan = vulkan
+        self._uses_vk_runtime = False
+        self._last_gpu_bundle: Optional[Any] = None
         self._gpu_bundles_sink = gpu_bundles_sink
         self.uses_gpu_runtime = bool(getattr(tc, "gpu_loops", None))
         self.uses_zc20_tables = bool(getattr(tc, "tables", None))
         self.uses_zc20_dbsp = bool(getattr(tc, "incremental_views", None))
         self.uses_zc20_phases = bool(getattr(tc, "phases", None))
         self._dbsp_report = dbsp_report
+        self._prefetch = prefetch
         self._phase_report = phase_report
         self._ram_budget_rep = ram_budget_rep
         if self.uses_zc20_dbsp and self._dbsp_report is None:
@@ -719,9 +904,25 @@ class _C11Codegen:
             from zclang.phase_scheduler import analyze_phase_schedules
             self._phase_report = analyze_phase_schedules(prog, tc)
         self._zc20_defs: List[str] = []
+        if block_columns and self.uses_zc20_tables:
+            self._choose_block_columns(situations, column_sink)
+        self._column_bounds_ok = self.uses_zc20_tables and sole_writer_is_setter(prog)
+        self._columns_one_thread = self.uses_zc20_tables and one_thread_per_column(prog)
+        # Sums of a table loop whose overflow was tested for the rows being run.
+        self._tested_sums: Set[int] = set()
+        self._column_ubs: Set[Tuple[str, int]] = set()
+        self._direct_cols: Dict[Tuple[str, str], str] = {}
+        # (row, column) -> (pointer, mark each row as it is written)
+        self._direct_stores: Dict[Tuple[str, str], Tuple[str, bool]] = {}
+        self._takes_diffs = self.uses_zc20_tables and takes_diffs(prog)
+        # Tables no situation holds for as long as the loop being emitted runs.
+        self._raw_tables: Set[str] = set()
+        self._col_bounded_idx: Set[int] = set()
         self._zc20_phase_defs: List[str] = []
-        self._zc20_phase_protos: List[str] = []
+        self._phase_times = phase_times
+        self._zc20_timed_phases: List[str] = []
         self._zc20_wave_defs: List[str] = []
+        self._zc20_cost_defs: List[str] = []  # last duration of each phase, per budgeted call
         self._zc20_wave_id = 0
         self._zc20_needs_par_preamble = False
         self._table_col_ids: Dict[Tuple[str, str, str], int] = {}
@@ -800,6 +1001,9 @@ class _C11Codegen:
         self._type_names: Dict[str, str] = {}
         self._registered_type_keys: Set[str] = set()
         self._const_defs: List[str] = []
+        self._late_static_defs: List[str] = []
+        self.uses_mmu_arena: bool = False
+        self.uses_bit_helpers: bool = False
         self._bytes_defs: List[str] = []
         self._bytes_literals: Dict[bytes, str] = {}
         self._const_bindings: Dict[str, _VarBinding] = {}
@@ -807,6 +1011,7 @@ class _C11Codegen:
         self._closure_defs: List[str] = []
         self._parallel_defs: List[str] = []
         self._par_loop_defs: List[str] = []
+        self._span_rules: Dict[str, List[str]] = {}
         self._refill_id = 0
         self._refill_preamble_done = False
         self._fn_protos: List[str] = []
@@ -839,6 +1044,12 @@ class _C11Codegen:
         self._loop_var_ranges: Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]] = {}
         self._dynamic_hoist_depth: int = 0
         self._bounded_counter_steps: Set[int] = set()
+        self._fn_borrowed_names: Set[str] = set()
+        # Index arithmetic that a hoisted loop's interval test has shown to fit,
+        # set only while the body guarded by that test is emitted
+        self._irange_safe_ops: Set[int] = set()
+        # The index walk being emitted (`zclang/index_walk.py`): its self-calls count down
+        self._cur_walk_fn: Optional[str] = None
         self._guard_state: _GuardState = _GuardState()
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
@@ -853,6 +1064,8 @@ class _C11Codegen:
         # Call-graph & whole-program unboxed-view / pure-leaf analysis
         self._fns_in_parallel: Set[str] = set()
         self._recursive_fns: Set[str] = set()
+        self._reentrant_fns: Set[str] = set()
+        self._in_closure_body = False
         self._first_class_fns: Set[str] = set()
         self._exported_fns: Set[str] = {
             finfo.name for finfo in tc.fns.values() if finfo.extern_abi == "C"
@@ -970,10 +1183,11 @@ class _C11Codegen:
             and fn_name not in self._fns_in_parallel
             and fn_name not in self._recursive_fns
             and fn_name not in self._first_class_fns
+            and fn_name not in self._reentrant_fns
         )
 
     def _can_use_static_storage(self) -> bool:
-        if self._cur_fn is None:
+        if self._cur_fn is None or self._in_closure_body:
             return False
         if not self._fn_can_use_static_storage(self._cur_fn.name):
             return False
@@ -983,11 +1197,19 @@ class _C11Codegen:
         # non-parallel-reachable function are distinct single-invocation C functions (race-free).
         return self._parallel_depth == 1
 
+    def _value_args(self, e: CallExpr) -> Sequence[Expr]:
+        """Arguments evaluated as values: the rule of `span_computed` is a plain C pointer."""
+        ct = self.tc.call_targets.get(id(e))
+        if ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
+            return (e.args[0], e.args[2])
+        return e.args
+
     def _compute_program_call_flags(self) -> None:
         """Compute transitive parallel-reachable, recursive, and first-class function sets."""
         call_graph: Dict[str, Set[str]] = {fn: set() for fn in self.tc.fns}
         direct_par_callees: Set[str] = set()
         first_class: Set[str] = set()
+        self._span_rule_fns: Set[str] = set()
 
         def _walk_e(fn_name: str, e: Expr, in_par: bool) -> None:
             if isinstance(e, IdentExpr):
@@ -1003,13 +1225,28 @@ class _C11Codegen:
                 _walk_e(fn_name, e.body, True)
             elif isinstance(e, CallExpr):
                 ct = self.tc.call_targets.get(id(e))
+                if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
+                    plan = (
+                        self._phase_report.schedule_by_call.get(id(e))
+                        if self._phase_report is not None and ct.kind == "run_phases"
+                        else None
+                    )
+                    shared = {p for w in plan.waves if w.is_parallel for p in w.phases} if plan else set()
+                    info = self.tc.run_phases_calls[id(e)]
+                    for pname, call in zip(info.phase_names, info.calls):
+                        _walk_e(fn_name, call, in_par or pname in shared)
+                    return
                 if ct is not None and ct.kind == "fn":
                     call_graph[fn_name].add(ct.name)
                     if in_par:
                         direct_par_callees.add(ct.name)
+                elif ct is not None and ct.kind == "builtin" and ct.name == "span_computed":
+                    direct_par_callees.add(e.args[1].name)
+                    self._span_rule_fns.add(e.args[1].name)
+                    call_graph[fn_name].add(e.args[1].name)
                 elif not isinstance(e.callee, IdentExpr):
                     _walk_e(fn_name, e.callee, in_par)
-                for a in e.args:
+                for a in self._value_args(e):
                     _walk_e(fn_name, a, in_par)
             elif isinstance(e, Block):
                 for st in e.stmts:
@@ -1147,6 +1384,66 @@ class _C11Codegen:
                     visited.add(cur)
                     work.extend(call_graph.get(cur, ()))
 
+        # A call through a value (closure, function pointer) can come back into its caller
+        # without a cycle in the call graph. A function that makes one, and that a closure
+        # or a function value can reach, keeps its buffers on the stack.
+        def _calls(node: Any) -> Iterator[CallExpr]:
+            if isinstance(node, (list, tuple)):
+                for item in node:
+                    yield from _calls(item)
+            elif is_dataclass(node) and not isinstance(node, type):
+                if isinstance(node, CallExpr):
+                    yield node
+                for f in fields(node):
+                    if f.name != "span":
+                        yield from _calls(getattr(node, f.name))
+
+        def _closures(node: Any) -> Iterator[ClosureExpr]:
+            if isinstance(node, (list, tuple)):
+                for item in node:
+                    yield from _closures(item)
+            elif is_dataclass(node) and not isinstance(node, type):
+                if isinstance(node, ClosureExpr):
+                    yield node
+                for f in fields(node):
+                    if f.name != "span":
+                        yield from _closures(getattr(node, f.name))
+
+        indirect: Set[str] = set()
+        called_back: Set[str] = set(first_class)
+        for item in self.prog.items:
+            if not isinstance(item, FnDef):
+                continue
+            for call in _calls(item.body):
+                ct = self.tc.call_targets.get(id(call))
+                if ct is not None and (
+                    ct.kind in ("closure", "local", "cfnptr")
+                    or (ct.kind == "extern" and any(isinstance(self.tc.expr_types.get(id(a)), FnTy) for a in call.args))
+                ):
+                    indirect.add(item.name)
+            for clo in _closures(item.body):
+                for call in _calls(clo.body):
+                    ct = self.tc.call_targets.get(id(call))
+                    if ct is not None and ct.kind == "fn":
+                        called_back.add(ct.name)
+        work = list(called_back)
+        while work:
+            for nxt in call_graph.get(work.pop(), ()):
+                if nxt not in called_back:
+                    called_back.add(nxt)
+                    work.append(nxt)
+        for fn_name in called_back:
+            seen: Set[str] = set()
+            work = [fn_name]
+            while work:
+                cur = work.pop()
+                if cur in indirect:
+                    self._reentrant_fns.add(fn_name)
+                    break
+                if cur not in seen:
+                    seen.add(cur)
+                    work.extend(call_graph.get(cur, ()))
+
         # Pure leaf / env-free function analysis:
         # A function needs `ZcRtEnv *zc_env` iff it is `main`, first-class, allocates
         # in region/bipolar/pack/vm/fbip/chan/closure/parallel, calls a closure, or
@@ -1181,7 +1478,7 @@ class _C11Codegen:
                 elif not isinstance(e.callee, IdentExpr):
                     if _expr_uses_env(e.callee):
                         return True
-                return any(_expr_uses_env(a) for a in e.args)
+                return any(_expr_uses_env(a) for a in self._value_args(e))
             if isinstance(e, MatchExpr):
                 scrut_ty = self.tc.type_of(e.scrutinee)
                 if isinstance(scrut_ty, EnumTy) and scrut_ty.name in self.fbip_enums:
@@ -2640,6 +2937,18 @@ class _C11Codegen:
     def _emit_line(self, line: str) -> None:
         self._stmts.append(("    " * self._indent) + line)
 
+    def _emit_deferred_body(self, cl: _ScopeCleanup) -> None:
+        """Emit a `defer` body at an exit, with the names it had where it was written:
+        a later declaration of the same name must not capture them."""
+        assert cl.body is not None
+        exit_scopes = self._scopes
+        if cl.scopes is not None:
+            self._scopes = [dict(sc) for sc in cl.scopes]
+        try:
+            self._emit_block_expr(cl.body, expect_unit=True)
+        finally:
+            self._scopes = exit_scopes
+
     def _emit_cleanup_list(
         self,
         cleanups: List[_ScopeCleanup],
@@ -2679,20 +2988,20 @@ class _C11Codegen:
             elif cl.kind == "defer_block" and cl.body is not None:
                 self._emit_line("{")
                 self._indent += 1
-                self._emit_block_expr(cl.body, expect_unit=True)
+                self._emit_deferred_body(cl)
                 self._indent -= 1
                 self._emit_line("}")
             elif cl.kind == "errdefer_block" and cl.body is not None:
                 if is_err:
                     self._emit_line("{")
                     self._indent += 1
-                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._emit_deferred_body(cl)
                     self._indent -= 1
                     self._emit_line("}")
                 elif err_cond is not None:
                     self._emit_line(f"if ({err_cond}) {{")
                     self._indent += 1
-                    self._emit_block_expr(cl.body, expect_unit=True)
+                    self._emit_deferred_body(cl)
                     self._indent -= 1
                     self._emit_line("}")
             elif cl.kind == "region":
@@ -2747,6 +3056,13 @@ class _C11Codegen:
             return f"FN_{ps}_R_{self._type_key(ty.return_type)}"
         return "UNK"
 
+    def _as_column(self, ty: Type, value: str) -> str:
+        """`value` converted to a column's C type. An array or a struct is a struct
+        in C, and ISO C has no cast from a struct to its own type."""
+        if isinstance(ty, (FixedArrayTy, StructTy)):
+            return f"({value})"
+        return f"({self._c_val_type(ty)})({value})"
+
     def _c_val_type(self, ty: Type) -> str:
         """C11 value type (replaces `unit`/`void` with `uint8_t` for fields/vars)."""
         if is_unit_or_void(ty):
@@ -2789,10 +3105,14 @@ class _C11Codegen:
                 return "const char *"
         if isinstance(ty, OpaqueTy):
             return f"ZcOpaque_{_mangle_ident(ty.name)}"
+        if isinstance(ty, PtrTy) and isinstance(ty.elem, FnTy):
+            return self._c_fn_ptr_typedef(ty.elem)
         if isinstance(ty, PtrTy):
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
                 return f"{qual}void *"
+            if isinstance(ty.elem, PtrTy):  # the qualifier follows the `*` it belongs to
+                return f"{self._c_type(ty.elem)} {qual}*"
             return f"{qual}{self._c_type(ty.elem)} *"
         if isinstance(ty, EnumTy):
             if ty.name in self.fbip_enums:
@@ -2892,6 +3212,8 @@ class _C11Codegen:
     def _param_is_all_disjoint(self, fn_name: str, pidx: int) -> bool:
         """Return True iff pointer/array param `pidx` of `fn_name` is statically disjoint from every other pointer/array param."""
         if fn_name in self._first_class_fns or fn_name == "main" or fn_name in self._exported_fns:
+            return False
+        if fn_name in self._span_rule_fns:
             return False
         finfo = self.tc.fns.get(fn_name)
         if finfo is None:
@@ -3038,6 +3360,18 @@ class _C11Codegen:
             f"typedef struct {{\n    bool is_ok;\n    union {{\n        {ok_c} ok;\n        {err_c} err;\n    }} u;\n}} {cname};"
         )
 
+    def _c_fn_ptr_typedef(self, ty: FnTy) -> str:
+        """`*fn(A) -> R` is one machine word, unlike the closure struct used for `fn(A) -> R`."""
+        key = "C" + self._type_key(ty)
+        cname = f"Zc_{key}"
+        if key not in self._registered_type_keys:
+            self._registered_type_keys.add(key)
+            self._type_names[key] = cname
+            ret_c = self._c_type(ty.return_type)
+            p_str = ", ".join(self._c_val_type(p) for p in ty.params) or "void"
+            self._type_defs.append(f"typedef {ret_c} (*{cname})({p_str});")
+        return cname
+
     def _register_fn_type(self, ty: FnTy, key: str) -> None:
         self._registered_type_keys.add(key)
         cname = f"Zc_{key}"
@@ -3063,6 +3397,7 @@ class _C11Codegen:
             f"    bool is_scalar;\n"
             f"    uint32_t elem_size;\n"
             f"    ZcSpscChan *spsc;\n"
+            f"    ZcSpscSlotChan *fast;\n"
             f"    ZcMpscWfChan *mpsc;\n"
             f"    ZcPingPongPool *pool;\n"
             f"}} {cname};"
@@ -3139,6 +3474,8 @@ class _C11Codegen:
 
     def _const_scalar_lit_c(self, expr: Expr, expected_ty: Type) -> Optional[str]:
         """Return C11 constant initializer expression for a pure scalar literal, or None."""
+        if isinstance(expr, CallExpr) and isinstance(expr.callee, IdentExpr) and expr.callee.name == "addr_of":
+            return self._addr_of_c(expr)
         if isinstance(expr, LitExpr):
             if expr.kind in ("int", "byte") and isinstance(expr.value, int):
                 return self._emit_int_lit_c(expr.value, expected_ty)
@@ -3171,6 +3508,94 @@ class _C11Codegen:
         if ic is not None and not ic.is_option and self._enum_is_int_backed(ic.enum_name):
             return f"ZC_TAG_{_mangle_ident(ic.enum_name)}_{_mangle_ident(ic.ctor_name)}"
         return None
+
+    def _addr_of_c(self, expr: Any) -> str:
+        target = expr.args[0]
+        if not isinstance(target, IdentExpr):
+            plain = getattr(target, "str_value", None)
+            symbol = _c_string_literal(str(target.value) if plain is None else plain)
+        elif target.name in self.tc.statics:
+            item = self.tc.statics[target.name][1]
+            symbol = "&" + (target.name if item.extern_c else f"zc_static_{_mangle_ident(target.name)}")
+        elif target.name not in self.tc.fns:  # declared by an `extern "C"` block
+            symbol = f"&{target.name}"
+        else:
+            finfo = self.tc.fns[target.name]
+            if finfo.extern_abi != "C":
+                symbol = f"&zc_fn_{_mangle_ident(target.name)}"
+            else:
+                symbol = f"&{target.name}"
+                # The public wrapper is defined last: declare it before it is named.
+                if any(isinstance(i, FnDef) and i.name == target.name for i in self.prog.items):
+                    params = ", ".join(self._c_val_type(p.ty) for p in finfo.params) or "void"
+                    ret = "void" if is_unit_or_void(finfo.return_type) else self._c_val_type(finfo.return_type)
+                    proto = f"{ret} {target.name}({params});"
+                    if proto not in self._const_defs:
+                        self._const_defs.append(proto)
+        offset = expr.args[1].value if len(expr.args) == 2 else 0
+        base = f"(const char *){symbol} + {offset}" if offset else symbol
+        return f"((uint64_t)(uintptr_t)({base}))"
+
+    @staticmethod
+    def _holds_address(expr: Any) -> bool:
+        if isinstance(expr, CallExpr):
+            return True  # `addr_of` is the only call a static initializer may hold
+        if isinstance(expr, ArrayLitExpr):
+            return any(_C11Codegen._holds_address(e) for e in expr.elems)
+        return isinstance(expr, ArrayRepeatExpr) and _C11Codegen._holds_address(expr.value)
+
+    def _emit_statics(self) -> None:
+        """Emit `static` globals with C storage and bind their names for function bodies."""
+        for name, (ty, item) in self.tc.statics.items():
+            external = item.extern_c
+            declared_elsewhere = external and not item.is_pub
+            c_name = name if external else f"zc_static_{_mangle_ident(name)}"
+            c_ty = self._c_val_type(ty)
+            words = []
+            if declared_elsewhere:
+                words.append("extern")
+            elif not external:
+                words.append("static ZC_MAYBE_UNUSED")
+            section = self._get_link_section_attr(item.attrs)
+            if section is not None and self.backend != "compcert":
+                # Data placed in a section is there to be found: keep it, and do not
+                # let the compiler raise its alignment and leave holes in the section.
+                elem = ty
+                while isinstance(elem, FixedArrayTy):
+                    elem = elem.elem
+                words.append(f"ZC_LINK_SECTION({_c_string_literal(section)})")
+                words.append(f"__attribute__((__used__, __aligned__(_Alignof({self._c_val_type(elem)}))))")
+            if not item.is_mut:
+                words.append("const")
+            init_c = ""
+            if item.init is not None:
+                value = (
+                    self._const_fixed_array_init_c(item.init, ty)
+                    if isinstance(ty, FixedArrayTy)
+                    else self._const_scalar_lit_c(item.init, ty)
+                )
+                if value is None:
+                    raise ZcError.single(
+                        code="E2004",
+                        message=f"initializer of `static {name}` is not supported yet",
+                        span=item.span,
+                    )
+                init_c = f" = {value}"
+            definition = " ".join([*words, c_ty, c_name]) + init_c + ";"
+            if item.init is not None and self._holds_address(item.init):
+                # Functions are declared later: define after them, name it here.
+                self._late_static_defs.append(definition)
+                definition = " ".join([*words, c_ty, c_name]) + ";"
+            self._const_defs.append(definition)
+            self._const_bindings[name] = _VarBinding(
+                zc_name=name,
+                c_name=c_name,
+                ty=ty,
+                mult=Mult.MANY,
+                storage=None,
+                is_mut=item.is_mut,
+                is_fixed_array_const=isinstance(ty, FixedArrayTy) and not item.is_mut,
+            )
 
     def _const_fixed_array_init_c(self, init_expr: Expr, ty: FixedArrayTy) -> Optional[str]:
         """Return C11 static-const initializer `{ .data = { ... } }` if `init_expr` is purely constant."""
@@ -3268,6 +3693,8 @@ class _C11Codegen:
             else:
                 self._emit_enum_def(self.tc.enums[name])
 
+        self._emit_statics()
+
         # Emit top-level `const` fixed arrays and byte slices as file-scope `static const` data (0 ns runtime init)
         for cname, cinfo in self.tc.consts.items():
             if isinstance(cinfo.ty, FixedArrayTy):
@@ -3347,14 +3774,17 @@ class _C11Codegen:
             "#  define ZC_MAYBE_UNUSED __attribute__((unused))",
             "#  define ZC_COLD_NOINLINE __attribute__((cold, noinline))",
             "#  define ZC_NOINLINE __attribute__((noinline))",
+            "#  define ZC_LINK_SECTION(s) __attribute__((__section__(s)))",
             "#elif defined(_MSC_VER)",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE __declspec(noinline)",
             "#  define ZC_NOINLINE __declspec(noinline)",
+            "#  define ZC_LINK_SECTION(s)",
             "#else",
             "#  define ZC_MAYBE_UNUSED",
             "#  define ZC_COLD_NOINLINE",
             "#  define ZC_NOINLINE",
+            "#  define ZC_LINK_SECTION(s)",
             "#endif",
             "#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 199901L && !defined(__cplusplus)",
             "#  define ZC_RESTRICT restrict",
@@ -3393,11 +3823,126 @@ class _C11Codegen:
         if self.uses_vm_graph:
             lines.append("#define ZCLANG_USE_VM_GRAPH 1")
         lines.append('#include "zclang_rt.h"')
+        if self.uses_bit_helpers:
+            lines.append("ZC_MAYBE_UNUSED static inline uint64_t zc_f64_to_bits(double x) { uint64_t b = 0u; memcpy(&b, &x, sizeof(b)); return b; }")
+            lines.append("ZC_MAYBE_UNUSED static inline double zc_f64_from_bits(uint64_t b) { double x = 0.0; memcpy(&x, &b, sizeof(x)); return x; }")
+            lines.extend(
+                [
+                    "#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "#  include <intrin.h>",
+                    "#endif",
+                    "ZC_MAYBE_UNUSED static inline uint64_t zc_popcount_u64(uint64_t x) {",
+                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                    "    return (uint64_t)__builtin_popcountll((unsigned long long)x);",
+                    "#elif defined(_MSC_VER) && defined(_M_X64)",
+                    "    return (uint64_t)__popcnt64(x);",
+                    "#else",
+                    "    x = x - ((x >> 1u) & UINT64_C(0x5555555555555555));",
+                    "    x = (x & UINT64_C(0x3333333333333333)) + ((x >> 2u) & UINT64_C(0x3333333333333333));",
+                    "    x = (x + (x >> 4u)) & UINT64_C(0x0F0F0F0F0F0F0F0F);",
+                    "    return (x * UINT64_C(0x0101010101010101)) >> 56u;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_ctz_u64(uint64_t x) {",
+                    "    if (x == UINT64_C(0)) return 64u;",
+                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                    "    return (uint32_t)__builtin_ctzll((unsigned long long)x);",
+                    "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "    unsigned long idx = 0;",
+                    "    _BitScanForward64(&idx, x);",
+                    "    return (uint32_t)idx;",
+                    "#else",
+                    "    uint32_t n = 0u;",
+                    "    if ((x & UINT64_C(0xFFFFFFFF)) == UINT64_C(0)) { n += 32u; x >>= 32u; }",
+                    "    if ((x & UINT64_C(0xFFFF)) == UINT64_C(0)) { n += 16u; x >>= 16u; }",
+                    "    if ((x & UINT64_C(0xFF)) == UINT64_C(0)) { n += 8u; x >>= 8u; }",
+                    "    if ((x & UINT64_C(0xF)) == UINT64_C(0)) { n += 4u; x >>= 4u; }",
+                    "    if ((x & UINT64_C(0x3)) == UINT64_C(0)) { n += 2u; x >>= 2u; }",
+                    "    if ((x & UINT64_C(0x1)) == UINT64_C(0)) { n += 1u; }",
+                    "    return n;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_clz_u64(uint64_t x) {",
+                    "    if (x == UINT64_C(0)) return 64u;",
+                    "#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)",
+                    "    return (uint32_t)__builtin_clzll((unsigned long long)x);",
+                    "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "    unsigned long idx = 0;",
+                    "    _BitScanReverse64(&idx, x);",
+                    "    return (uint32_t)(63u - idx);",
+                    "#else",
+                    "    uint32_t n = 0u;",
+                    "    if ((x & UINT64_C(0xFFFFFFFF00000000)) == UINT64_C(0)) { n += 32u; x <<= 32u; }",
+                    "    if ((x & UINT64_C(0xFFFF000000000000)) == UINT64_C(0)) { n += 16u; x <<= 16u; }",
+                    "    if ((x & UINT64_C(0xFF00000000000000)) == UINT64_C(0)) { n += 8u; x <<= 8u; }",
+                    "    if ((x & UINT64_C(0xF000000000000000)) == UINT64_C(0)) { n += 4u; x <<= 4u; }",
+                    "    if ((x & UINT64_C(0xC000000000000000)) == UINT64_C(0)) { n += 2u; x <<= 2u; }",
+                    "    if ((x & UINT64_C(0x8000000000000000)) == UINT64_C(0)) { n += 1u; }",
+                    "    return n;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint64_t zc_mulhi_u64(uint64_t a, uint64_t b) {",
+                    "#if defined(__SIZEOF_INT128__) && !defined(__COMPCERT__)",
+                    "    __extension__ typedef unsigned __int128 zc_u128_t;",
+                    "    return (uint64_t)(((zc_u128_t)a * (zc_u128_t)b) >> 64u);",
+                    "#elif defined(_MSC_VER) && (defined(_M_X64) || defined(_M_ARM64))",
+                    "    return __umulh(a, b);",
+                    "#else",
+                    "    uint64_t a0 = a & UINT64_C(0xFFFFFFFF), a1 = a >> 32u;",
+                    "    uint64_t b0 = b & UINT64_C(0xFFFFFFFF), b1 = b >> 32u;",
+                    "    uint64_t p00 = a0 * b0, p01 = a0 * b1, p10 = a1 * b0, p11 = a1 * b1;",
+                    "    uint64_t mid = (p00 >> 32u) + (p01 & UINT64_C(0xFFFFFFFF)) + (p10 & UINT64_C(0xFFFFFFFF));",
+                    "    return p11 + (p01 >> 32u) + (p10 >> 32u) + (mid >> 32u);",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline bool zc_has_hw_crc32_ieee(void) {",
+                    "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                    "    return true;",
+                    "#else",
+                    "    return false;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_crc32_ieee_u8(uint32_t crc, uint8_t b) {",
+                    "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                    '    __asm__("crc32b %w0, %w0, %w1" : "+r"(crc) : "r"((uint32_t)b));',
+                    "    return crc;",
+                    "#else",
+                    "    crc ^= (uint32_t)b;",
+                    "    for (int i = 0; i < 8; ++i) {",
+                    "        uint32_t mask = (uint32_t)(-(int32_t)(crc & 1u));",
+                    "        crc = (crc >> 1u) ^ (UINT32_C(0xEDB88320) & mask);",
+                    "    }",
+                    "    return crc;",
+                    "#endif",
+                    "}",
+                    "ZC_MAYBE_UNUSED static inline uint32_t zc_crc32_ieee_u64(uint32_t crc, uint64_t v) {",
+                    "#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32) && !defined(__COMPCERT__)",
+                    '    __asm__("crc32x %w0, %w0, %x1" : "+r"(crc) : "r"(v));',
+                    "    return crc;",
+                    "#else",
+                    "    for (int i = 0; i < 8; ++i) {",
+                    "        crc = zc_crc32_ieee_u8(crc, (uint8_t)((v >> (uint32_t)(i * 8)) & UINT64_C(0xFF)));",
+                    "    }",
+                    "    return crc;",
+                    "#endif",
+                    "}",
+                ]
+            )
+        if self.uses_mmu_arena:
+            lines.append('#include "zc_mmu_arena.h"')
+        if self._sandbox_mask() is not None:
+            lines.append('#include "zc_sandbox.h"')
         if self.uses_dag_wire_validator:
             lines.append('#include "zc_zerocopy_validator_gen.h"')
         if self.uses_gpu_runtime:
             lines.append('#include "zc_gpu_runtime.h"')
+        if self._uses_vk_runtime:
+            lines.append('#include "zc_vk_runtime.h"')
         if self.uses_zc20_tables:
+            if self.uses_lazy_rows:
+                lines.append("#define ZC_TABLE_LAZY 1")
+            if self._block_cols:
+                lines.append('#include "zc_col.h"')
             lines.append('#include "zc_table_state.h"')
         if self.uses_zc20_dbsp:
             lines.append('#include "zc_dbsp.h"')
@@ -3468,8 +4013,8 @@ class _C11Codegen:
         if self._zc20_defs:
             lines.extend(self._zc20_defs)
             lines.append("")
-        if self._zc20_phase_protos:
-            lines.extend(self._zc20_phase_protos)
+        if self._zc20_timed_phases:
+            lines.extend(self._emit_phase_timer_c())
             lines.append("")
         if self._uses_simd_clones:
             lines.extend(SIMD_PREAMBLE)
@@ -3507,7 +4052,11 @@ class _C11Codegen:
                 lines.extend(self._par_loop_defs)
             lines.append("")
 
+        if self._zc20_cost_defs:
+            lines.extend(self._emit_clock_c())
+            lines.extend(self._zc20_cost_defs)
         if self._zc20_wave_defs:
+            lines.extend(self._emit_wave_clock_c())
             lines.extend(self._zc20_wave_defs)
             lines.append("")
 
@@ -3518,11 +4067,24 @@ class _C11Codegen:
         if self._apa_helpers_needed:
             lines.extend(emit_apa_c11_helpers(frozenset(self._apa_helpers_needed)))
 
+        if self._span_rules:
+            lines.append("extern void *zc_span_lazy(uint64_t, void (*)(uint8_t *, uint32_t, uint64_t, const uint8_t *, uint32_t), const uint8_t *, uint32_t);")
+            for tramp_lines in self._span_rules.values():
+                lines.extend(tramp_lines)
+            lines.append("")
+
         lines.extend(self._fn_defs)
         lines.append("")
 
+        if "zc_reload.h" in self.prog.cimport_headers:
+            lines.extend(self._reload_defs())
+
         if self._exported_fns:
             lines.extend(self._emit_exported_c_abi_wrappers())
+            lines.append("")
+
+        if self._late_static_defs:
+            lines.extend(self._late_static_defs)
             lines.append("")
 
         if "main" in self.tc.fns and not self.lib_mode:
@@ -3567,10 +4129,14 @@ class _C11Codegen:
                     return f"{ty.name} *"
                 return ty.name
             return f"ZcOpaque_{_mangle_ident(ty.name)}"
+        if isinstance(ty, PtrTy) and isinstance(ty.elem, FnTy):
+            return self._c_fn_ptr_typedef(ty.elem)
         if isinstance(ty, PtrTy):
             qual = "const " if ty.is_const else ""
             if is_unit_or_void(ty.elem):
                 return f"{qual}void *"
+            if isinstance(ty.elem, PtrTy):
+                return f"{self._pub_c_type(ty.elem, for_header=for_header)} {qual}*"
             return f"{qual}{self._pub_c_type(ty.elem, for_header=for_header)} *"
         if isinstance(ty, FlagsTy):
             return self._pub_c_type(ty.underlying, for_header=for_header) if for_header else f"ZcFlags_{_mangle_ident(ty.name)}"
@@ -3763,7 +4329,15 @@ class _C11Codegen:
                     else:
                         fwd_args.append(pname)
             p_str = ", ".join(c_params) if c_params else "void"
-            lines.append(f"ZC_LIB_EXPORT {ret_pub} {item.name}({p_str}) {{")
+            # The public symbol is the one callers jump to: it needs the section too.
+            wrap_sec = self._get_link_section_attr(item.attrs)
+            sec_kw = (
+                f"ZC_LINK_SECTION({_c_string_literal(wrap_sec)}) "
+                if (wrap_sec is not None and self.backend != "compcert")
+                else ""
+            )
+            weak_kw = "__attribute__((__weak__)) " if any(a.name == "weak" for a in item.attrs) else ""
+            lines.append(f"ZC_LIB_EXPORT {weak_kw}{sec_kw}{ret_pub} {item.name}({p_str}) {{")
             if fn_needs_env:
                 lines.append("    ZcRtEnv zc_env;")
                 lines.append("    zc_rt_tls_enter(&zc_env);")
@@ -4166,6 +4740,9 @@ class _C11Codegen:
             lines.append("    zc_std_env_init(argc, argv);")
         else:
             lines.append("int main(void) {")
+        sandbox = self._sandbox_mask()
+        if sandbox is not None:
+            lines.append(f"    zc_sandbox_enter({sandbox}u);")
 
         emitted_code = "\n".join(self._helper_defs) + "\n" + "\n".join(self._fn_defs)
         needs_rstack = self.uses_fbip_aux_tuples or any(
@@ -4513,6 +5090,16 @@ class _C11Codegen:
         self._last_line_directive = key
         self._stmts.append(directive)
 
+    @staticmethod
+    def _get_link_section_attr(attrs: Any) -> Optional[str]:
+        for a in attrs or ():
+            if a.name == "link_section" and len(a.args) == 1:
+                arg = a.args[0]
+                if arg.key in (None, "section") and isinstance(arg.value, str):
+                    if _LINK_SECTION_RE.fullmatch(arg.value):
+                        return arg.value
+        return None
+
     def _emit_fn(self, fdef: FnDef) -> None:
         finfo = self.tc.fns[fdef.name]
         fn_qr = self.qr.functions[fdef.name]
@@ -4726,8 +5313,34 @@ class _C11Codegen:
             if (fdef.name == "main" and not self.lib_mode and self.backend != "compcert")
             else ""
         )
-        sig = f"ZC_MAYBE_UNUSED static {noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
+        link_sec = self._get_link_section_attr(fdef.attrs)
+        sec_kw = (
+            f"ZC_LINK_SECTION({_c_string_literal(link_sec)}) "
+            if (link_sec is not None and self.backend != "compcert")
+            else ""
+        )
+        sig = f"ZC_MAYBE_UNUSED static {sec_kw}{noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
         self._fn_protos.append(sig + ";")
+        # An index walk is entered through `sig`, which grants one level per slice element.
+        walk_cert = self.aara.functions.get(fdef.name)
+        walk_slices = walk_cert.walk_slices if walk_cert is not None else ()
+        self._cur_walk_fn = fdef.name if walk_slices else None
+        walk_entry = None
+        if walk_slices:
+            lens = []
+            for name in walk_slices:
+                vb_w = next(vb for vb in param_vbs if vb.zc_name == name)
+                ty_w = vb_w.ty
+                lens.append(f"UINT64_C({ty_w.size})" if isinstance(ty_w, FixedArrayTy) else f"(uint64_t){vb_w.c_name}.len")
+            fuel = lens[0]
+            for other in lens[1:]:
+                fuel = f"zc_rt_max_u64({fuel}, {other})"
+            passed = (["zc_env"] if fn_needs_env else []) + [vb.c_name for vb in param_vbs]
+            walk_name = f"zc_fn_{_mangle_ident(fdef.name)}__walk"
+            call_c = f"{walk_name}({', '.join(passed + [fuel])});"
+            walk_entry = f"{sig} {{\n    {'' if is_unit_or_void(finfo.return_type) else 'return '}{call_c}\n}}"
+            sig = f"ZC_MAYBE_UNUSED static {ret_c} {walk_name}({', '.join(c_params + ['uint64_t zc_walk_left'])})"
+            self._fn_protos.append(sig + ";")
 
         self._push_scope()
         if fn_needs_env:
@@ -4904,9 +5517,14 @@ class _C11Codegen:
 
         # Certified Algebraic Recursion Lifting (Wave 6 Pillar 1 APA):
         # Unipotent O(1), 2-adic & F_p Chebyshev, Standard/Tropical M^n, Carleman, Riccati PGL_2, Rank-1 Monoid
+        has_loop_checks = self._has_loop_checks(fdef.body)
         apa_plan = None
+        if walk_entry is not None:
+            tce_ctx = None  # a loop in place of the calls would skip their count
         if (
-            memo_info is None
+            walk_entry is None
+            and memo_info is None
+            and not has_loop_checks
             and not needs_reg
             and not fdef.ensures
             and fdef.name != "main"
@@ -4948,6 +5566,7 @@ class _C11Codegen:
                 and not fdef.ensures
                 and not needs_reg
                 and not requires_in_loop
+                and not has_loop_checks
                 and self._try_emit_monoid_tce_loop(fdef, finfo, param_vbs, tce_ctx)
             ):
                 pass
@@ -5000,10 +5619,12 @@ class _C11Codegen:
             combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
-            trip = self._simd_clone_trip(fdef, param_vbs, use_inline)
+            # A walk over an indexed tree counts its calls from its entry: no copies of it.
+            trip = None if walk_entry is not None else self._simd_clone_trip(fdef, param_vbs, use_inline)
             name_c = f"zc_fn_{_mangle_ident(fdef.name)}"
             if (
-                self._cur_is_recursive
+                walk_entry is None
+                and self._cur_is_recursive
                 and not self.lib_mode
                 and self.backend == "c11"
                 and fdef.extern_abi is None
@@ -5020,7 +5641,12 @@ class _C11Codegen:
                 )
             else:
                 fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            if walk_entry is not None:
+                # A call back into the entry would start the count again.
+                assert f"zc_fn_{_mangle_ident(fdef.name)}(" not in "\n".join(self._stmts), fdef.name
+                fn_def_c += "\n" + walk_entry
             self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+        self._cur_walk_fn = None
 
     def _simd_clone_trip(
         self, fdef: FnDef, param_vbs: List["_VarBinding"], use_inline: bool
@@ -6362,7 +6988,10 @@ class _C11Codegen:
                 else:
                     val = self._emit_expr(block.tail_expr, fbip_reuse=fbip_reuse)
                 if not expect_unit and not is_unit_or_void(tail_ty):
-                    if res_tmp is not None:
+                    if self._block_exits_beyond(block, set()):
+                        if val is not None:  # every path already left: no value to discard
+                            self._emit_line(f"(void){val};")
+                    elif res_tmp is not None:
                         self._emit_line(f"{res_tmp} = {val};")
                     else:
                         res_tmp = self._fresh_tmp("blk")
@@ -6396,11 +7025,12 @@ class _C11Codegen:
             return
 
         if isinstance(stmt, ForEachStmt):
-            self._emit_for_each_stmt(stmt)
+            self._emit_table_loop(stmt)
             return
 
         if isinstance(stmt, ForStmt):
-            self._emit_for_stmt(stmt)
+            if not self._try_emit_byte_search(stmt):
+                self._emit_for_stmt(stmt)
             return
 
         if isinstance(stmt, ParForStmt):
@@ -6532,6 +7162,7 @@ class _C11Codegen:
                     kind="errdefer_block" if stmt.is_errdefer else "defer_block",
                     c_expr="",
                     body=stmt.body,
+                    scopes=[dict(sc) for sc in self._scopes],
                 )
             )
             return
@@ -6625,6 +7256,25 @@ class _C11Codegen:
 
             if isinstance(stmt.init, ChanNewExpr) and isinstance(ty, ChanTy):
                 self._emit_chan_let(stmt.bind, ty, stmt.init, dec, mult)
+                return
+
+            ct = self.tc.call_targets.get(id(stmt.init))
+            if (
+                ct is not None and ct.kind == "builtin" and ct.name == "zeroed"
+                and isinstance(ty, StructTy)
+                and c_size_estimate(ty, self.tc.enums, self.tc.structs) >= _STATIC_BUF_THRESHOLD
+            ):
+                # Clear the variable itself: a temporary would hold a large struct twice.
+                c_name = self._fresh_c_var(stmt.bind.name)
+                storage = "static " if self._can_use_static_storage() else ""
+                self._emit_line(f"{storage}{self._c_val_type(ty)} {c_name};")
+                self._emit_line(f"memset(&{c_name}, 0, sizeof({c_name}));")
+                self._bind_var(
+                    _VarBinding(
+                        zc_name=stmt.bind.name, c_name=c_name, ty=ty, mult=mult,
+                        storage=dec, is_mut=stmt.bind.is_mut,
+                    )
+                )
                 return
 
             is_any = False
@@ -7391,6 +8041,49 @@ class _C11Codegen:
                 return vb.c_name
         return self._emit_expr(expr)
 
+    def _emit_slot_pipe(
+        self,
+        c_name: str,
+        ch_ty_c: str,
+        elem_c: str,
+        cap_const: Optional[int],
+        cap_expr: str,
+        use_static: bool,
+        pp_var: str,
+    ) -> None:
+        """A scalar SPSC pipe: each value sits beside its own mark (`ZcSpscSlotChan`)."""
+        obj = self._fresh_tmp("spsc")
+        size = None
+        if cap_const is not None:
+            slots = cap_const * (4 if cap_const <= 1024 else 1)  # ZC_SPSC_SLOT_STRIDE
+            size = slots * 16
+        if size is not None and (size < _STATIC_BUF_THRESHOLD or use_static):
+            buf = self._fresh_tmp("spsc_slots")
+            st_kw = "static " if (size >= _STATIC_BUF_THRESHOLD and use_static) else ""
+            self._emit_line(f"{st_kw}_Alignas(ZC_CACHELINE_ALIGN) ZcSpscSlot {buf}[{slots}u];")
+        else:
+            cur = self._fresh_tmp("spsc_cur")
+            buf = self._fresh_tmp("spsc_ptr")
+            bytes_c = (
+                f"(uint64_t){cap_expr} * ZC_SPSC_SLOT_STRIDE({cap_expr}) * (uint64_t)sizeof(ZcSpscSlot)"
+                " + (uint64_t)ZC_CACHELINE_ALIGN"
+            )
+            self._emit_line(f"ZcDpsCursor {cur} = {{0}};")
+            self._emit_line(
+                f"zc_rt_assert(zc_rstack_alloc_cursor(zc_env->rs, zc_env->cur_region, (uint32_t)zc_rt_align32_u64({bytes_c}), &{cur}) == ZC_RD_OK, \"spsc slots cur\");"
+            )
+            self._emit_line(
+                f"ZcSpscSlot *{buf} = (ZcSpscSlot *)(void *)((((uintptr_t)(zc_env->rs->buf + zc_env->rs->frames[{cur}.region].base_off + {cur}.start_off) + ZC_CACHELINE_ALIGN - 1u) & ~(uintptr_t)(ZC_CACHELINE_ALIGN - 1u)));"
+            )
+            self._cleanup_stack[-1].append(_ScopeCleanup(kind="chan_cursor", c_expr=cur))
+        st_kw = "static " if use_static else ""
+        self._emit_line(f"{st_kw}ZcSpscSlotChan {obj};")
+        self._emit_line(f"zc_rt_assert(zc_spsc_slot_init(&{obj}, {buf}, {cap_expr}) == ZC_CONC_OK, \"spsc_init\");")
+        self._emit_line(
+            f"{ch_ty_c} {c_name} = {{ .is_mpsc = false, .is_scalar = true, "
+            f".elem_size = (uint32_t)sizeof({elem_c}), .spsc = NULL, .fast = &{obj}, .mpsc = NULL, .pool = {pp_var} }};"
+        )
+
     def _emit_chan_let(
         self,
         bind: IdentBind,
@@ -7502,7 +8195,9 @@ class _C11Codegen:
                 self._cleanup_stack[-1].append(_ScopeCleanup(kind="chan_cursor", c_expr=pp_obj_cur))
                 pp_var = pp_obj_ptr
 
-        if not is_mpsc:
+        if not is_mpsc and is_scalar_fast:
+            self._emit_slot_pipe(c_name, ch_ty_c, elem_c, pow2_cap_const, pow2_cap_expr, use_static_chan, pp_var)
+        elif not is_mpsc:
             spsc_obj = self._fresh_tmp("spsc")
             if pow2_cap_const is not None and (pow2_cap_const * 8 < _STATIC_BUF_THRESHOLD or use_static_chan):
                 slots_buf = self._fresh_tmp("spsc_slots")
@@ -7903,6 +8598,8 @@ class _C11Codegen:
 
                 # 0. Brique 9: Record exact-integer polyhedral constraint / 2D product guard
                 self._poly_record_cmp(lhs, op, rhs, gs)
+                if op == "<":
+                    self._record_below_max(lhs, rhs, gs)
 
                 # 1. Constant comparisons: lhs {<, <=, ==} rhs
                 c_rhs = self._const_int_expr(rhs)
@@ -8021,6 +8718,21 @@ class _C11Codegen:
                                         bvb = self._lookup_var(bc.name)
                                         if bvb is not None and is_int_type(bvb.ty):
                                             gs.add_margin(bvb.c_name, arr_c, cc)
+
+    def _record_below_max(self, lhs: Expr, rhs: Expr, gs: _GuardState) -> None:
+        """`x < y` between two values of one signed type leaves `x` room for `+ 1`."""
+        if not isinstance(lhs, IdentExpr) or self.tc.type_of(lhs) != self.tc.type_of(rhs):
+            return
+        vb = self._lookup_var(lhs.name)
+        if vb is None or vb.is_pointer_param or lhs.name in self._fn_borrowed_names:
+            return
+        gs.below_max.add(vb.c_name)
+
+    def _is_step_of_one_below_max(self, target: Expr, op: str, step: Expr) -> bool:
+        if op != "+" or not isinstance(target, IdentExpr) or self._literal_int(step) != 1:
+            return False
+        vb = self._lookup_var(target.name)
+        return vb is not None and vb.c_name in self._guard_state.below_max
 
     # ------------------------------------------------------------------
     # Brique 9: Polyhedral Farkas Certificate Synthesis (Exact Integer)
@@ -8604,6 +9316,8 @@ class _C11Codegen:
         """Soundly prove `0 <= idx` and `idx + width <= arr.len()` with zero overflow."""
         if width <= 0:
             return False
+        if width == 1 and id(idx_expr) in self._col_bounded_idx:
+            return True
         if self._cert_sink is not None:
             if self._farkas_try_bce(arr_expr, idx_expr, width=width):
                 return True
@@ -8845,6 +9559,11 @@ class _C11Codegen:
                         inc_steps.setdefault(ci.name, []).append(None)
                 _walk_e(s.cond, ns_w)
                 _walk_e(s.body, ns_w)
+            elif isinstance(s, ForEachStmt):
+                _walk_e(s.iterable, shadowed)
+                ns_fe = set(shadowed)
+                ns_fe.add(s.var)
+                _walk_e(s.body, ns_fe)
             elif isinstance(s, (ForStmt, ParForStmt)):
                 _walk_e(s.start, shadowed)
                 _walk_e(s.end, shadowed)
@@ -8859,7 +9578,52 @@ class _C11Codegen:
                 _walk_e(s.expr, shadowed)
 
         _walk_e(expr, set())
+        for name in self._written_out_of_sight(expr):
+            mutated.add(name)
+            inc_steps.setdefault(name, []).append(None)
         return mutated, inc_steps
+
+    def _written_out_of_sight(self, node: Any) -> Set[str]:
+        """Names that `node` writes other than by a plain assignment in its own flow:
+        through a call (`bump(&x)`, `x.bump()`) or inside a `defer`.
+
+        An analysis that treats such a name as unchanged removes a check the
+        program needs, so an argument of an unknown callee counts as written.
+        """
+        out: Set[str] = set()
+
+        def _base(e: Expr) -> None:
+            if isinstance(e, UnaryExpr) and e.op in ("&", "&mut"):
+                e = e.operand
+            out.update(_extract_lvalue_base_names(e)[0])
+
+        for child in _walk_nodes(node):
+            if isinstance(child, DeferStmt):
+                for inner in _walk_nodes(child.body):
+                    if isinstance(inner, AssignStmt):
+                        _base(inner.target)
+            if not isinstance(child, CallExpr):
+                continue
+            ct = self.tc.call_targets.get(id(child))
+            if ct is not None and ct.kind == "method" and ct.name in _READ_ONLY_METHODS and ct.name not in self.tc.fns:
+                continue  # `s.len()` and the like read their receiver only
+            info = None
+            args = list(child.args)
+            if ct is not None and ct.kind in ("fn", "method", "extern"):
+                info = self.tc.fns.get(ct.name) or self.tc.extern_fns.get(ct.name)
+                if ct.kind == "method" and isinstance(child.callee, FieldExpr):
+                    args = [child.callee.target, *args]
+            for index, arg in enumerate(args):
+                if isinstance(arg, UnaryExpr) and arg.op in ("&", "&mut"):
+                    _base(arg)
+                elif ct is None or ct.kind != "builtin":
+                    param = info.params[index] if info is not None and index < len(info.params) else None
+                    if param is None:
+                        if isinstance(arg, IdentExpr):
+                            _base(arg)
+                    elif param.by_ref or (isinstance(param.ty, VarArrayTy) and (param.is_mut or param.mult == Mult.ONE)):
+                        _base(arg)
+        return out
 
     def _collect_mutated_in_block(self, block: Block) -> Tuple[Set[str], Dict[str, List[Optional[int]]]]:
         """Collect outer `zc_name`s mutated or shrunk inside `block` plus additive step increments."""
@@ -9572,8 +10336,26 @@ class _C11Codegen:
                 return all(_is_pure_while_cond(opnd) for opnd in e.operands)
             return False
 
+        invs, dec = self._loop_checks(stmt)
+        dec_state = None
+        repeat = getattr(stmt, "repeat_state", ())
+        counter = getattr(stmt, "wrap_guard", None)
+        scoped = dec is not None or bool(repeat) or counter is not None
+        if scoped:
+            self._emit_line("{")
+            self._indent += 1
+            dec_state = self._declare_decreases(dec)
+        repeat_state = self._declare_repeat_check(repeat)
+        counter_state = self._declare_counter_check(counter)
+
         emitted_native_while = False
-        if not has_inits and opt_unwrap_name is None and _is_pure_while_cond(stmt.cond):
+        if (
+            not has_inits
+            and opt_unwrap_name is None
+            and not invs
+            and dec is None
+            and _is_pure_while_cond(stmt.cond)
+        ):
             pre_len = len(self._stmts)
             c_cond = self._emit_expr(stmt.cond)
             if len(self._stmts) == pre_len:
@@ -9589,6 +10371,9 @@ class _C11Codegen:
             self._indent += 1
             if has_inits:
                 self._push_scope()
+            else:
+                # Before the condition: the invariant also holds when it ends the loop.
+                self._emit_invariant_checks(invs)
             if opt_unwrap_name is not None:
                 ci = stmt.cond_inits[0]
                 opt_ty = self.tc.type_of(ci.init)
@@ -9640,6 +10425,15 @@ class _C11Codegen:
                 # At the start of each iteration body, `stmt.cond` is guaranteed true
                 self._extract_cond_facts(stmt.cond, True, self._guard_state)
 
+        if has_inits:
+            # Names bound by the condition are only in scope from here.
+            self._emit_invariant_checks(invs)
+        if dec is not None and dec_state is not None:
+            self._emit_decreases_check(dec, dec_state)
+        if repeat_state is not None:
+            self._emit_repeat_check(repeat_state)
+        if counter_state is not None:
+            self._emit_counter_check(counter_state)
         self._loop_frames.append(frame)
         try:
             self._emit_block_expr(stmt.body, expect_unit=True)
@@ -9654,6 +10448,9 @@ class _C11Codegen:
         self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
+        if scoped:
+            self._indent -= 1
+            self._emit_line("}")
 
     def _try_emit_stride_fill_while(
         self,
@@ -9903,6 +10700,138 @@ class _C11Codegen:
         self._emit_line("}")
         return True
 
+    def _loop_checks(self, stmt: Union[WhileStmt, ForStmt]) -> Tuple[Tuple[Expr, ...], Optional[Expr]]:
+        """The `invariant` clauses and `decreases` of `stmt` that nothing proved."""
+        if self._contracts_mode == "assume":
+            return ((), None)
+        invs = tuple(e for e in stmt.invariants if id(e) not in self._contract_proved_ids)
+        dec = stmt.decreases
+        if dec is not None and id(dec) in self._contract_proved_ids:
+            dec = None
+        return (invs, dec)
+
+    def _has_loop_checks(self, node: Any) -> bool:
+        return any(
+            isinstance(n, (WhileStmt, ForStmt)) and self._loop_checks(n) != ((), None)
+            or isinstance(n, WhileStmt) and (n.repeat_guard or getattr(n, "wrap_guard", None) is not None)
+            for n in _walk_nodes(node)
+        )
+
+    def _emit_loop_assert(self, cond_c: str, what: str) -> None:
+        fn_name = self._cur_fn.name if self._cur_fn is not None else "?"
+        self._emit_line(f'zc_rt_assert({cond_c}, "loop {what} failed in {fn_name}");')
+
+    def _emit_checks_guarded(self, emit: Callable[[], None]) -> None:
+        if self._contracts_mode == "debug":
+            self._emit_line("#ifndef NDEBUG")
+            emit()
+            self._emit_line("#endif")
+        else:
+            emit()
+
+    def _emit_invariant_checks(self, invs: Tuple[Expr, ...]) -> None:
+        def _emit() -> None:
+            for inv in invs:
+                self._emit_line("{")
+                self._indent += 1
+                self._emit_loop_assert(_strip_outer_parens(self._emit_expr(inv)), "invariant")
+                self._indent -= 1
+                self._emit_line("}")
+
+        if invs:
+            self._emit_checks_guarded(_emit)
+
+    def _declare_repeat_check(self, state: Tuple[Expr, ...]) -> Optional[Tuple[str, str, List[Tuple[Expr, str]]]]:
+        """Brent's cycle detection: one saved state, refreshed at powers of two."""
+        if not state:
+            return None
+        power, lam = self._fresh_tmp("rpow"), self._fresh_tmp("rlam")
+        self._emit_line(f"uint64_t {power} = 1u, {lam} = 0u;")
+        saved: List[Tuple[Expr, str]] = []
+        for var in state:
+            tmp = self._fresh_tmp("rsav")
+            self._emit_line(f"{self._c_val_type(self.tc.type_of(var))} {tmp} = 0;")
+            self._emit_line(f"(void){tmp};")
+            saved.append((var, tmp))
+        return power, lam, saved
+
+    def _emit_repeat_check(self, check: Tuple[str, str, List[Tuple[Expr, str]]]) -> None:
+        """At the start of an iteration: a state seen before means no end."""
+        power, lam, saved = check
+        now = [(self._emit_expr(var), tmp) for var, tmp in saved]
+        same = " && ".join(f"{cur} == {tmp}" for cur, tmp in now)
+        # `{power} > 1`: nothing is saved before the first iteration.
+        self._emit_loop_assert(f"!({power} > 1u && {same})", "repeats a state")
+        self._emit_line(f"if (++{lam} == {power}) {{")
+        self._indent += 1
+        for cur, tmp in now:
+            self._emit_line(f"{tmp} = {cur};")
+        self._emit_line(f"{power} <<= 1u; {lam} = 0u;")
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _declare_decreases(self, dec: Optional[Expr]) -> Optional[Tuple[str, str, str, bool]]:
+        """Variables holding the variant of the previous iteration."""
+        if dec is None:
+            return None
+        ty = self.tc.type_of(dec)
+        if not is_int_type(ty):
+            ty = I64_TY
+        prev, seen = self._fresh_tmp("vprev"), self._fresh_tmp("vseen")
+        c_ty = self._c_val_type(ty)
+        self._emit_line(f"{c_ty} {prev} = 0;")
+        self._emit_line(f"bool {seen} = false;")
+        self._emit_line(f"(void){prev}; (void){seen};")
+        return c_ty, prev, seen, is_unsigned_int_type(ty)
+
+    def _emit_decreases_check(self, dec: Expr, state: Tuple[str, str, str, bool]) -> None:
+        """At the start of an iteration: the variant is not negative and has
+        strictly decreased since the previous one, so the loop ends."""
+        c_ty, prev, seen, unsigned = state
+
+        def _emit() -> None:
+            self._emit_line("{")
+            self._indent += 1
+            cur = self._fresh_tmp("vcur")
+            self._emit_line(f"{c_ty} {cur} = {self._emit_expr(dec)};")
+            if not unsigned:
+                self._emit_loop_assert(f"{cur} >= 0", "decreases")
+            self._emit_loop_assert(f"!{seen} || {cur} < {prev}", "decreases")
+            self._emit_line(f"{prev} = {cur};")
+            self._emit_line(f"{seen} = true;")
+            self._indent -= 1
+            self._emit_line("}")
+
+        self._emit_checks_guarded(_emit)
+
+    def _declare_counter_check(self, counter: Optional[Expr]) -> Optional[Tuple[Expr, str, str]]:
+        """The previous value and the direction of a counter the compiler relies on."""
+        if counter is None:
+            return None
+        prev, way = self._fresh_tmp("cprev"), self._fresh_tmp("cway")
+        self._emit_line(f"{self._c_val_type(self.tc.type_of(counter))} {prev} = 0;")
+        self._emit_line(f"int {way} = 0; /* 0 no value yet, 1 one seen, 2 rising, 3 falling */")
+        self._emit_line(f"(void){prev};")
+        return counter, prev, way
+
+    def _emit_counter_check(self, check: Tuple[Expr, str, str]) -> None:
+        """At the start of an iteration: the counter has moved, and in the same
+        direction as the first time. A finite integer cannot do that forever.
+        Kept in every contracts mode, since termination rests on it."""
+        counter, prev, way = check
+        self._emit_line("{")
+        self._indent += 1
+        cur = self._fresh_tmp("ccur")
+        now = self._fresh_tmp("cdir")
+        self._emit_line(f"{self._c_val_type(self.tc.type_of(counter))} {cur} = {self._emit_expr(counter)};")
+        self._emit_line(f"int {now} = {way} == 0 ? 1 : ({cur} > {prev} ? 2 : 3);")
+        self._emit_loop_assert(
+            f"{way} == 0 || ({cur} != {prev} && ({way} == 1 || {way} == {now}))", "counter progress"
+        )
+        self._emit_line(f"{prev} = {cur}; {way} = {now};")
+        self._indent -= 1
+        self._emit_line("}")
+
     def _emit_while_stmt(self, stmt: WhileStmt) -> None:
         mut_names, inc_steps = self._collect_mutated_in_block(stmt.body)
         for ci in stmt.cond_inits:
@@ -9987,6 +10916,11 @@ class _C11Codegen:
             loop_entry_gs.refine_bound(cn, 0, 0xFFFFFFFF + 1000000)
         for cn in preserve_inductive_nonneg_c:
             loop_entry_gs.nonneg_invariants.add(cn)
+
+        if self._loop_checks(stmt) != ((), None) or stmt.repeat_guard or getattr(stmt, "wrap_guard", None):
+            # No unroller, no hoisting: one iteration at a time, checked.
+            self._emit_while_body_raw(stmt, loop_entry_gs)
+            return
 
         # Wave 12: General-purpose, strictly fail-closed 4x constant-stride fill unroller
         if self._try_emit_stride_fill_while(stmt, mut_names, loop_entry_gs):
@@ -10396,8 +11330,13 @@ class _C11Codegen:
         local_bound: Set[str],
         local_lets: Optional[Dict[str, Tuple[Expr, Set[str], Dict[str, Tuple[Optional[int], Optional[int], str, str, Type, Tuple[str, ...]]], Dict[str, Any]]]] = None,
         _depth: int = 0,
+        covered: Optional[Set[int]] = None,
     ) -> Optional[Tuple[str, Optional[int], Optional[int]]]:
-        """Derive overflow-safe loop-invariant `(irange_c, const_min, const_max)` for `idx_expr`."""
+        """Derive overflow-safe loop-invariant `(irange_c, const_min, const_max)` for `idx_expr`.
+
+        `covered` receives the `+ - *` nodes that `irange_c` recomputes as intervals:
+        an interval operation fails on overflow, so once the test built on
+        `irange_c` passes, none of them can overflow in any iteration."""
         if _depth > 8:
             return None
         cv = self._const_int_expr(idx_expr)
@@ -10415,6 +11354,7 @@ class _C11Codegen:
                     l_bound,
                     l_lets,
                     _depth + 1,
+                    covered,
                 )
             if idx_expr.name in loop_ranges:
                 clo, chi, lo_c, hi_c, l_ty, deps = loop_ranges[idx_expr.name]
@@ -10427,11 +11367,7 @@ class _C11Codegen:
                     return (f"zc_rt_irange_span({lo_lit}, {hi_lit})", clo, cmax)
                 if l_ty == U64_TY:
                     return (f"zc_rt_irange_u64_span((uint64_t)({lo_c}), (uint64_t)({hi_c}))", None, None)
-                return (
-                    f"zc_rt_irange_span((int64_t)({lo_c}), (int64_t)({hi_c}) - 1)",
-                    None,
-                    None,
-                )
+                return (f"zc_rt_irange_half_open((int64_t)({lo_c}), (int64_t)({hi_c}))", None, None)
             # Shadowed local variable (e.g. `let mut j = ...` or `match Some(k)`) must NEVER resolve to outer var
             if idx_expr.name in local_bound:
                 return None
@@ -10454,7 +11390,7 @@ class _C11Codegen:
             if src_ty == U8_TY and self._is_lossless_widening_cast(src_ty, dst_ty):
                 return ("zc_rt_irange_span(INT64_C(0), INT64_C(255))", 0, 255)
             inner = self._analyze_index_bounds(
-                idx_expr.expr, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                idx_expr.expr, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
             )
             if inner is None:
                 return None
@@ -10488,10 +11424,10 @@ class _C11Codegen:
                 return None
             if idx_expr.op in ("+", "-"):
                 bl = self._analyze_index_bounds(
-                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 br = self._analyze_index_bounds(
-                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 if bl is None or br is None:
                     return None
@@ -10513,13 +11449,15 @@ class _C11Codegen:
                 if cmin is not None and cmax is not None:
                     if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                         return None
+                if covered is not None:
+                    covered.add(id(idx_expr))
                 return (c_expr, cmin, cmax)
             if idx_expr.op == "*":
                 rc = self._const_int_expr(idx_expr.right)
                 lc = self._const_int_expr(idx_expr.left)
                 if rc is not None and rc > 0 and self._fits_int_type(rc, I64_TY):
                     sub = self._analyze_index_bounds(
-                        idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                        idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                     )
                     k = rc
                     if sub is None:
@@ -10534,10 +11472,12 @@ class _C11Codegen:
                     if cmin is not None and cmax is not None:
                         if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                             return None
+                    if covered is not None:
+                        covered.add(id(idx_expr))
                     return (f"zc_rt_irange_mul_pos({sub[0]}, INT64_C({k}))", cmin, cmax)
                 if lc is not None and lc > 0 and self._fits_int_type(lc, I64_TY):
                     sub = self._analyze_index_bounds(
-                        idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                        idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                     )
                     k = lc
                     if sub is None:
@@ -10552,15 +11492,17 @@ class _C11Codegen:
                     if cmin is not None and cmax is not None:
                         if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                             return None
+                    if covered is not None:
+                        covered.add(id(idx_expr))
                     return (f"zc_rt_irange_mul_pos({sub[0]}, INT64_C({k}))", cmin, cmax)
                 # General loop-invariant 2D stride multiplication (`r * cols`) for i64
                 if expr_ty != I64_TY:
                     return None
                 bl = self._analyze_index_bounds(
-                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.left, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 br = self._analyze_index_bounds(
-                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1
+                    idx_expr.right, loop_ranges, mutated_vars, local_bound, local_lets, _depth + 1, covered
                 )
                 if bl is None or br is None:
                     return None
@@ -10571,6 +11513,8 @@ class _C11Codegen:
                     cmin, cmax = min(prods), max(prods)
                     if not (self._fits_int_type(cmin, I64_TY) and self._fits_int_type(cmax, I64_TY)):
                         return None
+                if covered is not None:
+                    covered.add(id(idx_expr))
                 return (f"zc_rt_irange_mul({bl[0]}, {br[0]})", cmin, cmax)
         # Compact unsigned integer expressions (`lut[src[i]]`, `u1..u16` values)
         idx_ty = self.tc.type_of(idx_expr)
@@ -10629,12 +11573,15 @@ class _C11Codegen:
         disqualified: Set[str] = set()
         call_used: Set[str] = set()
         external_arr_uses: Dict[str, bool] = {}  # arr_name -> may_be_mutated_by_call
-        mutated_vars: Set[str] = set()
+        # Writes the walk below does not meet as assignments, known from the start.
+        # A buffer written that way may be rebound, so its length is not hoisted.
+        mutated_vars: Set[str] = self._written_out_of_sight(body)
+        disqualified |= mutated_vars
         has_pack_reloc_risk = False
 
         # Pre-collect every variable name mutated anywhere inside `body` so effectively-immutable
         # canonical `:=` bindings (`off := blk * 32`) are safely eligible for `cur_lets` expansion.
-        body_assigned_names: Set[str] = set()
+        body_assigned_names: Set[str] = set(mutated_vars)
 
         def _collect_assigned_e(e: Expr) -> None:
             if isinstance(e, Block):
@@ -11785,6 +12732,44 @@ class _C11Codegen:
         _walk_e(body, set(), outer_ranges)
         return soa_acc, disq_soa
 
+    def _try_emit_byte_search(self, stmt: ForStmt) -> bool:
+        """A search for bytes that stays inside its slice is a `memchr` (see
+        `zclang.byte_search`); the loop as written is kept for the other cases."""
+        search = match_byte_search(stmt)
+        if search is None or self.tc.type_of(stmt.start) != I64_TY:
+            return False
+        data = self._lookup_var(search.slice_name)
+        pos = self._lookup_var(search.pos_name)
+        if (
+            data is None
+            or pos is None
+            or data.is_pointer_param
+            or pos.is_pointer_param
+            or pos.ty != I64_TY
+            or not isinstance(data.ty, SliceTy)
+            or data.ty.elem != U8_TY
+        ):
+            return False
+        pattern = self._fresh_tmp("pat")
+        found = self._fresh_tmp("found")
+        bytes_c = ", ".join(str(b) for b in search.pattern)
+        self._emit_line(f"static const uint8_t {pattern}[] = {{{bytes_c}}};")
+        self._emit_line(
+            f"int64_t {found} = zc_rt_find_bytes({data.c_name}.data, (uint64_t){data.c_name}.len, "
+            f"{pos.c_name}, {self._emit_expr(stmt.start)}, {self._emit_expr(stmt.end)}, "
+            f"{pattern}, {len(search.pattern)}u);"
+        )
+        self._emit_line(f"if (ZC_RT_LIKELY({found} >= 0)) {{")
+        self._indent += 1
+        self._emit_line(f"{pos.c_name} += {found};")
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._emit_for_stmt(stmt)
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
     def _emit_for_stmt(self, stmt: ForStmt) -> None:
         idx_ty = self.tc.type_of(stmt.start)
         eff_idx_ty = idx_ty if is_int_type(idx_ty) else I64_TY
@@ -11861,6 +12846,12 @@ class _C11Codegen:
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, dict(self._loop_var_ranges))
             return
 
+        if self._loop_checks(stmt) != ((), None):
+            checked_ranges = dict(self._loop_var_ranges)
+            checked_ranges[stmt.var] = (const_lo, const_hi, start_tmp, end_tmp, eff_idx_ty, ())
+            self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, checked_ranges)
+            return
+
         if self._try_emit_soa_simd_for_loop(stmt, const_lo, const_hi, start_tmp, end_tmp):
             return
 
@@ -11900,13 +12891,18 @@ class _C11Codegen:
                     continue
                 if self._soa_struct_of(vb.ty) is not None:
                     continue
-                if arr_name in self._hoisted_arrays and self._hoisted_arrays[arr_name].var_c_name == vb.c_name:
+                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
+                outer = self._hoisted_arrays.get(arr_name)
+                if outer is not None and outer.var_c_name != vb.c_name:
+                    outer = None
+                # A pointer an outer loop holds may still have indexes that only
+                # this loop can bound; a second one is safe when neither writes.
+                if outer is not None and (needs_write or outer.is_writable):
                     continue
                 if isinstance(vb.ty, VarArrayTy):
                     sc_cls = vb.storage.storage_class if vb.storage else StorageClass.LIFO
                     if has_pack_reloc_risk and (vb.is_any_array or sc_cls == StorageClass.PACKED_COMPACT):
                         continue
-                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
                 is_call_used = arr_name in call_used
                 candidates.append((arr_name, vb, needs_write, is_call_used, acc_list))
 
@@ -12025,6 +13021,7 @@ class _C11Codegen:
                 needs_runtime_guard = True
 
             unchecked_ids: Set[int] = set()
+            safe_ops: Set[int] = set()
             dyn_bound_checks: List[str] = []  # ZcRtIdxRange expressions
             seen_bounds: Set[str] = set()
             const_min_agg: Optional[int] = None
@@ -12142,7 +13139,10 @@ class _C11Codegen:
                     ):
                         unchecked_ids.add(node_id)
                         continue
-                    b = self._analyze_index_bounds(idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets)
+                    covered: Set[int] = set()
+                    b = self._analyze_index_bounds(
+                        idx_expr, acc_ranges, mutated_vars, acc_bound, acc_lets, covered=covered
+                    )
                     if b is None:
                         continue
                     irange_c, cmin, cmax = b
@@ -12172,6 +13172,7 @@ class _C11Codegen:
                     if span_extra > 0:
                         irange_c = f"zc_rt_irange_add({irange_c}, zc_rt_irange_span(INT64_C(0), INT64_C({span_extra})))"
                     unchecked_ids.add(node_id)
+                    safe_ops |= covered
                     if irange_c not in seen_bounds:
                         seen_bounds.add(irange_c)
                         dyn_bound_checks.append(irange_c)
@@ -12188,6 +13189,11 @@ class _C11Codegen:
             if dyn_bound_checks:
                 needs_runtime_guard = True
 
+            outer = self._hoisted_arrays.get(arr_name)
+            if outer is not None and outer.var_c_name == vb.c_name:
+                if not dyn_bound_checks and unchecked_ids <= outer.unchecked_node_ids:
+                    continue  # nothing this loop can add
+                unchecked_ids |= outer.unchecked_node_ids
             cand_plans.append(
                 {
                     "arr_name": arr_name,
@@ -12202,6 +13208,7 @@ class _C11Codegen:
                     "needs_write": needs_write,
                     "is_call_used": is_call_used,
                     "unchecked_ids": unchecked_ids,
+                    "safe_ops": safe_ops,
                     "dyn_bound_checks": dyn_bound_checks,
                     "all_bounds_exact": all_bounds_exact,
                 }
@@ -12328,6 +13335,9 @@ class _C11Codegen:
                     unchecked_node_ids=sp["unchecked_ids"],
                     is_byte_ptr=False,
                 )
+
+        saved_safe_ops = self._irange_safe_ops
+        tested_safe_ops = saved_safe_ops.union(*(p["safe_ops"] for p in cand_plans))
 
         # Fast path when 100% statically proven (ZERO branching, ZERO else fallback!)
         if not needs_runtime_guard:
@@ -12496,7 +13506,9 @@ class _C11Codegen:
                     is_byte_ptr=plan["is_byte_ptr"],
                 )
             _emit_hoist_soa_ptrs()
+            self._irange_safe_ops = tested_safe_ops
             self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+            self._irange_safe_ops = saved_safe_ops
             self._hoisted_arrays = saved_hoisted
             self._hoisted_soa_fields = saved_soa_hoisted
             self._indent -= 1
@@ -12537,7 +13549,9 @@ class _C11Codegen:
 
         pre_hoist_gs = self._guard_state.copy()
         self._dynamic_hoist_depth += 1
+        self._irange_safe_ops = tested_safe_ops
         self._emit_plain_for_loop(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp, next_ranges)
+        self._irange_safe_ops = saved_safe_ops
         self._dynamic_hoist_depth -= 1
         self._hoisted_arrays = saved_hoisted
         self._hoisted_soa_fields = saved_soa_hoisted
@@ -12748,16 +13762,23 @@ class _C11Codegen:
             brk_label=self._fresh_tmp("lbrk"),
             cont_label=self._fresh_tmp("lcont"),
         )
-        if stmt.inclusive:
-            done_var = self._fresh_tmp("idone")
-            self._emit_line(f"if ({start_tmp} <= {end_tmp}) {{")
-            self._indent += 1
-            self._emit_line(f"bool {done_var} = false;")
-            self._emit_line(
-                f"for ({idx_c_ty} {c_var} = {start_tmp}; !{done_var}; "
-                f"({c_var} == {end_tmp}) ? (void)({done_var} = true) : (void)(++{c_var})) {{"
-            )
-            self._indent += 1
+        invs, dec = self._loop_checks(stmt)
+        checked = bool(invs) or dec is not None
+        dec_state = self._declare_decreases(dec)
+
+        def _check_outside_range() -> None:
+            # Where the loop variable may be out of its range, so that nothing
+            # known inside the body holds for it.
+            body_gs, body_ranges = self._guard_state, self._loop_var_ranges
+            self._guard_state, self._loop_var_ranges = saved_gs.copy(), saved_ranges
+            self._emit_invariant_checks(invs)
+            self._guard_state, self._loop_var_ranges = body_gs, body_ranges
+
+        def _body() -> None:
+            if stmt.inclusive:
+                self._emit_invariant_checks(invs)
+            if dec is not None and dec_state is not None:
+                self._emit_decreases_check(dec, dec_state)
             self._loop_frames.append(frame)
             try:
                 self._emit_block_expr(stmt.body, expect_unit=True)
@@ -12765,32 +13786,73 @@ class _C11Codegen:
                 self._loop_frames.pop()
             if frame.cont_used:
                 self._emit_line(f"{frame.cont_label}: ;")
+
+        if stmt.inclusive and checked:
+            # Declared outside the C loop: the last check reads it.
+            self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+            init = ""
+        else:
+            init = f"{idx_c_ty} {c_var} = {start_tmp}"
+        if stmt.inclusive:
+            done_var = self._fresh_tmp("idone")
+            self._emit_line(f"if ({start_tmp} <= {end_tmp}) {{")
+            self._indent += 1
+            self._emit_line(f"bool {done_var} = false;")
+            self._emit_line(
+                f"for ({init}; !{done_var}; "
+                f"({c_var} == {end_tmp}) ? (void)({done_var} = true) : (void)(++{c_var})) {{"
+            )
+            self._indent += 1
+            _body()
             self._indent -= 1
             self._emit_line("}")
+            if invs and isinstance(eff_var_ty, PrimTy) and eff_var_ty.name in _INT_TYPE_BOUNDS:
+                top = _INT_TYPE_BOUNDS[eff_var_ty.name][1]
+                self._emit_line(f"if ({done_var} && (uint64_t){end_tmp} != UINT64_C({top})) {{")
+                self._indent += 1
+                self._emit_line(f"++{c_var};")
+                _check_outside_range()
+                self._indent -= 1
+                self._emit_line("}")
             self._indent -= 1
+            if invs:
+                self._emit_line("} else {")
+                self._indent += 1
+                _check_outside_range()
+                self._indent -= 1
             self._emit_line("}")
         else:
-            grouped = self._emit_refill_call(stmt, eff_var_ty, start_tmp, end_tmp)
+            # Both run iterations without the checks of `invariant` and `decreases`.
+            grouped = None if checked else self._emit_refill_call(stmt, eff_var_ty, start_tmp, end_tmp)
             if grouped is not None:
                 self._emit_line(f"if (!{grouped}) {{")
                 self._indent += 1
-            plan = self._plan_block_checks(stmt, eff_var_ty, c_var)
-            if plan is not None:
+            plan = None if checked else self._plan_block_checks(stmt, eff_var_ty, c_var)
+            if invs:
+                # The test comes after the check: the invariant also holds for the
+                # value that ends the loop, and a `break` skips it.
+                self._emit_line(f"for ({init};; ++{c_var}) {{")
+                self._indent += 1
+                _check_outside_range()
+                self._emit_line(f"if (!({c_var} < {end_tmp})) {{ break; }}")
+                _body()
+                self._indent -= 1
+                self._emit_line("}")
+            elif plan is not None:
                 self._emit_for_with_block_checks(stmt, plan, frame, idx_c_ty, c_var, start_tmp, end_tmp)
-            elif not self._try_emit_pairwise_i64_reduction(
+            elif checked or not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
+                pf_before, pf_body = self._prefetch_lines(stmt, c_var)
+                for line in pf_before:
+                    self._emit_line(line)
                 if self._lanes_are_independent(stmt):
                     self._emit_line("ZC_IVDEP")
-                self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ++{c_var}) {{")
+                self._emit_line(f"for ({init}; {c_var} < {end_tmp}; ++{c_var}) {{")
                 self._indent += 1
-                self._loop_frames.append(frame)
-                try:
-                    self._emit_block_expr(stmt.body, expect_unit=True)
-                finally:
-                    self._loop_frames.pop()
-                if frame.cont_used:
-                    self._emit_line(f"{frame.cont_label}: ;")
+                for line in pf_body:
+                    self._emit_line(line)
+                _body()
                 self._indent -= 1
                 self._emit_line("}")
         if frame.brk_used:
@@ -12801,6 +13863,78 @@ class _C11Codegen:
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
+
+    def _prefetch_lines(self, stmt: ForStmt, c_var: str) -> Tuple[List[str], List[str]]:
+        """Ask for this loop's indirect reads a few rows ahead (see `prefetch.py`).
+
+        Returns the lines before the loop and the lines at the top of its body.
+        """
+        if not self._prefetch:
+            return [], []
+
+        def _array(name: str) -> Optional[Tuple[_VarBinding, Type]]:
+            vb = self._lookup_var(name)
+            if vb is None:
+                return None
+            if isinstance(vb.ty, SliceTy):
+                if vb.is_pointer_param or vb.unboxed_view_mode is not None:
+                    return None
+                return vb, vb.ty.elem
+            if isinstance(vb.ty, FixedArrayTy) and self._soa_struct_of(vb.ty) is None:
+                return vb, vb.ty.elem
+            return None
+
+        def _field(name: str, field: str) -> Optional[Type]:
+            found = _array(name)
+            if found is None or not isinstance(found[1], StructTy):
+                return None
+            sinfo = self.tc.structs.get(found[1].name)
+            if sinfo is None or sinfo.layout in ("packed", "bitpacked", "soa") or field not in sinfo.field_map:
+                return None
+            return sinfo.field_map[field].ty
+
+        def _scalar(name: str) -> bool:
+            vb = self._lookup_var(name)
+            return vb is not None and is_int_type(vb.ty)
+
+        def _c_array(name: str) -> CArray:
+            found = _array(name)
+            assert found is not None
+            vb, elem = found
+            if isinstance(vb.ty, SliceTy):
+                data, length = f"{vb.c_name}.data", f"(uint64_t){vb.c_name}.len"
+            else:
+                data = vb.c_name if vb.is_fixed_array_ptr else f"{vb.c_name}.data"
+                length = f"UINT64_C({vb.ty.size})"
+            return CArray(f"((const unsigned char *){data})", length, self._c_val_type(elem))
+
+        def _c_scalar(name: str) -> str:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            return f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
+
+        def _fits_in_cache(name: str) -> bool:
+            found = _array(name)
+            assert found is not None
+            vb, elem = found
+            if not isinstance(vb.ty, FixedArrayTy):
+                return False
+            return vb.ty.size * max(1, c_size_estimate(elem, self.tc.enums, self.tc.structs)) < PREFETCH_MIN_BYTES
+
+        plan = plan_loop(
+            stmt,
+            type_of=self.tc.type_of,
+            indexable=lambda n: n != stmt.var and _array(n) is not None,
+            scalar=_scalar,
+            consts={n: c.const_int for n, c in self.tc.consts.items() if c.const_int is not None},
+            fns={it.name: it for it in self.prog.items if isinstance(it, FnDef)},
+            array_field=_field,
+        )
+        plan = [a for a in plan if not _fits_in_cache(a.array)]
+        if not plan:
+            return [], []
+        renderer = Renderer(_c_array, _c_scalar, self._c_val_type, lambda _a, f: _mangle_ident(f), self._fresh_tmp)
+        return renderer.render(plan, c_var)
 
     def _emit_refill_call(self, stmt: ForStmt, var_ty: Type, start_tmp: str, end_tmp: str) -> Optional[str]:
         """Try the version of the loop that runs several items side by side; return the
@@ -13499,6 +14633,8 @@ class _C11Codegen:
         ii = parse_int_prim_name(res_ty.name)
         if ii is None or not ii[0]:
             return False
+        if self._is_step_of_one_below_max(left_e, op, right_e):
+            return True
         bounds = _INT_TYPE_BOUNDS.get(res_ty.name)
         if bounds is None:
             return False
@@ -13619,6 +14755,8 @@ class _C11Codegen:
             return self._var_ptr_expr(vb), None
 
         if isinstance(target, FieldExpr):
+            if isinstance(self.tc.type_of(target.target), RowViewTy):
+                return f"(&{self._emit_lvalue(target)})", None
             if isinstance(target.target, IndexExpr):
                 arr_ty = self.tc.type_of(target.target.target)
                 if self._soa_struct_of(arr_ty) is not None:
@@ -14109,6 +15247,7 @@ class _C11Codegen:
                     else None
                 )
                 step_k = self._const_int_expr(stmt.value) if op == "+" else None
+                step_fits = self._is_step_of_one_below_max(stmt.target, op, stmt.value)
                 self._record_var_mutation(vb_lhs.c_name)
                 if (
                     prev_rng is not None
@@ -14129,8 +15268,11 @@ class _C11Codegen:
                     lhs_lval,
                     rhs_val,
                     lhs_ty,
-                    no_ovf_proved=lhs_ty == I64_TY
-                    and (id(stmt) in self._bounded_counter_steps or id(stmt) in self._entry_proven),
+                    no_ovf_proved=step_fits
+                    or (
+                        lhs_ty == I64_TY
+                        and (id(stmt) in self._bounded_counter_steps or id(stmt) in self._entry_proven)
+                    ),
                 )
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
@@ -14415,6 +15557,8 @@ class _C11Codegen:
             if ic_f is not None:
                 return self._emit_nullary_ctor(ic_f.enum_name, ic_f.ctor_name, ic_f.is_option, expr, fbip_reuse)
             recv_ty = self.tc.type_of(expr.target)
+            if isinstance(recv_ty, RowViewTy):
+                return isinstance(self.tc.type_of(expr), FixedArrayTy)
             if isinstance(recv_ty, StructTy):
                 sinfo = self.tc.structs.get(recv_ty.name)
                 if sinfo is not None and sinfo.layout == "packed":
@@ -14428,14 +15572,23 @@ class _C11Codegen:
             return False
         return False
 
-    def _emit_lvalue(self, target: Expr) -> str:
+    def _emit_lvalue(self, target: Expr, *, read: bool = False) -> str:
+        """`target` as a C lvalue. Pass `read=True` when nothing is written through it:
+        a column of a row is otherwise marked as changed."""
         if isinstance(target, IdentExpr):
             vb = self._lookup_var(target.name)
             assert vb is not None
             return f"(*{vb.c_name})" if vb.is_pointer_param else vb.c_name
         if isinstance(target, FieldExpr):
+            rty = self.tc.type_of(target.target)
+            if isinstance(rty, RowViewTy) and isinstance(self.tc.type_of(target), (FixedArrayTy, StructTy)):
+                rv = self._emit_expr(target.target)
+                cid = self._table_col_ids[(rty.table_name, rty.state_name, target.field)]
+                tm = _mangle_ident(rty.table_name)
+                how = "at" if read else "ref"
+                return f"(*zc_tbl_{tm}_{how}_col_{cid}(({rv}).tbl, ({rv}).state, ({rv}).dense_idx))"
             if isinstance(target.target, (IdentExpr, FieldExpr, IndexExpr)):
-                base = self._emit_lvalue(target.target)
+                base = self._emit_lvalue(target.target, read=read)
             else:
                 base = self._emit_expr(target.target)
             return f"({base}).{_mangle_ident(target.field)}"
@@ -14453,9 +15606,9 @@ class _C11Codegen:
                     assert vb is not None
                     data_expr = vb.c_name if vb.is_fixed_array_ptr else f"{vb.c_name}.data"
                 elif self._is_cimport_raw_array_field(target.target):
-                    data_expr = f"({self._emit_lvalue(target.target)})"
+                    data_expr = f"({self._emit_lvalue(target.target, read=read)})"
                 else:
-                    data_expr = f"({self._emit_lvalue(target.target)}).data"
+                    data_expr = f"({self._emit_lvalue(target.target, read=read)}).data"
                 return f"({data_expr})[(size_t)({idx_val})]"
         raise ZcError.single(
             code="E6001",
@@ -14694,20 +15847,10 @@ class _C11Codegen:
             res_ty = self.tc.type_of(expr)
             res_c = self._c_val_type(res_ty)
             suf = self._scalar_select_suffix(res_ty)
-            def _is_cheap_pure_branch(e: Expr) -> bool:
-                if isinstance(e, (LitExpr, IdentExpr)):
-                    return True
-                if isinstance(e, UnaryExpr):
-                    return _is_cheap_pure_branch(e.operand)
-                if isinstance(e, CastExpr):
-                    return _is_cheap_pure_branch(e.expr)
-                if isinstance(e, BinExpr) and e.op not in ("/", "%", "&&", "||", "??"):
-                    return _is_cheap_pure_branch(e.left) and _is_cheap_pure_branch(e.right)
-                return False
             c_val = self._emit_expr(expr.cond)
             tc_tmp = self._fresh_tmp("terc")
             self._emit_line(f"bool {tc_tmp} = {_strip_outer_parens(c_val)};")
-            if suf is not None and _is_cheap_pure_branch(expr.then_expr) and _is_cheap_pure_branch(expr.else_expr):
+            if suf is not None and _cannot_trap(expr.then_expr) and _cannot_trap(expr.else_expr):
                 t_val = self._emit_expr(expr.then_expr)
                 e_val = self._emit_expr(expr.else_expr)
                 ta_tmp = self._fresh_tmp("tera")
@@ -14819,17 +15962,7 @@ class _C11Codegen:
                 self._emit_line("}")
                 return res_tmp
             if expr.op in ("&&", "||"):
-                def _is_pure_simple_bool(e: Expr) -> bool:
-                    if isinstance(e, (LitExpr, IdentExpr)):
-                        return True
-                    if isinstance(e, UnaryExpr):
-                        return _is_pure_simple_bool(e.operand)
-                    if isinstance(e, CastExpr):
-                        return _is_pure_simple_bool(e.expr)
-                    if isinstance(e, BinExpr) and e.op not in ("/", "%", "??"):
-                        return _is_pure_simple_bool(e.left) and _is_pure_simple_bool(e.right)
-                    return False
-                if _is_pure_simple_bool(expr.right):
+                if _cannot_trap(expr.right):
                     lhs = self._emit_expr(expr.left)
                     saved_gs = self._guard_state
                     rhs_gs = saved_gs.copy()
@@ -14944,7 +16077,8 @@ class _C11Codegen:
                 lhs,
                 rhs,
                 res_ty,
-                no_ovf_proved=id(expr) in self._entry_proven
+                no_ovf_proved=id(expr) in self._irange_safe_ops
+                or id(expr) in self._entry_proven
                 or self._is_proved_no_signed_overflow(expr.op, expr.left, expr.right, res_ty),
             )
 
@@ -15103,7 +16237,15 @@ class _C11Codegen:
                 rv_val = self._emit_expr(expr.target)
                 cid = self._table_col_ids[(recv_ty.table_name, recv_ty.state_name, expr.field)]
                 tm = _mangle_ident(recv_ty.table_name)
-                return f"zc_tbl_{tm}_get_col_{cid}(({rv_val}).tbl, ({rv_val}).state, ({rv_val}).dense_idx)"
+                if isinstance(expr.target, IdentExpr):
+                    held = self._block_rows.get((expr.target.name, expr.field))
+                    if held is not None:
+                        return held[0]
+                    ptr = self._direct_cols.get((expr.target.name, expr.field))
+                    if ptr is not None:
+                        return f"zc_tbl_{tm}_load_col_{cid}({ptr}, ({rv_val}).dense_idx)"
+                raw = "raw_" if recv_ty.table_name in self._raw_tables else ""
+                return f"zc_tbl_{tm}_{raw}get_col_{cid}(({rv_val}).tbl, ({rv_val}).state, ({rv_val}).dense_idx)"
             if expr.field == "len" and isinstance(recv_ty, (FixedArrayTy, SliceTy, VarArrayTy)):
                 if isinstance(recv_ty, FixedArrayTy):
                     return f"INT64_C({recv_ty.size})"
@@ -15377,7 +16519,7 @@ class _C11Codegen:
                     is_cimport_raw = True
                 elif self._is_direct_addressable_lvalue(expr.target):
                     # Zero-copy direct addressing on nested fixed arrays & struct fields
-                    data_expr = f"({self._emit_lvalue(expr.target)}).data"
+                    data_expr = f"({self._emit_lvalue(expr.target, read=True)}).data"
                 else:
                     tval = self._emit_expr(expr.target)
                     ttmp = self._fresh_tmp("fat")
@@ -16256,6 +17398,9 @@ class _C11Codegen:
         if ct.kind == "run_phases":
             return self._emit_run_phases_call(expr)
 
+        if ct.kind == "run_until_idle":
+            return self._emit_run_until_idle_call(expr)
+
         if ct.kind == "flags_method":
             assert isinstance(expr.callee, FieldExpr)
             recv = expr.callee.target
@@ -16732,7 +17877,7 @@ class _C11Codegen:
                     )
                 elif self._param_is_const_ref(ct.name, p):
                     if self._is_direct_addressable_lvalue(a):
-                        emit_args.append(f"&({self._emit_lvalue(a)})")
+                        emit_args.append(f"&({self._emit_lvalue(a, read=True)})")
                     else:
                         cr_tmp = self._fresh_tmp("cref")
                         cr_val = self._emit_expr(a)
@@ -16741,7 +17886,11 @@ class _C11Codegen:
                 else:
                     emit_args.append(self._emit_expr(a))
             ret_ty = self.tc.type_of(expr)
-            call_str = f"zc_fn_{_mangle_ident(ct.name)}(" + ", ".join(emit_args) + ")"
+            callee_c = f"zc_fn_{_mangle_ident(ct.name)}"
+            if ct.name == self._cur_walk_fn:
+                callee_c += "__walk"
+                emit_args.append("zc_rt_walk_step(zc_walk_left)")
+            call_str = f"{callee_c}(" + ", ".join(emit_args) + ")"
             if is_unit_or_void(ret_ty):
                 self._emit_line(call_str + ";")
                 for cm in post_call_commits:
@@ -16767,6 +17916,18 @@ class _C11Codegen:
                 self._emit_line(f"zc_env->cur_region = {saved_reg};")
             for cm in post_call_commits:
                 cm()
+            return tmp
+
+        ct = self.tc.call_targets.get(id(expr))
+        if ct is not None and ct.kind == "cfnptr":
+            target = self._emit_expr(expr.callee)
+            args = ", ".join(self._emit_expr(a) for a in expr.args)
+            ret_ty = self.tc.type_of(expr)
+            if is_unit_or_void(ret_ty):
+                self._emit_line(f"({target})({args});")
+                return "0u"
+            tmp = self._fresh_tmp("cfncall")
+            self._emit_line(f"{self._c_type(ret_ty)} {tmp} = ({target})({args});")
             return tmp
 
         # Closure / local callable invocation
@@ -16832,7 +17993,7 @@ class _C11Codegen:
             elif self._is_cimport_raw_array_field(arr_expr):
                 data_expr = f"({self._emit_lvalue(arr_expr)})"
             elif self._is_direct_addressable_lvalue(arr_expr):
-                data_expr = f"({self._emit_lvalue(arr_expr)}).data"
+                data_expr = f"({self._emit_lvalue(arr_expr, read=True)}).data"
             else:
                 tval = self._emit_expr(arr_expr)
                 ttmp = self._fresh_tmp("fat")
@@ -17157,6 +18318,8 @@ class _C11Codegen:
         writes: Dict[str, List[Tuple[Optional[str], Expr]]] = {}
         banned: Set[str] = set()
         bound: Set[str] = set()
+        # names something else may write: borrowed, or captured by a closure
+        borrowed = self._fn_borrowed_names = set()
 
         counted = 0  # depth of `for` loops with constant bounds
 
@@ -17204,6 +18367,9 @@ class _C11Codegen:
                             stack.extend(getattr(part, f.name) for f in fields(part))
             if isinstance(node, UnaryExpr) and node.op == "&" and isinstance(node.operand, IdentExpr):
                 banned.add(node.operand.name)
+                borrowed.add(node.operand.name)
+            if isinstance(node, ClosureExpr):
+                borrowed.update(n.name for n in _walk_nodes(node) if isinstance(n, IdentExpr))
             if isinstance(node, CallExpr):
                 _ban_borrowed_args(node)
             for f in fields(node):
@@ -17217,7 +18383,7 @@ class _C11Codegen:
         def _ban_borrowed_args(call: CallExpr) -> None:
             ct = self.tc.call_targets.get(id(call))
             args = list(call.args)
-            if ct is not None and ct.kind == "builtin" and ct.name in ("min", "max", "clamp", "abs"):
+            if ct is not None and ct.kind == "builtin" and ct.name in _VALUE_ONLY_BUILTINS:
                 return
             info = None
             if ct is not None and ct.kind in ("fn", "method"):
@@ -17231,6 +18397,7 @@ class _C11Codegen:
                     continue
                 if info is None or index >= len(info.params) or info.params[index].by_ref or info.params[index].is_mut:
                     banned.add(arg.name)
+                    borrowed.add(arg.name)
 
         _walk(fdef.body)
         params = {p.name for p in fdef.params}
@@ -17451,6 +18618,30 @@ class _C11Codegen:
         )
         return "0u"
 
+    def _emit_span_computed(self, expr: CallExpr) -> str:
+        rule = expr.args[1].name
+        tramp = f"zc_span_rule_{_mangle_ident(rule)}"
+        out_ty, _, src_ty = (p.ty for p in self.tc.fns[rule].params)
+        n_val = self._emit_expr(expr.args[0])
+        src_val = self._emit_expr(expr.args[2])
+        src_tmp = self._fresh_tmp("ssrc")
+        self._emit_line(f"{self._c_type(self.tc.type_of(expr.args[2]))} {src_tmp} = {src_val};")
+        if tramp not in self._span_rules:
+            env = rule in self._fns_needing_env
+            if env:
+                raise ZcError.single(
+                    code="E2001",
+                    message=f"`span_computed` rule `{rule}` needs a region; keep its data in the slices it is given",
+                    span=expr.args[1].span,
+                )
+            self._span_rules[tramp] = [
+                f"static void {tramp}(uint8_t *out, uint32_t n, uint64_t at, const uint8_t *src, uint32_t src_len) {{",
+                f"    zc_fn_{_mangle_ident(rule)}(({self._c_type(out_ty)}){{ .data = out, .len = n }}, at,",
+                f"        ({self._c_type(src_ty)}){{ .data = src, .len = src_len }});",
+                "}",
+            ]
+        return f"zc_span_lazy((uint64_t)({n_val}), {tramp}, {src_tmp}.data, {src_tmp}.len)"
+
     def _emit_builtin_call(self, bname: str, expr: CallExpr) -> str:
         if bname == "swizzle":
             return self._emit_swizzle(expr.args[0], expr.args[1:], self.tc.type_of(expr.args[0]))
@@ -17604,6 +18795,229 @@ class _C11Codegen:
             self._emit_line(f"{c_ty} {out} = {{ .data = {cast}({p_val}), .len = (uint32_t){n_tmp}{typed} }};")
             return out
 
+        if bname == "raw_cstr":
+            return f"((const char *)({self._emit_expr(expr.args[0])}))"
+
+        if bname == "span_computed":
+            return self._emit_span_computed(expr)
+        if bname == "volatile_read":
+            p_val = self._emit_expr(expr.args[0])
+            res_ty = self.tc.type_of(expr)
+            res_c = self._c_val_type(res_ty)
+            out = self._fresh_tmp("vread")
+            self._emit_line(f"{res_c} {out} = *(const volatile {res_c} *)({p_val});")
+            return out
+
+        if bname == "volatile_write":
+            p_val = self._emit_expr(expr.args[0])
+            v_val = self._emit_expr(expr.args[1])
+            val_c = self._c_val_type(self.tc.type_of(expr.args[1]))
+            self._emit_line(f"*(volatile {val_c} *)({p_val}) = {v_val};")
+            return "0u"
+
+        if bname in ("asm", "asm_volatile"):
+            def text(node: Any) -> str:
+                plain = getattr(node, "str_value", None)
+                return str(node.value) if plain is None else plain
+
+            outputs: List[str] = []
+            inputs: List[str] = []
+            clobbers: List[str] = []
+            for op in expr.args[1:]:
+                kind = op.callee.name
+                constraint = text(op.args[0])
+                if kind == "asm_clobber":
+                    clobbers.append(_c_string_literal(constraint))
+                    continue
+                label = ""
+                if constraint.startswith("["):
+                    sym, constraint = constraint[1:].split("]", 1)
+                    label = f"[{sym}] "
+                value = self._emit_expr(op.args[1])
+                ty = self.tc.type_of(op.args[1])
+                if kind != "asm_in":
+                    value = f"*({value})"
+                else:
+                    # The operand's width picks the register name, so keep it exact.
+                    value = f"({self._c_val_type(ty)})({value})"
+                target = outputs if constraint.startswith(("=", "+")) else inputs
+                target.append(f"{label}{_c_string_literal(constraint)} ({value})")
+            qualifier = " __volatile__" if bname == "asm_volatile" else ""
+            sections = [", ".join(outputs), ", ".join(inputs), ", ".join(clobbers)]
+            template = _c_string_literal(text(expr.args[0]))
+            self._emit_line(f"__asm__{qualifier}({template} : " + " : ".join(sections) + ");")
+            return "0u"
+
+        if bname == "mmu_arena_init":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_arena_init();")
+            return "0u"
+
+        if bname == "mmu_arena_init_sized":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_arena_init_sized((uint32_t)({a0}), (uint32_t)({a1}));")
+            return "0u"
+
+        if bname == "mmu_arena_close":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_arena_close();")
+            return "0u"
+
+        if bname == "mmu_trap":
+            self.uses_mmu_arena = True
+            self._emit_line("zc_mmu_trap();")
+            return "0u"
+
+        if bname == "mmu_arena_grow_heap":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mmu_arena_grow_heap((uint32_t)({a0}), (uint32_t)({a1}))"
+
+        if bname in ("mmu_memcpy", "mmu_memmove", "mmu_bytecopy"):
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            self._emit_line(f"zc_{bname}(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}));")
+            return "0u"
+
+        if bname == "mmu_memset":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            self._emit_line(f"zc_mmu_memset(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint8_t)({a1}), (uint64_t)({a2}));")
+            return "0u"
+
+        if bname == "mmu_memcmp":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            return f"zc_mmu_memcmp(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), (uint64_t)({a2}))"
+
+        if bname == "mmu_meta_ld_u32":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_mmu_meta_ld_u32((uint32_t)({a0}))"
+
+        if bname == "mmu_meta_st_u32":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_meta_st_u32((uint32_t)({a0}), (uint32_t)({a1}));")
+            return "0u"
+
+        if bname == "mmu_meta_ld_u64":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_mmu_meta_ld_u64((uint32_t)({a0}))"
+
+        if bname == "mmu_meta_st_u64":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_mmu_meta_st_u64((uint32_t)({a0}), (uint64_t)({a1}));")
+            return "0u"
+
+        if bname == "mmu_check_zero":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mmu_check_zero(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "mmu_match_u8":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            return f"zc_mmu_match_u8(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), (uint32_t)({a2}))"
+
+        if bname == "mmu_chacha20_xor":
+            self.uses_mmu_arena = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            a2 = self._emit_expr(expr.args[2])
+            a3 = self._emit_expr(expr.args[3])
+            a4 = self._emit_expr(expr.args[4])
+            a5 = self._emit_expr(expr.args[5])
+            self._emit_line(
+                f"zc_mmu_chacha20_xor(zc_mmu_arena_base_ptr, (uint32_t)({a0}), (uint32_t)({a1}), "
+                f"(uint32_t)({a2}), (uint32_t)({a3}), (uint32_t)({a4}), (uint64_t)({a5}));"
+            )
+            return "0u"
+
+        if bname == "f64_to_bits":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_f64_to_bits((double)({a0}))"
+
+        if bname == "f64_from_bits":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_f64_from_bits((uint64_t)({a0}))"
+
+        if bname == "popcount_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_popcount_u64((uint64_t)({a0}))"
+
+        if bname == "ctz_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_ctz_u64((uint64_t)({a0}))"
+
+        if bname == "clz_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            return f"zc_clz_u64((uint64_t)({a0}))"
+
+        if bname == "mulhi_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_mulhi_u64((uint64_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "has_hw_crc32_ieee":
+            self.uses_bit_helpers = True
+            return "zc_has_hw_crc32_ieee()"
+
+        if bname == "crc32_ieee_u64":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_crc32_ieee_u64((uint32_t)({a0}), (uint64_t)({a1}))"
+
+        if bname == "crc32_ieee_u8":
+            self.uses_bit_helpers = True
+            a0 = self._emit_expr(expr.args[0])
+            a1 = self._emit_expr(expr.args[1])
+            return f"zc_crc32_ieee_u8((uint32_t)({a0}), (uint8_t)({a1}))"
+
+        if bname in ("mmu_ld_u8", "mmu_ld_u16", "mmu_ld_u32", "mmu_ld_u64", "mmu_ld_f32", "mmu_ld_f64"):
+            self.uses_mmu_arena = True
+            off_c = self._emit_expr(expr.args[0])
+            return f"zc_{bname}(zc_mmu_arena_base_ptr, (uint32_t)({off_c}))"
+
+        if bname in ("mmu_st_u8", "mmu_st_u16", "mmu_st_u32", "mmu_st_u64", "mmu_st_f32", "mmu_st_f64"):
+            self.uses_mmu_arena = True
+            off_c = self._emit_expr(expr.args[0])
+            val_c = self._emit_expr(expr.args[1])
+            self._emit_line(f"zc_{bname}(zc_mmu_arena_base_ptr, (uint32_t)({off_c}), ({val_c}));")
+            return "0u"
+
+        if bname == "addr_of":
+            return self._addr_of_c(expr)
+
+        if bname == "field_ptr":
+            field = expr.args[0]
+            base = self._emit_expr(field.target)
+            base_ty = self.tc.type_of(field.target)
+            return f"(&(({base})->{_mangle_ident(field.field)}))"
+
         if bname == "ptr_add":
             p_ty = self.tc.type_of(expr.args[0])
             assert isinstance(p_ty, PtrTy)
@@ -17750,7 +19164,7 @@ class _C11Codegen:
 
         if bname in ("len", "cap", "as_ptr", "push", "pop", "get", "set"):
             arr_ty = self.tc.type_of(expr.args[0])
-            if bname == "as_ptr" and isinstance(arr_ty, (StructTy, PrimTy)):
+            if bname == "as_ptr" and isinstance(arr_ty, (StructTy, PrimTy, PtrTy)):
                 elem_c = self._c_val_type(arr_ty)
                 res_p_ty = self.tc.type_of(expr)
                 is_const_p = isinstance(res_p_ty, PtrTy) and res_p_ty.is_const
@@ -17966,10 +19380,10 @@ class _C11Codegen:
                 self._emit_line(f"uint64_t {wtmp} = 0u; memcpy(&{wtmp}, &{vtmp}, sizeof({vtmp}));")
                 if not ch_vb.is_chan_mpsc:
                     if bname == "send":
-                        self._emit_line(f"zc_rt_spsc_send_u64(({ch_ref})->spsc, {wtmp});")
+                        self._emit_line(f"zc_rt_slot_send_u64(({ch_ref})->fast, {wtmp});")
                         return "0u"
                     ok = self._fresh_tmp("ok")
-                    self._emit_line(f"bool {ok} = zc_rt_spsc_try_send_u64(({ch_ref})->spsc, {wtmp});")
+                    self._emit_line(f"bool {ok} = zc_rt_slot_try_send_u64(({ch_ref})->fast, {wtmp});")
                     return ok
                 else:
                     assert pid_expr is not None
@@ -18019,12 +19433,12 @@ class _C11Codegen:
                 wtmp = self._fresh_tmp("rw")
                 if not ch_vb.is_chan_mpsc:
                     if bname == "recv":
-                        self._emit_line(f"uint64_t {wtmp} = zc_rt_spsc_recv_u64(({ch_ref})->spsc);")
+                        self._emit_line(f"uint64_t {wtmp} = zc_rt_slot_recv_u64(({ch_ref})->fast);")
                         self._emit_line(f"{elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
                         self._emit_line(f"{out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
                     else:
                         self._emit_line(f"uint64_t {wtmp} = 0u;")
-                        self._emit_line(f"if (zc_rt_spsc_try_recv_u64(({ch_ref})->spsc, &{wtmp})) {{")
+                        self._emit_line(f"if (zc_rt_slot_try_recv_u64(({ch_ref})->fast, &{wtmp})) {{")
                         self._emit_line(f"    {elem_c} zc_rv_{wtmp}; memcpy(&zc_rv_{wtmp}, &{wtmp}, sizeof(zc_rv_{wtmp}));")
                         self._emit_line(f"    {out_opt}.is_some = true; {out_opt}.val = zc_rv_{wtmp};")
                         self._emit_line("}")
@@ -18155,6 +19569,8 @@ class _C11Codegen:
         )
 
         # Save enclosing state
+        saved_in_closure = self._in_closure_body
+        self._in_closure_body = True
         saved_scopes = self._scopes
         saved_stmts = self._stmts
         saved_indent = self._indent
@@ -18292,6 +19708,7 @@ class _C11Codegen:
         self._loop_frames = saved_loop_frames
         self._block_frames = saved_block_frames
         self._last_line_directive = saved_last_line_dir
+        self._in_closure_body = saved_in_closure
 
         clo_var = self._fresh_tmp("clo")
         self._emit_line(f"{clo_c_ty} {clo_var};")
@@ -18884,6 +20301,12 @@ class _C11Codegen:
             "} ZcParCgPool;",
             "static ZcParCgPool g_zc_par_cg_pool;",
             "static pthread_once_t g_zc_par_once = PTHREAD_ONCE_INIT;",
+            "/* `fork` copies the pool but none of its threads: the child starts its own. */",
+            "static ZC_RT_UNUSED void zc_par_pool_forked(void) {",
+            "    static const pthread_once_t fresh = PTHREAD_ONCE_INIT;",
+            "    memset(&g_zc_par_cg_pool, 0, sizeof(g_zc_par_cg_pool));",
+            "    memcpy(&g_zc_par_once, &fresh, sizeof(g_zc_par_once));",
+            "}",
             "static ZC_RT_UNUSED inline void zc_par_run_dynamic_tiles(ZcParCgPool *p, uint32_t tid) {",
             "    uint32_t ntiles = p->num_tiles;",
             "    uint64_t q = p->dyn_total / (uint64_t)ntiles;",
@@ -18941,6 +20364,8 @@ class _C11Codegen:
             "}",
             "static ZC_RT_UNUSED void zc_par_pool_init_once(void) {",
             "    ZcParCgPool *p = &g_zc_par_cg_pool;",
+            "    static bool hooked;  /* a child inherits the hook with the rest */",
+            "    if (!hooked) { hooked = pthread_atfork(NULL, NULL, zc_par_pool_forked) == 0; }",
             "    atomic_init(&p->gen, 0u);",
             "    atomic_init(&p->done_count, 0u);",
             "    atomic_init(&p->busy, 0u);",
@@ -18990,7 +20415,8 @@ class _C11Codegen:
             "    pthread_once(&g_zc_par_once, zc_par_pool_init_once);",
             "    ZcParCgPool *p = &g_zc_par_cg_pool;",
             "    uint32_t nt = p->nthreads;",
-            "    if (nt <= 1u || total < (uint64_t)nt || atomic_exchange_explicit(&p->busy, 1u, memory_order_acquire) != 0u) {",
+            "    /* min_par == 1: each item is a whole task (a phase), worth a core even when there are few. */",
+            "    if (nt <= 1u || (total < (uint64_t)nt && min_par > 1u) || atomic_exchange_explicit(&p->busy, 1u, memory_order_acquire) != 0u) {",
             "        fn(lo, hi, 0u, uctx);",
             "        if (out_chunks) { *out_chunks = 1u; }",
             "        return;",
@@ -20354,8 +21780,12 @@ class _C11Codegen:
         if self._contracts_mode == "assume":
             self._emit_line("/* [ZC CONTRACT ASSUMED] ensures(...) */")
             return
+        param_names = {p.name for p in fdef.params}
+        params = [vb for name, vb in self._scopes[0].items() if name in param_names]
         self._push_scope()
         try:
+            for vb in params:
+                self._bind_var(vb)
             if ret_tmp is not None:
                 self._bind_var(
                     _VarBinding(
@@ -20835,6 +22265,7 @@ class _C11Codegen:
         *,
         reduce_op: Optional[str] = None,
         reduce_ty: Optional[Type] = None,
+        spirv: bool = False,
     ) -> List[str]:
         """Generate & embed OpenCL/MSL/WGSL kernels via `zclang.codegen_gpu`, returning embedded C var names."""
         from zclang.codegen_gpu import (
@@ -20876,6 +22307,10 @@ class _C11Codegen:
 
         target_langs: Any = self._emit_gpu if self._emit_gpu else "all"
         strict_f64 = (self._emit_gpu in ("wgsl", "msl"))
+        if spirv:
+            from zclang.codegen_gpu import _normalize_target_langs
+
+            target_langs = tuple(dict.fromkeys((*_normalize_target_langs(target_langs), "spirv")))
         try:
             bundle = emit_gpu_kernels(
                 node,
@@ -20896,6 +22331,7 @@ class _C11Codegen:
                 span=gerr.span or getattr(node, "span", None),
                 kind="gpu_codegen_error",
             )
+        self._last_gpu_bundle = bundle
         if self._gpu_bundles_sink is not None:
             self._gpu_bundles_sink.append(bundle)
         var_prefix = f"zc_gpu_src_{kernel_name}"
@@ -20931,7 +22367,18 @@ class _C11Codegen:
             ctx_fields.append("    uint8_t _unused;")
 
         kernel_name = f"zc_gpu_for_{pid}"
-        embedded_vars = self._emit_gpu_kernel_bundle(stmt, kernel_name)
+        vk_plan, vk_why = None, ""
+        if self._vulkan:
+            from zclang.gpu_vulkan import plan_vulkan_loop
+
+            vk_plan, vk_why = plan_vulkan_loop(stmt, self.tc, meta, idx_ty)
+            if vk_plan is None:
+                print(
+                    f"note: line {stmt.span.start_line}: this `par(gpu)` loop stays on the CPU: {vk_why}",
+                    file=sys.stderr,
+                )
+        embedded_vars = self._emit_gpu_kernel_bundle(stmt, kernel_name, spirv=vk_plan is not None)
+        vk_bundle = self._last_gpu_bundle
 
         ctx_struct_name = f"ZcGpuForCtx_{pid}"
         fn_name = f"zc_gpu_for_host_{pid}"
@@ -20970,17 +22417,25 @@ class _C11Codegen:
         self._emit_line(f"{ctx_struct_name} *zc_ctx = ({ctx_struct_name} *)zc_uctx;")
         self._emit_line("(void)zc_ctx;")
         self._unpack_par_loop_captures(captures, include_env=include_env)
-        iv_c = self._fresh_c_var(stmt.var)
-        self._emit_line("for (int64_t zc_gi = zc_lo; zc_gi < zc_hi; zc_gi++) {")
-        self._indent += 1
-        self._emit_line(f"{idx_c_ty} {iv_c} = ({idx_c_ty})zc_gi;")
-        self._push_scope()
-        self._bind_var(_VarBinding(zc_name=stmt.var, c_name=iv_c, ty=idx_ty, mult=Mult.MANY, storage=None))
-        for sub_st in stmt.body.stmts:
-            self._emit_stmt(sub_st)
-        self._pop_scope(emit_cleanup=True)
-        self._indent -= 1
-        self._emit_line("}")
+        # Lower the body as an ordinary `for` over [lo, hi), as `par for` does, so that
+        # nothing in it (a trailing `if`, a `defer`) is treated differently.
+        lo_c = self._fresh_tmp("gpu_lo_t")
+        hi_c = self._fresh_tmp("gpu_hi_t")
+        self._emit_line(f"{idx_c_ty} {lo_c} = ({idx_c_ty})zc_lo;")
+        self._emit_line(f"{idx_c_ty} {hi_c} = ({idx_c_ty})zc_hi;")
+        lo_ident = IdentExpr(name="__zc_gpu_lo", span=stmt.span)
+        hi_ident = IdentExpr(name="__zc_gpu_hi", span=stmt.span)
+        for ident, c_name in ((lo_ident, lo_c), (hi_ident, hi_c)):
+            self._bind_var(
+                _VarBinding(zc_name=ident.name, c_name=c_name, ty=idx_ty, mult=Mult.MANY, storage=None)
+            )
+            self.tc.expr_types[id(ident)] = idx_ty
+        synth_for = ForStmt(var=stmt.var, start=lo_ident, end=hi_ident, body=stmt.body, span=stmt.span)
+        try:
+            self._emit_for_stmt(synth_for)
+        finally:
+            self.tc.expr_types.pop(id(lo_ident), None)
+            self.tc.expr_types.pop(id(hi_ident), None)
 
         self._par_loop_defs.append(
             f"static ZC_RT_UNUSED void {fn_name}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_dev_id, void *zc_uctx) {{\n"
@@ -20999,8 +22454,66 @@ class _C11Codegen:
         space_enum = self._gpu_exec_space_enum_c(stmt.exec_space)
         self._emit_line(f"{ctx_struct_name} {ctx_var}; memset(&{ctx_var}, 0, sizeof({ctx_var}));")
         self._populate_par_loop_ctx(ctx_var, captures, include_env=include_env)
+        if self._vulkan:
+            self._emit_vulkan_dispatch(vk_plan, vk_bundle, captures, ctx_var, fn_name, pid, lo_tmp, hi_tmp)
+            return
         self._emit_line(
             f"zc_rt_assert(zc_gpu_dispatch_auto({space_enum}, {gidx_c}, {lo_tmp}, {hi_tmp}, {halo_c}, {fn_name}, &{ctx_var}) == 0, \"gpu dispatch\");"
+        )
+
+    def _emit_vulkan_dispatch(
+        self,
+        plan: Optional[Any],
+        bundle: Any,
+        captures: List[Tuple[str, _VarBinding]],
+        ctx_var: str,
+        fn_name: str,
+        pid: int,
+        lo_tmp: str,
+        hi_tmp: str,
+    ) -> None:
+        """`--vulkan`: split the rows between the CPU threads and a Vulkan device (`zc_vk_runtime.h`)."""
+        self._uses_vk_runtime = True
+        slices = {name for name, vb in captures if isinstance(vb.ty, SliceTy)}
+        scalars = {name for name, _vb in captures}
+        ready = (
+            plan is not None
+            and bundle.spirv_binary is not None
+            and {b.name for b in bundle.spirv_bindings} == set(plan.arrays)
+            and set(plan.arrays) <= slices
+            and all(f.name in scalars for f in bundle.spirv_push_constants if f.offset != 0)
+        )
+        if not ready:
+            self._emit_line(f"zc_vk_all_cpu({lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var}, \"loop not eligible\");")
+            return
+        words = f"zc_gpu_src_zc_gpu_for_{pid}_spirv_words"
+        local = bundle.workgroup_size
+        if local not in (1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024):
+            local = 64
+        bindings = sorted(bundle.spirv_bindings, key=lambda b: b.binding)
+        push_words = max(1, bundle.spirv_push_constant_bytes // 4)
+        push = ["0u"] * push_words
+        for field in bundle.spirv_push_constants:
+            if field.offset != 0:
+                push[field.offset // 4] = f"(uint32_t){ctx_var}.cap_{_mangle_ident(field.name)}"
+        args = []
+        for b in bindings:
+            lo_off, hi_off, written = plan.arrays[b.name]
+            slot = f"{ctx_var}.cap_{_mangle_ident(b.name)}"
+            args.append(
+                f"{{(void *){slot}.data, (uint64_t){slot}.len, {lo_off}, {hi_off}, {int(written)}u}}"
+            )
+        kern = self._fresh_tmp("vk_kernel")
+        args_var = self._fresh_tmp("vk_args")
+        push_var = self._fresh_tmp("vk_push")
+        self._emit_line(
+            f"static ZcVkKernel {kern} = {{.words = (const uint32_t *){words}, .bytes = sizeof({words}), "
+            f".local = {local}u, .nargs = {len(bindings)}u, .push_words = {push_words}u}};"
+        )
+        self._emit_line(f"ZcVkArg {args_var}[] = {{{', '.join(args)}}};")
+        self._emit_line(f"uint32_t {push_var}[] = {{{', '.join(push)}}};")
+        self._emit_line(
+            f"zc_vk_for(&{kern}, {args_var}, {push_var}, {lo_tmp}, {hi_tmp}, {fn_name}, &{ctx_var});"
         )
 
     def _emit_gpu_par_reduce_expr(self, expr: ParReduceExpr, res_ty: Type) -> str:
@@ -21136,6 +22649,70 @@ class _C11Codegen:
             return val
         return (val + (align - 1)) & ~(align - 1)
 
+    def _layout_text(self, ty: Type) -> str:
+        """A column type spelled with its fields, so a changed struct is a changed table."""
+        if isinstance(ty, FixedArrayTy):
+            return f"[{self._layout_text(ty.elem)};{ty.size}]"
+        if isinstance(ty, StructTy) and ty.name in self.tc.structs:
+            fields_ = ",".join(f"{f.name}:{self._layout_text(f.ty)}" for f in self.tc.structs[ty.name].fields)
+            return f"{ty.name}({fields_})"
+        return ty.pretty()
+
+    def _reload_defs(self) -> List[str]:
+        """`zc_reload` / `zc_reloaded` of zc_reload.h: every table of the program, by name."""
+        names = sorted(self.tc.tables)
+        if not names:
+            raise ZcError.single(code="E2001", message="zc_reload.h keeps tables, and this program has none",
+                                 span=self.prog.span)
+        signature = "".join(
+            f"{t}[{self.tc.tables[t].capacity}]{{" + "".join(
+                f"{st.name}(" + ",".join(f"{c.name}:{self._layout_text(c.ty)}" for c in st.columns) + ")"
+                for st in self.tc.tables[t].states
+            ) + "}" for t in names
+        )
+        slots = []
+        for t in names:
+            tm = _mangle_ident(t)
+            slots.append(f"    {{ &zc_tbl_{tm}, zc_tbl_{tm}_snap_bufs[0], sizeof(zc_tbl_{tm}_snap_bufs[0]) }},")
+        views = [_mangle_ident(v) for v in sorted(self.tc.incremental_views)]
+        # The next program is searched for these bytes. They are reached through a volatile
+        # pointer: a compiler that knows them turns the comparison into immediates, and
+        # then the binary holds no such string.
+        out = ['#include "zc_reload_impl.h"', "",
+               f'static const char zc_reload_marker[] = "ZCRELOAD1:{signature}";',
+               "static const char *volatile zc_reload_marker_at = zc_reload_marker;",
+               "static const zc_reload_slot zc_reload_slots[] = {", *slots, "};",
+               "int32_t zc_reload(const char *path) {",
+               f"    return zc_reload_exec(path, zc_reload_marker_at, sizeof(zc_reload_marker), zc_reload_slots, {len(names)}u);",
+               "}",
+               "bool zc_reloaded(void) {",
+               f"    if (zc_reload_load(zc_reload_slots, {len(names)}u) == 0) {{ return false; }}",
+               "    /* Views hold no state of their own: tell them about every row again. */"]
+        for t in names:
+            tm = _mangle_ident(t)
+            for index, st in enumerate(self.tc.tables[t].states):
+                sm = _mangle_ident(st.name)
+                out += [f"    for (uint32_t di = 0u; di < zc_tbl_{tm}.states[{st.state_id}u].count; di++) {{",
+                        f"        uint32_t slot = zc_table_dense_handle(&zc_tbl_{tm}, {st.state_id}u, di).slot;",
+                        f"        zc_tbl_{tm}_notify_{sm}(&zc_tbl_{tm}, di, slot, 1);",
+                        *[f"        zc_view_{v}_sync();" for v in views],
+                        "    }"]
+        out += ["    return true;", "}", ""]
+        return out
+    def _zc20_arena_bytes(self, max_rows: int, num_states: int, unified: List[Tuple[str, Type, int, int]]) -> int:
+        """Exact mirror of `zc_table_required_bytes`, plus 256 B of headroom."""
+        dwords = (max_rows + 63) // 64
+        off = 0
+        off = self._zc20_align_up(off, 8) + max_rows * 16  # ZcSlotMeta (12B -> 16B conservative)
+        off = self._zc20_align_up(off, 4) + max_rows * 4   # free_stack
+        for _ in range(num_states):
+            off = self._zc20_align_up(off, 4) + max_rows * 4  # dense_to_slot
+            for _, _, esz, eal in unified:
+                off = self._zc20_align_up(off, max(64, eal)) + max_rows * esz  # ZC_TABLE_COL_ALIGN
+            for _ in unified:
+                off = self._zc20_align_up(off, 8) + dwords * 8
+        return self._zc20_align_up(off, 8) + 256
+
     def _init_zc20_table_layouts(self) -> None:
         for tname, tinfo in self.tc.tables.items():
             unified: List[Tuple[str, Type, int, int]] = []
@@ -21145,7 +22722,15 @@ class _C11Codegen:
                     k = (col.name, col.ty)
                     if k not in key_to_cid:
                         esz = max(1, c_size_estimate(col.ty, self.tc.enums, self.tc.structs))
+                        if esz > 64:  # ZC_TABLE_MAX_ELEM_BYTES in zc_table_state.h
+                            raise ZcError.single(
+                                code="E2001",
+                                message=f"column `{tname}.{col.name}` takes {esz} bytes; a table column holds at most 64",
+                                span=tinfo.ast_node.span,
+                            )
                         eal = max(1, c_align_of(col.ty, self.tc.enums, self.tc.structs))
+                        if (tname, st.name, col.name) in self._block_cols:
+                            esz = 0  # its values live in a ZcCol
                         key_to_cid[k] = len(unified)
                         unified.append((col.name, col.ty, esz, eal))
                     self._table_col_ids[(tname, st.name, col.name)] = key_to_cid[k]
@@ -21155,20 +22740,7 @@ class _C11Codegen:
 
             max_rows = tinfo.capacity
             num_states = len(tinfo.states)
-            dwords = (max_rows + 63) // 64
-            # Exact mirror of zc_table_required_bytes + 256B headroom
-            off = 0
-            off = self._zc20_align_up(off, 8) + max_rows * 16  # ZcSlotMeta (12B -> 16B conservative)
-            off = self._zc20_align_up(off, 4) + max_rows * 4   # free_stack
-            for _ in range(num_states):
-                off = self._zc20_align_up(off, 4) + max_rows * 4  # dense_to_slot
-                for _, _, esz, eal in unified:
-                    al = max(8, eal)
-                    off = self._zc20_align_up(off, al) + max_rows * esz
-                for _ in unified:
-                    off = self._zc20_align_up(off, 8) + dwords * 8
-            off = self._zc20_align_up(off, 8) + 256
-            self._table_arena_bytes[tname] = off
+            self._table_arena_bytes[tname] = self._zc20_arena_bytes(max_rows, num_states, unified)
 
             max_cells = max(64, max_rows * num_states * len(unified))
             self._table_patch_max_cells[tname] = max_cells
@@ -21180,69 +22752,155 @@ class _C11Codegen:
             poff = self._zc20_align_up(poff, 8) + 256
             self._table_patch_bytes[tname] = poff
 
-    def _emit_dbsp_row_expr_c(
+    def _emit_block_col_accessors(
+        self, defs: List[str], tm: str, cid: int, c_ty: str, blocks: List[Tuple[int, str]]
+    ) -> None:
+        """Same getter and setter names as a plain column, over one ZcCol per state."""
+        for _sid, sym in blocks:
+            defs.append(f"static ZcCol {sym};")
+        names = ("", "raw_") if self.uses_zc20_phases else ("",)
+        for raw in names:
+            defs.append(
+                f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_{raw}get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+            )
+            defs.append("    int64_t v = 0;")
+            defs.append("    (void)tbl;")
+            for sid, sym in blocks:
+                defs.append(f"    if (st == {sid}u) {{ (void)zc_col_get(&{sym}, di, &v); }}")
+            defs.append(f"    return ({c_ty})v;")
+            defs.append("}")
+            defs.append(
+                f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_{raw}set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
+            )
+            defs.append("    (void)tbl;")
+            for sid, sym in blocks:
+                defs.append(
+                    f"    if (st == {sid}u) {{ zc_rt_assert(zc_col_put(&{sym}, di, v) == ZC_COL_OK, \"column store\"); }}"
+                )
+            defs.append("}")
+
+    def _emit_view_row_fn(
         self,
-        expr: Expr,
+        defs: List[str],
+        name: str,
+        exprs: Sequence[Expr],
         tname: str,
         sname: str,
         alias: Optional[str],
-        tbl_c: str,
-        st_id: int,
-        di_c: str,
+        role: str,
     ) -> str:
-        """Render a DBSP `where`/`group_by`/`agg` expression reading columns from `(tbl_c, st_id, di_c)`."""
-        tinfo = self.tc.tables[tname]
-        sinfo = tinfo.state_map[sname]
+        """Define `name(row)` for a view's `where` (every expr), `key` or `value` (one),
+        lowered like any other code: a view computes what a loop over the rows would.
+        Returns the call, with `tbl` and `di` as the row."""
+        sinfo = self.tc.tables[tname].state_map[sname]
         tm = _mangle_ident(tname)
+        idents: Set[str] = set()
+        rows: Set[str] = set()
+        for expr in exprs:
+            for node in _walk_nodes(expr):
+                if isinstance(node, FieldExpr) and isinstance(node.target, IdentExpr):
+                    if node.target.name in (alias, tname):
+                        rows.add(node.target.name)
+                        continue
+                if isinstance(node, IdentExpr):
+                    idents.add(node.name)
+        saved = (
+            self._scopes, self._stmts, self._indent, self._cleanup_stack, self._c_names_in_fn,
+            self._guard_state, self._hoisted_arrays, self._hoisted_soa_fields,
+            self._loop_var_ranges, self._mutated_c_names_stack, self._loop_frames,
+            self._block_frames, self._last_line_directive, self._cur_fn,
+        )
+        self._scopes, self._stmts, self._indent, self._cleanup_stack = [{}], [], 1, [[]]
+        self._c_names_in_fn = set()
+        self._guard_state = _GuardState()
+        self._hoisted_arrays, self._hoisted_soa_fields, self._loop_var_ranges = {}, {}, {}
+        self._mutated_c_names_stack, self._loop_frames, self._block_frames = [], [], []
+        self._last_line_directive, self._cur_fn = None, None
+        try:
+            params = ["const ZcStateTable *tbl", "uint32_t di"]
+            args = ["tbl", "di"]
+            for col in sinfo.columns:
+                if col.name not in idents:
+                    continue
+                c_name = self._fresh_c_var(col.name)
+                params.append(f"{self._c_val_type(col.ty)} {c_name}")
+                cid = self._table_col_ids[(tname, sname, col.name)]
+                args.append(f"zc_tbl_{tm}_get_col_{cid}(tbl, {sinfo.state_id}u, di)")
+                self._bind_var(_VarBinding(zc_name=col.name, c_name=c_name, ty=col.ty, mult=Mult.MANY, storage=None))
+            for row in sorted(rows):
+                c_name = self._fresh_c_var(row)
+                self._emit_line(f"ZcRowView {c_name} = {{ (ZcStateTable *)(uintptr_t)tbl, {sinfo.state_id}u, di }};")
+                self._bind_var(
+                    _VarBinding(zc_name=row, c_name=c_name, ty=RowViewTy(tname, sname, False), mult=Mult.MANY, storage=None)
+                )
+            if role == "where":
+                ret = "bool"
+                for expr in exprs:
+                    cond = self._emit_expr(expr)
+                    self._emit_line(f"if (!({cond})) {{ return false; }}")
+                self._emit_line("return true;")
+            else:
+                ret = "int64_t"
+                value = self._emit_expr(exprs[0])
+                ty = self.tc.type_of(exprs[0])
+                if role == "value" and isinstance(ty, PrimTy) and ty.name in ("u64", "usize"):
+                    self._emit_line(
+                        f"zc_rt_assert((uint64_t)({value}) <= (uint64_t)INT64_MAX, \"view value does not fit i64\");"
+                    )
+                self._emit_line(f"return (int64_t)({value});")
+            defs.append(f"static inline ZC_MAYBE_UNUSED {ret} {name}({', '.join(params)}) {{")
+            defs.append("    (void)tbl; (void)di;")
+            defs.extend(self._stmts)
+            defs.append("}")
+        finally:
+            (
+                self._scopes, self._stmts, self._indent, self._cleanup_stack, self._c_names_in_fn,
+                self._guard_state, self._hoisted_arrays, self._hoisted_soa_fields,
+                self._loop_var_ranges, self._mutated_c_names_stack, self._loop_frames,
+                self._block_frames, self._last_line_directive, self._cur_fn,
+            ) = saved
+        return f"{name}({', '.join(args)})"
 
-        def _rec(e: Expr) -> str:
-            if isinstance(e, LitExpr):
-                if e.kind == "bool":
-                    return "true" if e.value else "false"
-                if e.kind == "int":
-                    return f"INT64_C({e.value})"
-                if e.kind == "float":
-                    return f"{e.value}"
-                return "0"
-            if isinstance(e, IdentExpr):
-                if e.name in sinfo.col_map:
-                    cid = self._table_col_ids[(tname, sname, e.name)]
-                    return f"zc_tbl_{tm}_get_col_{cid}({tbl_c}, {st_id}u, {di_c})"
-                if e.name in self.tc.consts and self.tc.consts[e.name].const_int is not None:
-                    return f"INT64_C({self.tc.consts[e.name].const_int})"
-                return "0"
-            if isinstance(e, FieldExpr):
-                if isinstance(e.target, IdentExpr) and (
-                    alias is not None and e.target.name == alias or e.target.name == tname
-                ):
-                    cid = self._table_col_ids[(tname, sname, e.field)]
-                    return f"zc_tbl_{tm}_get_col_{cid}({tbl_c}, {st_id}u, {di_c})"
-                return "0"
-            if isinstance(e, UnaryExpr):
-                sub = _rec(e.operand)
-                if e.op == "!":
-                    return f"(!({sub}))"
-                return f"({e.op}({sub}))"
-            if isinstance(e, BinExpr):
-                l = _rec(e.left)
-                r = _rec(e.right)
-                op_map = {"and": "&&", "or": "||"}
-                cop = op_map.get(e.op, e.op)
-                return f"(({l}) {cop} ({r}))"
-            if isinstance(e, ChainedCmpExpr):
-                parts: List[str] = []
-                vals = [_rec(opd) for opd in e.operands]
-                for i, op in enumerate(e.ops):
-                    parts.append(f"(({vals[i]}) {op} ({vals[i + 1]}))")
-                return "(" + " && ".join(parts) + ")"
-            if isinstance(e, CastExpr):
-                cty = self._c_val_type(self.tc.type_of(e))
-                return f"(({cty})({_rec(e.expr)}))"
-            if isinstance(e, TernaryExpr):
-                return f"(({_rec(e.cond)}) ? ({_rec(e.then_expr)}) : ({_rec(e.else_expr)}))"
-            return "0"
+    def _view_tables(self, tname: str) -> List[Any]:
+        """The views fed by rows of `tname`."""
+        return [
+            v for v in self.tc.incremental_views.values()
+            if tname in (v.source_table, v.join_table, v.via_table)
+        ]
 
-        return _rec(expr)
+    def _view_reads(self, view: Any, col: str) -> bool:
+        """False when writing column `col` cannot change what `view` holds."""
+        if view.query_kind == "fixpoint":
+            return True  # it reads columns it does not name
+        names: Set[str] = {c for c in (view.on_left_col, view.on_right_col) if c}
+        for node in _walk_nodes(view.ast_node):
+            if isinstance(node, IdentExpr):
+                names.add(node.name)
+            elif isinstance(node, FieldExpr):
+                names.add(node.field)
+        return col in names
+
+    def _view_due_lines(self, tname: str, views: Sequence[Any]) -> List[str]:
+        """Mark `views` to be rebuilt by their next `sync`, when `tbl` is `tname` itself."""
+        if not views:
+            return []
+        marks = " ".join(f"zc_view_{_mangle_ident(v.name)}_due = true;" for v in views)
+        return [f"    if (tbl == &zc_tbl_{_mangle_ident(tname)}) {{ {marks} }}"]
+
+    def _emit_view_rebuild(self, defs: List[str], vm: str, feeds: Sequence[Tuple[str, str]], also: str = "") -> None:
+        """`rebuild`: start the view over from the rows now in its tables. Needed when
+        they changed without telling it row by row."""
+        defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_rebuild(void) {{")
+        defs.append(f"    zc_view_{vm}_init();")
+        defs.append(f"    zc_view_{vm}_due = false;{also}")
+        for tname, sname in dict.fromkeys(feeds):
+            tm = _mangle_ident(tname)
+            st_id = self.tc.tables[tname].state_map[sname].state_id
+            defs.append(f"    for (uint32_t di = 0u; di < zc_tbl_{tm}.states[{st_id}u].count; ++di) {{")
+            defs.append(f"        uint32_t slot = zc_table_dense_handle(&zc_tbl_{tm}, {st_id}u, di).slot;")
+            defs.append(f"        zc_view_{vm}_on_{tm}_{_mangle_ident(sname)}(&zc_tbl_{tm}, di, slot, 1);")
+            defs.append("    }")
+        defs.append("}")
 
     def _emit_zc20_definitions(self) -> None:
         defs = self._zc20_defs
@@ -21253,17 +22911,29 @@ class _C11Codegen:
             defs.append("    uint32_t dense_idx;")
             defs.append("} ZcRowView;")
             defs.append("")
+            # A per-situation cache is taken by one thread at a time; without atomics it stays off.
+            defs.append("#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)")
+            defs.append("#define ZC_SIT_TRY(f) (__atomic_exchange_n(&(f), 1u, __ATOMIC_ACQUIRE) == 0u)")
+            defs.append("#define ZC_SIT_DONE(f) __atomic_store_n(&(f), 0u, __ATOMIC_RELEASE)")
+            defs.append("#else")
+            defs.append("#define ZC_SIT_TRY(f) ((void)(f), false)")
+            defs.append("#define ZC_SIT_DONE(f) ((void)(f))")
+            defs.append("#endif")
+            defs.append("")
 
         subs_map: Dict[Tuple[str, str], Tuple[str, ...]] = (
             self._dbsp_report.subscribers if self._dbsp_report is not None else {}
         )
+
+        for vname in self.tc.incremental_views:
+            defs.append(f"static ZC_MAYBE_UNUSED bool zc_view_{_mangle_ident(vname)}_due = false;")
 
         # Forward declarations of table notify helpers so views & tables can reference each other cleanly
         for tname, tinfo in self.tc.tables.items():
             tm = _mangle_ident(tname)
             defs.append(f"static ZcStateTable zc_tbl_{tm};")
             defs.append(
-                f"static _Alignas(8) uint8_t zc_tbl_{tm}_arena[{self._table_arena_bytes[tname]}u];"
+                f"static _Alignas(64) uint8_t zc_tbl_{tm}_arena[{self._table_arena_bytes[tname]}u];"
             )
             defs.append(f"static ZC_MAYBE_UNUSED ZcTableSnapshot zc_tbl_{tm}_snaps[8];")
             defs.append(
@@ -21277,7 +22947,7 @@ class _C11Codegen:
             defs.append(f"static ZC_MAYBE_UNUSED uint32_t zc_tbl_{tm}_patch_next = 0u;")
             defs.append(f"static ZC_MAYBE_UNUSED ZcStateTable zc_tbl_{tm}_forks[4];")
             defs.append(
-                f"static ZC_MAYBE_UNUSED _Alignas(8) uint8_t zc_tbl_{tm}_fork_bufs[4][{self._table_arena_bytes[tname]}u];"
+                f"static ZC_MAYBE_UNUSED _Alignas(64) uint8_t zc_tbl_{tm}_fork_bufs[4][{self._table_arena_bytes[tname]}u];"
             )
             defs.append(f"static ZC_MAYBE_UNUSED uint32_t zc_tbl_{tm}_fork_next = 0u;")
             defs.append(f"static bool zc_tbl_{tm}_ready = false;")
@@ -21287,23 +22957,86 @@ class _C11Codegen:
             unified = self._table_unified_cols[tname]
             for cid, (_cname, cty, _esz, _eal) in enumerate(unified):
                 c_ty = self._c_val_type(cty)
+                blocks = [
+                    (st.state_id, self._block_cols[(tname, st.name, col.name)])
+                    for st in tinfo.states
+                    for col in st.columns
+                    if self._table_col_ids[(tname, st.name, col.name)] == cid
+                    and (tname, st.name, col.name) in self._block_cols
+                ]
+                if blocks:
+                    self._emit_block_col_accessors(defs, tm, cid, c_ty, blocks)
+                    continue
                 defs.append(
                     f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
                 )
                 defs.append(f"    {c_ty} v;")
                 defs.append("    memset(&v, 0, sizeof(v));")
                 defs.append(
-                    f"    (void)zc_table_get_dense_col(tbl, st, {cid}u, di, &v);"
+                    f"    (void)zc_table_get_dense_sized(tbl, st, {cid}u, di, &v, sizeof(v));"
                 )
                 defs.append("    return v;")
                 defs.append("}")
                 defs.append(
+                    f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_load_col_{cid}(const uint8_t *col, uint32_t di) {{"
+                )
+                defs.append(f"    {c_ty} v;")
+                defs.append("    memcpy(&v, col + (size_t)di * sizeof(v), sizeof(v));")
+                defs.append("    return v;")
+                defs.append("}")
+                if self.uses_zc20_phases:
+                    # For the copy of a loop that runs with no situations: no test per access.
+                    # Phases turn the column bounds off, so there is none to keep here.
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_raw_get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                    )
+                    defs.append(f"    {c_ty} v;")
+                    defs.append("    memset(&v, 0, sizeof(v));")
+                    defs.append(f"    (void)zc_table_get_raw_sized(tbl, st, {cid}u, di, &v, sizeof(v));")
+                    defs.append("    return v;")
+                    defs.append("}")
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_raw_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
+                    )
+                    defs.append(f"    (void)zc_table_set_raw_sized(tbl, st, {cid}u, di, &v, sizeof(v));")
+                    defs.append("}")
+                tracked = (tname, cid) in self._column_ubs
+                if tracked:
+                    # One bound for every instance and state of the table: rows
+                    # only move, restore or patch values that came through here.
+                    defs.append(f"static {c_ty} zc_tbl_{tm}_ub_{cid};")
+                defs.append(
+                    f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_store_col_{cid}(uint8_t *col, uint32_t di, {c_ty} v) {{"
+                )
+                if tracked:
+                    defs.append(f"    if (v > zc_tbl_{tm}_ub_{cid}) {{ zc_tbl_{tm}_ub_{cid} = v; }}")
+                defs.append("    memcpy(col + (size_t)di * sizeof(v), &v, sizeof(v));")
+                defs.append("}")
+                defs.append(
                     f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
                 )
+                if tracked:
+                    defs.append(f"    if (v > zc_tbl_{tm}_ub_{cid}) {{ zc_tbl_{tm}_ub_{cid} = v; }}")
                 defs.append(
-                    f"    (void)zc_table_set_dense_col(tbl, st, {cid}u, di, &v);"
+                    f"    (void)zc_table_set_dense_sized(tbl, st, {cid}u, di, &v, sizeof(v));"
                 )
                 defs.append("}")
+                if isinstance(cty, (FixedArrayTy, StructTy)):
+                    # Element or field access in a column, without copying the value.
+                    # The caller may write through it: mark first, or a diff misses it.
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED {c_ty} *zc_tbl_{tm}_ref_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                    )
+                    defs.append(f"    zc_table_mark_dirty(tbl, st, {cid}u, di);")
+                    defs.extend(self._view_due_lines(tname, [v for v in self._view_tables(tname) if self._view_reads(v, _cname)]))
+                    defs.append(f"    return ({c_ty} *)(void *)(zc_table_col_bytes_ptr(tbl, st, {cid}u) + (size_t)di * sizeof({c_ty}));")
+                    defs.append("}")
+                    # The same, to read only: nothing is marked as changed.
+                    defs.append(
+                        f"static inline ZC_MAYBE_UNUSED const {c_ty} *zc_tbl_{tm}_at_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                    )
+                    defs.append(f"    return (const {c_ty} *)(const void *)(zc_table_col_bytes_cptr(tbl, st, {cid}u) + (size_t)di * sizeof({c_ty}));")
+                    defs.append("}")
             defs.append("")
 
             # Table init helper
@@ -21311,7 +23044,8 @@ class _C11Codegen:
             defs.append(f"    ZcColDesc cols[{len(unified)}u];")
             for cid, (_cname, cty, _esz, _eal) in enumerate(unified):
                 c_ty = self._c_val_type(cty)
-                defs.append(f"    cols[{cid}u].elem_size = (uint32_t)sizeof({c_ty});")
+                size = "0u" if _esz == 0 else f"(uint32_t)sizeof({c_ty})"
+                defs.append(f"    cols[{cid}u].elem_size = {size};")
                 defs.append(f"    cols[{cid}u].elem_align = (uint32_t)_Alignof({c_ty});")
             defs.append(
                 f"    zc_rt_assert(zc_table_init(dst, {tinfo.capacity}u, {len(tinfo.states)}u, {len(unified)}u, cols, buf, buf_sz) == ZC_TABLE_OK, \"table init\");"
@@ -21320,6 +23054,15 @@ class _C11Codegen:
             defs.append(f"static ZC_MAYBE_UNUSED void zc_tbl_{tm}_init(void) {{")
             defs.append(f"    if (zc_tbl_{tm}_ready) {{ return; }}")
             defs.append(f"    zc_tbl_{tm}_init_instance(&zc_tbl_{tm}, zc_tbl_{tm}_arena, sizeof(zc_tbl_{tm}_arena));")
+            for (bt, bs, bc), sym in self._block_cols.items():
+                if bt != tname:
+                    continue
+                defs.append(f"    zc_rt_assert(zc_col_open(&{sym}, UINT64_C({tinfo.capacity})) == ZC_COL_OK, \"column reserve\");")
+                limits = {"int32_t": "INT32_MIN, INT32_MAX", "uint32_t": "0, UINT32_MAX"}.get(
+                    self._c_val_type(tinfo.state_map[bs].col_map[bc].ty)
+                )
+                if limits:
+                    defs.append(f"    zc_col_limit(&{sym}, {limits});")
             defs.append(f"    zc_tbl_{tm}_ready = true;")
             defs.append("}")
 
@@ -21333,6 +23076,7 @@ class _C11Codegen:
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED void zc_tbl_{tm}_restore(ZcStateTable *tbl, const ZcTableSnapshot *snap) {{")
             defs.append("    zc_rt_assert(zc_table_restore(tbl, snap) == ZC_TABLE_OK, \"table restore\");")
+            defs.extend(self._view_due_lines(tname, self._view_tables(tname)))
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED ZcTablePatch *zc_tbl_{tm}_diff(const ZcStateTable *tbl, const ZcTableSnapshot *base) {{")
             defs.append(f"    uint32_t idx = zc_tbl_{tm}_patch_next++ & 7u;")
@@ -21345,7 +23089,10 @@ class _C11Codegen:
             defs.append(f"    return &zc_tbl_{tm}_patches[idx];")
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED void zc_tbl_{tm}_apply_patch(ZcStateTable *tbl, const ZcTablePatch *patch) {{")
-            defs.append("    zc_rt_assert(zc_table_apply_patch(tbl, patch) == ZC_TABLE_OK, \"apply patch\");")
+            defs.append("    int rc = zc_table_apply_patch(tbl, patch);")
+            defs.append("    zc_rt_assert(rc != ZC_TABLE_ERR_WRONG_BASE, \"apply_patch: these are not the rows the patch was diffed from; restore its base first\");")
+            defs.append("    zc_rt_assert(rc == ZC_TABLE_OK, \"apply patch\");")
+            defs.extend(self._view_due_lines(tname, self._view_tables(tname)))
             defs.append("}")
             defs.append(f"static ZC_MAYBE_UNUSED ZcStateTable *zc_tbl_{tm}_fork(const ZcStateTable *src) {{")
             defs.append(f"    uint32_t idx = zc_tbl_{tm}_fork_next++ & 3u;")
@@ -21359,6 +23106,8 @@ class _C11Codegen:
 
         # Emit DBSP incremental views
         if self._dbsp_report is not None:
+            if self._dbsp_report.views:
+                defs.extend(_DBSP_COMPACT_C)
             for vp in self._dbsp_report.views:
                 self._emit_dbsp_view_c(vp, defs)
 
@@ -21402,10 +23151,14 @@ class _C11Codegen:
         defs.append("}")
         defs.append("")
 
-        # Emit all `phase` C11 functions
-        for item in self.prog.items:
-            if isinstance(item, PhaseDef) and item.name in self.tc.phases:
-                self._emit_phase_def_c(item)
+    @staticmethod
+    def _dbsp_room(defs: List[str], pending: str, cap: int, key_bytes: int, what: str) -> None:
+        """Make room for one delta. A full buffer is folded to the net change since
+        the last `sync`, which two rows' worth of room per row always holds."""
+        defs.append(
+            f"    if ({pending}_len == {cap}u) {{ {pending}_len = zc_view_compact({pending}, {cap}u, sizeof({pending}[0]), {key_bytes}u); }}"
+        )
+        defs.append(f"    zc_rt_assert({pending}_len < {cap}u, \"{what}\");")
 
     def _emit_dbsp_view_c(self, vp: Any, defs: List[str]) -> None:
         vm = _mangle_ident(vp.view_name)
@@ -21415,6 +23168,8 @@ class _C11Codegen:
         src_s = src_t.state_map[vinfo.source_state]
         cap = max(64, _next_pow2(src_t.capacity * 2))
         pend_cap = max(256, src_t.capacity * 8)
+        if vp.algebraic_class == "linear" and vdef.group_by_expr is None:
+            cap = 64  # one group, whatever the table holds
 
         if vp.algebraic_class == "linear":
             defs.append(f"/* DBSP Linear View `{vp.view_name}`: {vp.formula} */")
@@ -21430,35 +23185,73 @@ class _C11Codegen:
             defs.append("}")
             tm = _mangle_ident(vinfo.source_table)
             sm = _mangle_ident(vinfo.source_state)
+            # One total over one table: past a few changed rows, reading them all
+            # again is cheaper than one delta each, so `sync` does that instead.
+            rescan = vdef.group_by_expr is None and not self._table_rewinds(vinfo.source_table)
+            if rescan:
+                defs.append(f"static bool zc_view_{vm}_stale = false;")
+            row = (vinfo.source_table, vinfo.source_state, vinfo.source_alias)
+            cond_c = gk_c = val_c = ""
+            if vdef.where_expr is not None:
+                cond_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_where", view_where_terms(vdef.where_expr), *row, "where")
+            gk_c = "INT64_C(0)"
+            if vdef.group_by_expr is not None:
+                gk_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_key", [vdef.group_by_expr], *row, "key")
+            val_c = "INT64_C(1)"
+            if vinfo.agg_op == "sum" and vdef.agg_expr is not None:
+                val_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_value", [vdef.agg_expr], *row, "value")
             defs.append(
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm}_{sm}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
             defs.append("    (void)slot;")
-            if vdef.where_expr is not None:
-                cond_c = self._emit_dbsp_row_expr_c(
-                    vdef.where_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            if rescan:
+                defs.append(f"    if (zc_view_{vm}_stale) {{ return; }}")
+                defs.append(
+                    f"    if (ZC_RT_UNLIKELY(zc_view_{vm}_pending_len >= 64u + tbl->states[{src_s.state_id}u].count / 16u) && tbl == &zc_tbl_{tm}) {{"
                 )
-                defs.append(f"    if (!({cond_c})) {{ return; }}")
-            if vdef.group_by_expr is not None:
-                gk_c = self._emit_dbsp_row_expr_c(
-                    vdef.group_by_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-                )
-            else:
-                gk_c = "INT64_C(0)"
-            if vinfo.agg_op == "sum" and vdef.agg_expr is not None:
-                val_c = self._emit_dbsp_row_expr_c(
-                    vdef.agg_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-                )
-            else:
-                val_c = "INT64_C(1)"
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pending_len < {pend_cap}u, \"dbsp pending overflow\");")
+                defs.append(f"        zc_view_{vm}_stale = true;")
+                defs.append("        return;")
+                defs.append("    }")
+            if cond_c:
+                defs.append(f"    if (!{cond_c}) {{ return; }}")
+            self._dbsp_room(defs, f"zc_view_{vm}_pending", pend_cap, 16, "dbsp pending overflow")
             defs.append(f"    ZcDbspGroupDelta *d = &zc_view_{vm}_pending[zc_view_{vm}_pending_len++];")
             defs.append(f"    d->group_key = (uint64_t)(int64_t)({gk_c});")
             defs.append(f"    d->value = (int64_t)({val_c});")
             defs.append("    d->weight = weight;")
             defs.append("    d->pad = 0u;")
             defs.append("}")
+            self._emit_view_rebuild(
+                defs, vm, [(vinfo.source_table, vinfo.source_state)], f" zc_view_{vm}_stale = false;" if rescan else ""
+            )
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
+            if rescan:
+                defs.append(f"    if (zc_view_{vm}_stale) {{")
+                defs.append(f"        const ZcStateTable *tbl = &zc_tbl_{tm};")
+                defs.append("        int64_t sum = 0;")
+                defs.append("        int64_t rows = 0;")
+                # Straight from the columns: the checked getter costs several times more.
+                body = []
+                if cond_c:
+                    body.append(f"            if (!{cond_c}) {{ continue; }}")
+                body.append(f"            zc_rt_assert(zc_dbsp_add_i64_checked(sum, (int64_t)({val_c}), &sum), \"dbsp sum overflow\");")
+                for cid in range(len(self._table_unified_cols[vinfo.source_table])):
+                    call = f"zc_tbl_{tm}_get_col_{cid}(tbl, {src_s.state_id}u, di)"
+                    if any(call in line for line in body):
+                        defs.append(f"        const uint8_t *c{cid} = zc_table_col_bytes_cptr(tbl, {src_s.state_id}u, {cid}u);")
+                        body = [line.replace(call, f"zc_tbl_{tm}_load_col_{cid}(c{cid}, di)") for line in body]
+                defs.append(f"        for (uint32_t di = 0u; di < tbl->states[{src_s.state_id}u].count; ++di) {{")
+                defs.extend(body)
+                defs.append("            ++rows;")
+                defs.append("        }")
+                defs.append(f"        zc_dbsp_group_sum_set_only(&zc_view_{vm}_gs, UINT64_C(0), sum, rows);")
+                defs.append(f"        zc_view_{vm}_last_delta = (uint32_t)rows;")
+                defs.append(f"        zc_view_{vm}_pending_len = 0u;")
+                defs.append(f"        zc_view_{vm}_stale = false;")
+                defs.append("        return;")
+                defs.append("    }")
             defs.append(f"    uint32_t n = zc_view_{vm}_pending_len;")
             defs.append(f"    zc_rt_assert(zc_dbsp_group_sum_step(&zc_view_{vm}_gs, zc_view_{vm}_pending, n) == ZC_DBSP_OK, \"dbsp gs step\");")
             defs.append(f"    zc_view_{vm}_last_delta = n;")
@@ -21498,26 +23291,28 @@ class _C11Codegen:
             defs.append("}")
             tm = _mangle_ident(vinfo.source_table)
             sm = _mangle_ident(vinfo.source_state)
+            row = (vinfo.source_table, vinfo.source_state, vinfo.source_alias)
+            cond_c = ""
+            if vdef.where_expr is not None:
+                cond_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_where", view_where_terms(vdef.where_expr), *row, "where")
+            assert vdef.agg_expr is not None
+            val_c = self._emit_view_row_fn(defs, f"zc_view_{vm}_value", [vdef.agg_expr], *row, "value")
             defs.append(
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm}_{sm}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
-            if vdef.where_expr is not None:
-                cond_c = self._emit_dbsp_row_expr_c(
-                    vdef.where_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-                )
-                defs.append(f"    if (!({cond_c})) {{ return; }}")
-            assert vdef.agg_expr is not None
-            val_c = self._emit_dbsp_row_expr_c(
-                vdef.agg_expr, vinfo.source_table, vinfo.source_state, vinfo.source_alias, "tbl", src_s.state_id, "di"
-            )
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pending_len < {pend_cap}u, \"dbsp pending overflow\");")
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            if cond_c:
+                defs.append(f"    if (!{cond_c}) {{ return; }}")
+            self._dbsp_room(defs, f"zc_view_{vm}_pending", pend_cap, 16, "dbsp pending overflow")
             defs.append(f"    ZcDbspGroupDelta *d = &zc_view_{vm}_pending[zc_view_{vm}_pending_len++];")
             defs.append("    d->group_key = (uint64_t)slot;")
             defs.append(f"    d->value = (int64_t)({val_c});")
             defs.append("    d->weight = weight;")
             defs.append("    d->pad = 0u;")
             defs.append("}")
+            self._emit_view_rebuild(defs, vm, [(vinfo.source_table, vinfo.source_state)])
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
             defs.append(f"    uint32_t n = zc_view_{vm}_pending_len;")
             defs.append("    for (uint32_t i = 0u; i < n; ++i) {")
             defs.append(f"        ZcDbspGroupDelta *d = &zc_view_{vm}_pending[i];")
@@ -21602,36 +23397,59 @@ class _C11Codegen:
             cid_b = self._table_col_ids[(vinfo.join_table, vinfo.join_state, vinfo.on_right_col)]
             same_src = (vinfo.source_table == vinfo.join_table and vinfo.source_state == vinfo.join_state)
 
+            # Each term of `where` reads one side: it filters that side's rows.
+            alias_a = vinfo.source_alias or vinfo.source_table
+            alias_b = vinfo.join_alias or vinfo.join_table
+            terms_a: List[Expr] = []
+            terms_b: List[Expr] = []
+            for term in view_where_terms(vdef.where_expr) if vdef.where_expr is not None else []:
+                reads_b = any(isinstance(n, IdentExpr) and n.name == alias_b for n in _walk_nodes(term))
+                (terms_b if reads_b else terms_a).append(term)
+            keep_a = keep_b = "true"
+            if terms_a:
+                keep_a = self._emit_view_row_fn(defs, f"zc_view_{vm}_where_a", terms_a, vinfo.source_table, vinfo.source_state, alias_a, "where")
+            if terms_b:
+                keep_b = self._emit_view_row_fn(defs, f"zc_view_{vm}_where_b", terms_b, vinfo.join_table, vinfo.join_state, alias_b, "where")
+
             defs.append(
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_a}_{sm_a}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            defs.append(f"    if ({keep_a}) {{")
             defs.append(
                 f"    int64_t jk_a = (int64_t)zc_tbl_{tm_a}_get_col_{cid_a}(tbl, {src_s.state_id}u, di);"
             )
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_a_len < {pend_a_cap}u, \"join pend_a overflow\");")
+            self._dbsp_room(defs, f"zc_view_{vm}_pend_a", pend_a_cap, 16, "join pend_a overflow")
             defs.append(f"    ZcDbspJoinTuple *ta = &zc_view_{vm}_pend_a[zc_view_{vm}_pend_a_len++];")
             defs.append("    ta->join_key = (uint64_t)jk_a; ta->row_id = (uint64_t)slot; ta->weight = weight;")
+            defs.append("    }")
             if same_src:
+                defs.append(f"    if ({keep_b}) {{")
                 defs.append(
                     f"    int64_t jk_b = (int64_t)zc_tbl_{tm_b}_get_col_{cid_b}(tbl, {js.state_id}u, di);"
                 )
-                defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_b_len < {pend_b_cap}u, \"join pend_b overflow\");")
+                self._dbsp_room(defs, f"zc_view_{vm}_pend_b", pend_b_cap, 16, "join pend_b overflow")
                 defs.append(f"    ZcDbspJoinTuple *tb = &zc_view_{vm}_pend_b[zc_view_{vm}_pend_b_len++];")
                 defs.append("    tb->join_key = (uint64_t)jk_b; tb->row_id = (uint64_t)slot; tb->weight = weight;")
+                defs.append("    }")
             defs.append("}")
             if not same_src:
                 defs.append(
                     f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_b}_{sm_b}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
                 )
+                defs.append(f"    if (zc_view_{vm}_due || !{keep_b}) {{ return; }}")
                 defs.append(
                     f"    int64_t jk_b = (int64_t)zc_tbl_{tm_b}_get_col_{cid_b}(tbl, {js.state_id}u, di);"
                 )
-                defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_b_len < {pend_b_cap}u, \"join pend_b overflow\");")
+                self._dbsp_room(defs, f"zc_view_{vm}_pend_b", pend_b_cap, 16, "join pend_b overflow")
                 defs.append(f"    ZcDbspJoinTuple *tb = &zc_view_{vm}_pend_b[zc_view_{vm}_pend_b_len++];")
                 defs.append("    tb->join_key = (uint64_t)jk_b; tb->row_id = (uint64_t)slot; tb->weight = weight;")
                 defs.append("}")
 
+            feeds = [(vinfo.source_table, vinfo.source_state), (vinfo.join_table, vinfo.join_state)]
+            self._emit_view_rebuild(defs, vm, feeds)
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
             defs.append(f"    uint32_t na = zc_view_{vm}_pend_a_len;")
             defs.append(f"    uint32_t nb = zc_view_{vm}_pend_b_len;")
             defs.append(
@@ -21712,8 +23530,11 @@ class _C11Codegen:
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_s}_{sm_s}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
             defs.append("    (void)slot;")
-            defs.append(f"    uint32_t nd = (uint32_t)zc_tbl_{tm_s}_get_col_{seed_cid}(tbl, {src_s.state_id}u, di);")
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_roots_len < {p_r_cap}u, \"reach roots overflow\");")
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            defs.append(f"    int64_t nd_wide = (int64_t)zc_tbl_{tm_s}_get_col_{seed_cid}(tbl, {src_s.state_id}u, di);")
+            defs.append(f"    zc_rt_assert(nd_wide >= 0 && nd_wide < INT64_C({num_nodes}), \"reach node id out of range\");")
+            defs.append("    uint32_t nd = (uint32_t)nd_wide;")
+            self._dbsp_room(defs, f"zc_view_{vm}_pend_roots", p_r_cap, 4, "reach roots overflow")
             defs.append(f"    zc_view_{vm}_pend_roots[zc_view_{vm}_pend_roots_len].node = nd;")
             defs.append(f"    zc_view_{vm}_pend_roots[zc_view_{vm}_pend_roots_len].weight = weight;")
             defs.append(f"    zc_view_{vm}_pend_roots_len++;")
@@ -21727,16 +23548,23 @@ class _C11Codegen:
                 f"static ZC_MAYBE_UNUSED void zc_view_{vm}_on_{tm_e}_{sm_e}(const ZcStateTable *tbl, uint32_t di, uint32_t slot, int32_t weight) {{"
             )
             defs.append("    (void)slot;")
-            defs.append(f"    uint32_t u = (uint32_t)zc_tbl_{tm_e}_get_col_{e0_cid}(tbl, {vs.state_id}u, di);")
-            defs.append(f"    uint32_t v = (uint32_t)zc_tbl_{tm_e}_get_col_{e1_cid}(tbl, {vs.state_id}u, di);")
-            defs.append(f"    zc_rt_assert(zc_view_{vm}_pend_edges_len < {p_e_cap}u, \"reach edges overflow\");")
+            defs.append(f"    if (zc_view_{vm}_due) {{ return; }}")
+            defs.append(f"    int64_t u_wide = (int64_t)zc_tbl_{tm_e}_get_col_{e0_cid}(tbl, {vs.state_id}u, di);")
+            defs.append(f"    int64_t v_wide = (int64_t)zc_tbl_{tm_e}_get_col_{e1_cid}(tbl, {vs.state_id}u, di);")
+            defs.append(f"    zc_rt_assert(u_wide >= 0 && u_wide < INT64_C({num_nodes}) && v_wide >= 0 && v_wide < INT64_C({num_nodes}), \"reach node id out of range\");")
+            defs.append("    uint32_t u = (uint32_t)u_wide;")
+            defs.append("    uint32_t v = (uint32_t)v_wide;")
+            self._dbsp_room(defs, f"zc_view_{vm}_pend_edges", p_e_cap, 8, "reach edges overflow")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].src = u;")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].dst = v;")
             defs.append(f"    zc_view_{vm}_pend_edges[zc_view_{vm}_pend_edges_len].weight = weight;")
             defs.append(f"    zc_view_{vm}_pend_edges_len++;")
             defs.append("}")
 
+            feeds = [(vinfo.source_table, vinfo.source_state), (vinfo.via_table, vinfo.via_state)]
+            self._emit_view_rebuild(defs, vm, feeds)
             defs.append(f"static ZC_MAYBE_UNUSED void zc_view_{vm}_sync(void) {{")
+            defs.append(f"    if (zc_view_{vm}_due) {{ zc_view_{vm}_rebuild(); }}")
             defs.append(f"    zc_zset_clear(&zc_view_{vm}_delta_z);")
             defs.append(f"    for (uint32_t i = 0u; i < zc_view_{vm}_pend_roots_len; ++i) {{")
             defs.append(f"        uint32_t nd = zc_view_{vm}_pend_roots[i].node;")
@@ -21754,8 +23582,8 @@ class _C11Codegen:
             defs.append(f"        uint32_t u = zc_view_{vm}_pend_edges[i].src;")
             defs.append(f"        uint32_t v = zc_view_{vm}_pend_edges[i].dst;")
             defs.append(f"        int32_t w = zc_view_{vm}_pend_edges[i].weight;")
-            defs.append(f"        if (w > 0) {{ zc_rt_assert(zc_dbsp_reach_add_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z) == ZC_DBSP_OK, \"reach edge+\"); }}")
-            defs.append(f"        else if (w < 0) {{ (void)zc_dbsp_reach_remove_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z); }}")
+            defs.append(f"        for (; w > 0; --w) {{ zc_rt_assert(zc_dbsp_reach_add_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z) == ZC_DBSP_OK, \"reach edge+\"); }}")
+            defs.append(f"        for (; w < 0; ++w) {{ (void)zc_dbsp_reach_remove_edge(&zc_view_{vm}_rs, u, v, &zc_view_{vm}_delta_z); }}")
             defs.append("    }")
             defs.append(f"    zc_view_{vm}_last_delta = zc_zset_nnz(&zc_view_{vm}_delta_z);")
             defs.append(f"    zc_view_{vm}_pend_roots_len = 0u;")
@@ -21776,65 +23604,622 @@ class _C11Codegen:
             defs.append("}")
             defs.append("")
 
-    def _emit_phase_def_c(self, pdef: PhaseDef) -> None:
-        pm = _mangle_ident(pdef.name)
-        c_fn_name = f"zc_phase_{pm}"
-        self._zc20_phase_protos.append(f"static ZC_MAYBE_UNUSED void {c_fn_name}(void);")
+    # Call kinds that run no code able to reach a table behind the caller.
+    _PLAIN_CALLS = frozenset({
+        "builtin", "ctor", "struct_ctor", "flags_ctor", "flags_method", "option_some", "result_ok",
+        "result_err", "row_method", "view_method", "wire_encode", "wire_size", "wire_validate",
+    })
 
-        saved_state = (
-            self._cur_fn, self._cur_ret_type, self._scopes, self._stmts, self._indent,
-            self._cleanup_stack, self._loop_frames, self._block_frames, self._c_names_in_fn,
-            self._hoisted_arrays, self._hoisted_soa_fields, self._loop_var_ranges,
-            self._guard_state, self._mutated_c_names_stack, self._last_line_directive,
+    def _leaves_columns(self, node: object, table: str, seen: Set[str]) -> bool:
+        """After running `node`, are the cells of `table` still where a loop left them?
+
+        No if it can run a phase (rows may then be held by situation), move or
+        replace rows, or take a snapshot (dirty marks are cleared). Unknown calls say no.
+        """
+        if isinstance(node, (list, tuple)):
+            return all(self._leaves_columns(n, table, seen) for n in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return True
+        if isinstance(node, (RawBlockExpr, ClosureExpr, ParForStmt, ParReduceExpr, ParallelExpr)):
+            return False
+        named: Optional[str] = None  # a function this node runs, or hands to something that may
+        if isinstance(node, CallExpr):
+            ct = self.tc.call_targets.get(id(node))
+            if ct is None:
+                if not (isinstance(node.callee, IdentExpr) and self._purity.is_pure(node.callee.name)):
+                    return False
+            elif ct.kind == "fn":
+                named = ct.name
+                if named not in self.tc.fns:
+                    return False
+            elif ct.kind == "extern":
+                if self._exported_fns:
+                    return False  # C may call back into the program
+            elif ct.kind == "table_method":
+                op = ct.name.split(":")[0]
+                if ct.enum_name == table and op not in ("count", "get", "is_valid", "spawn"):
+                    return False
+            elif ct.kind == "method":
+                if not ct.name.startswith("swizzle"):
+                    return False
+            elif ct.kind not in self._PLAIN_CALLS:
+                return False
+        elif isinstance(node, IdentExpr) and node.name in self.tc.fns:
+            named = node.name
+        if named is not None and named not in seen:
+            if named.startswith(PHASE_FN_PREFIX):
+                return False
+            seen.add(named)
+            if not self._leaves_columns(self.tc.fns[named].ast_node.body, table, seen):
+                return False
+        return all(
+            self._leaves_columns(getattr(node, f.name), table, seen) for f in fields(node) if f.name != "span"
         )
-        self._cur_fn = None
-        self._cur_ret_type = UNIT_TY
-        self._scopes = [{}]
-        self._stmts = []
-        self._indent = 1
-        self._cleanup_stack = [[]]
-        self._loop_frames = []
-        self._block_frames = []
-        self._c_names_in_fn = set()
-        self._hoisted_arrays = {}
-        self._hoisted_soa_fields = {}
-        self._loop_var_ranges = {}
-        self._guard_state = _GuardState()
-        self._mutated_c_names_stack = []
-        self._last_line_directive = None
 
-        for st in pdef.body.stmts:
-            self._emit_stmt(st)
-        if pdef.body.tail_expr is not None:
-            tv = self._emit_expr(pdef.body.tail_expr)
-            if tv != "0u":
-                self._emit_line(f"(void)({tv});")
-        body_code = "\n".join(self._stmts)
+    def _may_remove_rows(self, node: object, seen: Set[str]) -> bool:
+        """Can running `node` take a row out of a table state? Unknown calls say yes."""
+        if isinstance(node, (list, tuple)):
+            return any(self._may_remove_rows(n, seen) for n in node)
+        if not is_dataclass(node) or isinstance(node, SourceSpan):
+            return False
+        if isinstance(node, CallExpr):
+            ct = self.tc.call_targets.get(id(node))
+            if ct is None or ct.kind in ("run_phases", "run_until_idle"):
+                return True
+            if ct.kind == "table_method":
+                if ct.name.startswith("delete") or ct.name in ("move_state", "restore", "apply_patch"):
+                    return True
+            elif ct.kind == "fn":
+                if ct.name not in self.tc.fns:
+                    return True
+                if ct.name not in seen:
+                    seen.add(ct.name)
+                    if self._may_remove_rows(self.tc.fns[ct.name].ast_node.body, seen):
+                        return True
+        return any(self._may_remove_rows(getattr(node, f.name), seen) for f in fields(node) if f.name != "span")
 
-        (
-            self._cur_fn, self._cur_ret_type, self._scopes, self._stmts, self._indent,
-            self._cleanup_stack, self._loop_frames, self._block_frames, self._c_names_in_fn,
-            self._hoisted_arrays, self._hoisted_soa_fields, self._loop_var_ranges,
-            self._guard_state, self._mutated_c_names_stack, self._last_line_directive,
-        ) = saved_state
+    def _sandbox_mask(self) -> Optional[int]:
+        """`#[sandbox]` on main: the `ZC_SANDBOX_*` bits its `#[caps]` grants."""
+        for item in self.prog.items:
+            if isinstance(item, FnDef) and item.name == "main":
+                attrs = {a.name: a for a in item.attrs}
+                if "sandbox" not in attrs:
+                    return None
+                granted = {arg.value for arg in attrs["caps"].args}
+                return sum(bit for cap, bit in (("net", 1), ("fs", 2), ("ffi", 4)) if cap in granted)
+        return None
 
-        self._zc20_phase_defs.append(
-            f"static ZC_MAYBE_UNUSED void {c_fn_name}(void) {{\n{body_code}\n}}"
+    def _table_rewinds(self, tname: str) -> bool:
+        """Can rows of `tname` change without the views being told row by row, or
+        can a second instance of it tell them about rows of its own?"""
+        return any(
+            ct.kind == "table_method" and ct.enum_name == tname and ct.name in ("fork", "restore", "apply_patch")
+            for ct in self.tc.call_targets.values()
         )
 
-    def _emit_for_each_stmt(self, stmt: ForEachStmt) -> None:
+    def _views_may_read(self, tname: str, sname: str, col: str) -> bool:
+        """False when no incremental view can change if `col` of `tname.sname` is written."""
+        names: Set[str] = set()
+
+        def walk(node: object) -> None:
+            if isinstance(node, (list, tuple)):
+                for n in node:
+                    walk(n)
+            elif is_dataclass(node) and not isinstance(node, SourceSpan):
+                if isinstance(node, IdentExpr):
+                    names.add(node.name)
+                elif isinstance(node, FieldExpr):
+                    names.add(node.field)
+                for f in fields(node):
+                    walk(getattr(node, f.name))
+
+        for v in self.tc.incremental_views.values():
+            if v.query_kind not in ("from", "join"):
+                return True  # a fixpoint reads columns it does not name
+            if (v.source_table, v.source_state) == (tname, sname) or (v.join_table, v.join_state) == (tname, sname):
+                walk(v.ast_node)
+                names.update(c for c in (v.on_left_col, v.on_right_col, v.group_key_col) if c)
+        return col in names
+
+    @staticmethod
+    def _emit_clock_c() -> List[str]:
+        """`zc_clock_ns`, shared by the wave timings and `--phase-times`."""
+        return [
+            "#ifndef ZC_CLOCK_NS_DEFINED",
+            "#define ZC_CLOCK_NS_DEFINED 1",
+            "#ifdef _WIN32",
+            "#  include <windows.h>",
+            "static uint64_t zc_clock_ns(void) {",
+            "    LARGE_INTEGER freq, now;",
+            "    (void)QueryPerformanceFrequency(&freq);",
+            "    (void)QueryPerformanceCounter(&now);",
+            "    uint64_t f = (uint64_t)freq.QuadPart, c = (uint64_t)now.QuadPart;",
+            "    return (c / f) * UINT64_C(1000000000) + (c % f) * UINT64_C(1000000000) / f;",
+            "}",
+            "#else",
+            "#  include <time.h>",
+            "static uint64_t zc_clock_ns(void) {",
+            "    struct timespec ts;",
+            "    (void)timespec_get(&ts, TIME_UTC);",
+            "    return (uint64_t)ts.tv_sec * UINT64_C(1000000000) + (uint64_t)ts.tv_nsec;",
+            "}",
+            "#endif",
+            "#endif",
+        ]
+
+    @classmethod
+    def _emit_wave_clock_c(cls) -> List[str]:
+        return cls._emit_clock_c() + [
+            "#ifndef ZC_PHASE_PAR_MIN_NS",
+            "#ifdef _WIN32",
+            "/* Threads are created for each wave there, so more must be saved (not measured). */",
+            f"#define ZC_PHASE_PAR_MIN_NS UINT64_C({PHASE_WAVE_MIN_GAIN_NS * 10})",
+            "#else",
+            f"#define ZC_PHASE_PAR_MIN_NS UINT64_C({PHASE_WAVE_MIN_GAIN_NS})",
+            "#endif",
+            "#endif",
+            "/* What several cores could save: all phases but the longest one. */",
+            "static ZC_RT_UNUSED int zc_wave_pays(const uint64_t *ns, unsigned n) {",
+            "    uint64_t sum = 0u, longest = 0u;",
+            "    for (unsigned i = 0u; i < n; ++i) {",
+            "        sum += ns[i];",
+            "        if (ns[i] > longest) { longest = ns[i]; }",
+            "    }",
+            "    return sum - longest >= ZC_PHASE_PAR_MIN_NS;",
+            "}",
+        ]
+
+    def _emit_phase_timer_c(self) -> List[str]:
+        """Counters behind `--phase-times`, written out when the program exits."""
+        names = self._zc20_timed_phases
+        n = len(names)
+        labels = ", ".join(f'"{name}"' for name in names)
+        return [
+            "#include <stdatomic.h>",
+            "#include <stdio.h>",
+            "#include <stdlib.h>",
+            *self._emit_clock_c(),
+            f"static const char *const zc_pt_name[{n}] = {{ {labels} }};",
+            f"static _Atomic uint64_t zc_pt_ns[{n}];",
+            f"static _Atomic uint64_t zc_pt_calls[{n}];",
+            "static atomic_flag zc_pt_registered = ATOMIC_FLAG_INIT;",
+            "static void zc_pt_dump(void) {",
+            '    const char *path = getenv("ZC_PHASE_TIMES");',
+            '    FILE *f = path != NULL ? fopen(path, "w") : stderr;',
+            "    if (f == NULL) { f = stderr; }",
+            '    fputs("{\\"phases\\": {", f);',
+            "    const char *sep = \"\";",
+            f"    for (unsigned i = 0u; i < {n}u; ++i) {{",
+            "        uint64_t calls = atomic_load(&zc_pt_calls[i]);",
+            "        if (calls == 0u) { continue; }",
+            '        fprintf(f, "%s\\"%s\\": {\\"calls\\": %llu, \\"ns\\": %llu}", sep, zc_pt_name[i],',
+            "                (unsigned long long)calls, (unsigned long long)atomic_load(&zc_pt_ns[i]));",
+            '        sep = ", ";',
+            "    }",
+            '    fputs("}}\\n", f);',
+            "    if (f != stderr) { (void)fclose(f); }",
+            "}",
+            "static void zc_pt_add(unsigned slot, uint64_t ns) {",
+            "    if (!atomic_flag_test_and_set(&zc_pt_registered)) { (void)atexit(zc_pt_dump); }",
+            "    atomic_fetch_add(&zc_pt_ns[slot], ns);",
+            "    atomic_fetch_add(&zc_pt_calls[slot], 1u);",
+            "}",
+        ]
+
+    def _emit_table_loop(self, stmt: ForEachStmt) -> None:
+        """Emit a table loop: drop stale facts, then use its columns directly if it can.
+
+        A loop with a covered `arr[row.col]` is emitted twice, behind one test of
+        the column's upper bound. The second copy keeps the per-row check, so a
+        bad value still traps on the row that holds it.
+
+        A loop that depends only on its row (`zclang/situations.py`) also gets a
+        copy that goes through situations. The plain loop stays as it was, so a
+        program with nothing to share runs the same code as `--no-situations`.
+        """
+        muts, _ = self._collect_mutated_in_block(stmt.body)
+        for nm in sorted(muts):
+            vb = self._lookup_var(nm)
+            if vb is not None:
+                self._record_var_mutation(vb.c_name)
+        entry = self._guard_state.copy()
+        fe = self.tc.for_each_info[id(stmt)]
+        tm = _mangle_ident(fe.table_name)
+        plan = plan_columns(
+            stmt,
+            self.tc,
+            self._column_bounds_ok and self._cert_sink is None,
+            lambda n: self._lookup_var(n) is None and self._purity.is_pure(n),
+            lambda call: self._leaves_columns(call, fe.table_name, set()),
+        )
+        if plan is not None and self._may_remove_rows(stmt.body, set()):
+            plan = None
+        tinfo = self.tc.tables[fe.table_name]
+        sinfo = tinfo.state_map[fe.state_name]
+        # Block columns have no pointer to hand out: the column plan leaves them alone.
+        in_blocks = [c for c in sinfo.col_map if (fe.table_name, fe.state_name, c) in self._block_cols]
+        if plan is not None and in_blocks:
+            plan = dc_replace(
+                plan,
+                direct=tuple(c for c in plan.direct if c not in in_blocks),
+                stores=tuple(c for c in plan.stores if c not in in_blocks),
+                every_row=tuple(c for c in plan.every_row if c not in in_blocks),
+            )
+            if not (plan.direct or plan.stores or plan.limits):
+                plan = None
+        share, cache, lazy = self._plan_situations(stmt, fe, tinfo, sinfo)
+        # Those two loops walk row handles, not dense indices: they stay as they are.
+        if fe.upto_view is not None or self._may_remove_rows(stmt.body, set()):
+            cache = lazy = False
+        # A loop reading columns directly would force the situations back into the
+        # rows. While there are some, it reads them through the getters instead.
+        follow = (
+            not (cache or lazy)
+            and plan is not None
+            and self._may_be_left_lazy(fe, tinfo)
+        )
+        # Columns this loop writes in place. A view is told of each write, and a loop
+        # up to a key visits a few rows only: both keep the setters.
+        stores: Tuple[str, ...] = ()
+        if plan is not None and fe.upto_view is None:
+            stores = tuple(
+                c for c in plan.stores if not self._views_may_read(fe.table_name, fe.state_name, c)
+            )
+
+        def _loop(bounded: Set[int]) -> None:
+            outer_direct = dict(self._direct_cols)
+            outer_stores = dict(self._direct_stores)
+            outer_bounded = set(self._col_bounded_idx)
+            if plan is not None:
+                sid = self.tc.tables[fe.table_name].state_map[fe.state_name].state_id
+                tbl_tmp = self._fresh_tmp("coltbl")
+                const = "" if stores else "const "
+                self._emit_line(f"{const}ZcStateTable *{tbl_tmp} = {self._emit_expr(stmt.iterable)};")
+                for col in stores:
+                    cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                    ptr = self._fresh_tmp("out")
+                    self._emit_line(f"uint8_t *{ptr} = zc_table_col_bytes_ptr({tbl_tmp}, {sid}u, {cid}u);")
+                    self._emit_line(f"(void){ptr};")
+                    # Marked here, once for all rows, unless a diff would then have to
+                    # look at rows that a condition left alone.
+                    each = self._takes_diffs and col not in plan.every_row
+                    if not each:
+                        self._emit_line(
+                            f"zc_table_mark_dirty_range({tbl_tmp}, {sid}u, {cid}u, {tbl_tmp}->states[{sid}u].count);"
+                        )
+                    self._direct_stores[(stmt.var, col)] = (ptr, each)
+                for col in plan.direct:
+                    # One pointer per column: the C compiler then sees that a
+                    # read and a write of it are the same cells.
+                    if (stmt.var, col) in self._direct_stores and col in stores:
+                        self._direct_cols[(stmt.var, col)] = self._direct_stores[(stmt.var, col)][0]
+                        continue
+                    cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                    ptr = self._fresh_tmp("col")
+                    self._emit_line(
+                        f"const uint8_t *{ptr} = zc_table_col_bytes_cptr({tbl_tmp}, {sid}u, {cid}u);"
+                    )
+                    self._emit_line(f"(void){ptr};")
+                    self._direct_cols[(stmt.var, col)] = ptr
+            self._col_bounded_idx |= bounded
+            sums = self._testable_sums(stmt, fe, plan, stores) if plan is not None else []
+            if sums:
+                self._emit_by_packets(stmt, fe, tbl_tmp, sums, start, entry)
+            else:
+                self._emit_for_each_stmt(stmt, start=start)
+            self._direct_cols = outer_direct
+            self._direct_stores = outer_stores
+            self._col_bounded_idx = outer_bounded
+            self._guard_state = entry.copy()
+
+        def _plain() -> None:
+            if plan is None:
+                _loop(set())
+                return
+            self._emit_line("{")
+            self._indent += 1
+            if not plan.limits:
+                _loop(set())
+            else:
+                tests = []
+                for col, limit in sorted(plan.limits.items()):
+                    cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+                    self._column_ubs.add((fe.table_name, cid))
+                    tests.append(f"(uint64_t)zc_tbl_{tm}_ub_{cid} < UINT64_C({limit})")
+                self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+                self._indent += 1
+                _loop(plan.bounded_index_ids)
+                self._indent -= 1
+                self._emit_line("} else {")
+                self._indent += 1
+                _loop(set())
+                self._indent -= 1
+                self._emit_line("}")
+            self._indent -= 1
+            self._emit_line("}")
+
+        def _plain_raw() -> None:
+            # Only a pure body qualifies for `plain`, so nothing in it can create situations.
+            added = self.uses_zc20_phases and fe.table_name not in self._raw_tables
+            if added:
+                self._raw_tables.add(fe.table_name)
+            _plain()
+            if added:
+                self._raw_tables.discard(fe.table_name)
+
+        start: Optional[str] = None
+        if follow:
+            self._emit_line(f"if (zc_table_has_situations({self._emit_expr(stmt.iterable)})) {{")
+            self._indent += 1
+            self._emit_for_each_stmt(stmt)
+            self._guard_state = entry.copy()
+            self._indent -= 1
+            self._emit_line("} else {")
+            self._indent += 1
+            _plain_raw()
+            self._indent -= 1
+            self._emit_line("}")
+            return
+        if not (cache or lazy):
+            _plain()
+            return
+
+        self._emit_line("{")
+        self._indent += 1
+        start = self._fresh_tmp("from")
+        self._emit_line(f"uint32_t {start} = 0u;")
+        situations = "NULL"
+        if lazy:
+            situations = self._emit_lazy_enter(share, fe, tinfo, sinfo, self._emit_expr(stmt.iterable))
+        sit = self._emit_situation_cache(share, tinfo) if cache else None
+        # Situations or a cache that is awake: go through the getters.
+        if sit is None:
+            self._emit_line(f"if ({situations} != NULL) {{")
+        else:
+            awake = f"{situations} == NULL && " if lazy else ""
+            self._emit_line(
+                f"bool {sit['on']} = {awake}{sit['tag']}_sleep == 0u && ZC_SIT_TRY({sit['busy']});"
+            )
+            if cache:
+                self._emit_line(f"if ({awake}!{sit['on']} && {sit['tag']}_sleep != 0u) {{ --{sit['tag']}_sleep; }}")
+            either = f"{situations} != NULL || " if lazy else ""
+            self._emit_line(f"if ({either}{sit['on']}) {{")
+        self._indent += 1
+        self._emit_for_each_stmt(stmt, situations=situations if lazy else None, sit=sit, stop=start)
+        self._guard_state = entry.copy()
+        self._indent -= 1
+        self._emit_line("}")
+        # The loop as written, for the rows the above did not do.
+        if lazy:
+            self._emit_line(f"if ({situations} == NULL) {{")
+            self._indent += 1
+            _plain_raw()
+        else:
+            _plain()
+        if lazy:
+            self._indent -= 1
+            self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+
+    # A packet of rows stays in the first cache level while it is tested and run.
+    _PACKET_ROWS = 4096
+
+    def _testable_sums(self, stmt: ForEachStmt, fe: Any, plan: Any, stores: Tuple[str, ...]) -> List[Tuple[Any, Any]]:
+        """The checked column sums of this loop that one pass over a packet can clear.
+
+        An overflow check on each row keeps the C compiler from working on several
+        rows at once; the same test made first on the whole packet does not.
+
+        Only `i32`: plain x86-64 has no 64-bit compare on several values, and on
+        an `i64` column the first pass cost more than the checks it removed.
+        """
+        if not self._columns_one_thread or self._cert_sink is not None or self._emit_gpu:
+            return []
+        columns = self.tc.tables[fe.table_name].state_map[fe.state_name].col_map
+        found = []
+        for term in sums_to_test(stmt, lambda n: self._lookup_var(n) is None and self._purity.is_pure(n)):
+            if term.col not in stores or (stmt.var, term.col) not in self._direct_cols:
+                continue
+            ty = columns[term.col].ty
+            if not isinstance(ty, PrimTy) or ty.name != "i32":
+                continue
+            if self._is_proved_no_signed_overflow(term.op, term.stmt.target, term.stmt.value, ty):
+                continue
+            if term.kind == "lit":
+                top = _INT_TYPE_BOUNDS["i32"][1]
+                if not -top <= term.operand <= top:
+                    continue
+            elif term.kind == "col":
+                if (stmt.var, term.operand) not in self._direct_cols or columns[term.operand].ty != ty:
+                    continue
+            else:
+                # A binding the loop cannot change: one that never changes, or a
+                # loop that assigns to no name at all (a name might be a reference).
+                vb = self._lookup_var(term.operand)
+                if vb is None or vb.ty != ty or (vb.is_mut and term.names_assigned):
+                    continue
+            found.append((term, ty))
+        return found
+
+    def _emit_by_packets(
+        self,
+        stmt: ForEachStmt,
+        fe: Any,
+        tbl_tmp: str,
+        sums: List[Tuple[Any, Any]],
+        start: Optional[str],
+        entry: Any,
+    ) -> None:
+        """Run a table loop packet by packet, without the checks a first pass cleared.
+
+        A packet where some row would overflow runs the checked copy, which traps
+        on the row and the statement it always did.
+        """
+        tm = _mangle_ident(fe.table_name)
+        sid = self.tc.tables[fe.table_name].state_map[fe.state_name].state_id
+        total, first, last, bad, at = (self._fresh_tmp(n) for n in ("rows", "first", "last", "over", "at"))
+        self._emit_line(f"uint32_t {total} = {tbl_tmp}->states[{sid}u].count;")
+        self._emit_line(
+            f"for (uint32_t {first} = {start or '0u'}, {last}; {first} < {total}; {first} = {last}) {{"
+        )
+        self._indent += 1
+        self._emit_line(
+            f"{last} = {total} - {first} < {self._PACKET_ROWS}u ? {total} : {first} + {self._PACKET_ROWS}u;"
+        )
+        self._emit_line(f"uint32_t {bad} = 0u;")
+        self._emit_line(f"for (uint32_t {at} = {first}; {at} < {last}; ++{at}) {{")
+        self._indent += 1
+
+        def load(col: str) -> str:
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, col)]
+            return f"zc_tbl_{tm}_load_col_{cid}({self._direct_cols[(stmt.var, col)]}, {at})"
+
+        for term, _ty in sums:
+            if term.kind == "lit":
+                step = term.operand if term.op == "+" else -term.operand
+                limit = f"INT32_{'MAX' if step >= 0 else 'MIN'}"
+                cmp_op = ">" if step >= 0 else "<"
+                back = "-" if step >= 0 else "+"
+                self._emit_line(
+                    f"{bad} |= (uint32_t)({load(term.col)} {cmp_op} {limit} {back} INT32_C({abs(step)}));"
+                )
+                continue
+            other = load(term.operand) if term.kind == "col" else self._emit_expr(term.stmt.value)
+            a, b, r = (self._fresh_tmp(n) for n in ("a", "b", "r"))
+            self._emit_line(f"uint32_t {a} = (uint32_t){load(term.col)};")
+            self._emit_line(f"uint32_t {b} = (uint32_t)(int32_t){other};")
+            self._emit_line(f"uint32_t {r} = {a} {term.op} {b};")
+            # Signed overflow: the sum's sign differs from what the operands allow.
+            signs = f"({a} ^ {r}) & ({b} ^ {r})" if term.op == "+" else f"({a} ^ {b}) & ({a} ^ {r})"
+            self._emit_line(f"{bad} |= ({signs}) >> 31;")
+        self._indent -= 1
+        self._emit_line("}")
+        self._emit_line(f"if (ZC_RT_LIKELY({bad} == 0u)) {{")
+        self._indent += 1
+        outer = set(self._tested_sums)
+        self._tested_sums |= {id(term.stmt) for term, _ty in sums}
+        self._emit_for_each_stmt(stmt, start=first, end=last)
+        self._tested_sums = outer
+        self._guard_state = entry.copy()
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._emit_for_each_stmt(stmt, start=first, end=last)
+        self._indent -= 1
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _emit_for_each_stmt(
+        self,
+        stmt: ForEachStmt,
+        start: Optional[str] = None,
+        situations: Optional[str] = None,
+        sit: Optional[Dict[str, Any]] = None,
+        stop: Optional[str] = None,
+        end: Optional[str] = None,
+    ) -> None:
+        """One copy of a table loop, from dense index `start` to `end`.
+
+        With `situations` or `sit`, it runs over the situations or through the
+        cache, and leaves in `stop` the first row it did not do.
+        """
         fe = self.tc.for_each_info[id(stmt)]
         tinfo = self.tc.tables[fe.table_name]
         sinfo = tinfo.state_map[fe.state_name]
-        tbl_expr = self._emit_expr(stmt.iterable)
+        limit_expr = None
+        if fe.upto_view is not None:
+            assert isinstance(stmt.iterable, CallExpr)
+            limit_expr = self._emit_expr(stmt.iterable.args[0])
+            tbl_expr = f"(&zc_tbl_{_mangle_ident(fe.table_name)})"
+        else:
+            tbl_expr = self._emit_expr(stmt.iterable)
         tbl_tmp = self._fresh_tmp("tbl")
         cnt_tmp = self._fresh_tmp("cnt")
         di_tmp = self._fresh_tmp("di")
         row_c = self._fresh_c_var(stmt.var)
+        if situations is not None:
+            tbl_expr = f"{situations} != NULL ? {situations}->shadow : {tbl_expr}"
         self._emit_line(f"ZcStateTable *{tbl_tmp} = {tbl_expr};")
-        self._emit_line(f"uint32_t {cnt_tmp} = {tbl_tmp}->states[{sinfo.state_id}u].count;")
-        self._emit_line(f"for (uint32_t {di_tmp} = 0u; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
-        self._indent += 1
+        self._emit_line(f"uint32_t {cnt_tmp} = {end or f'{tbl_tmp}->states[{sinfo.state_id}u].count'};")
+        removes = self._may_remove_rows(stmt.body, set())
+        walked = removes or limit_expr is not None  # the loop goes over row handles
+        used = self._block_cols_used(stmt, fe)
+        by_block = (
+            bool(used)
+            and len(used) <= MAX_LOOP_COLS
+            and not walked
+            and start is None and stop is None and situations is None and sit is None
+            and loop_runs_by_block(stmt)
+        )
+        held: List[Tuple[str, str, str, str, bool]] = []  # column, ZcCol, buffer, rows, written
+        if by_block:
+            first = self._fresh_tmp("zb")
+            many = self._fresh_tmp("zn")
+            short = block_shortcut(
+                stmt, used, self.tc.type_of, lambda n: self._lookup_var(n) is not None
+            )
+            # First row past the last block whose base moved: the chunks before it are done.
+            done = self._fresh_tmp("done") if short is not None and short.shifts else ""
+            if done:
+                self._emit_line(f"uint64_t {done} = 0u;")
+            self._emit_line(f"for (uint32_t {first} = 0u; {first} < {cnt_tmp}; {first} += ZC_COL_CHUNK) {{")
+            self._indent += 1
+            self._emit_line(
+                f"uint32_t {many} = {cnt_tmp} - {first} < ZC_COL_CHUNK ? {cnt_tmp} - {first} : ZC_COL_CHUNK;"
+            )
+            if short is not None:
+                self._emit_block_shortcut(short, fe.table_name, fe.state_name, first, many, done)
+            for col, written in used.items():
+                sym = self._block_cols[(fe.table_name, fe.state_name, col)]
+                buf, rows = self._fresh_tmp("zbuf"), self._fresh_tmp("zv")
+                self._emit_line(f"int64_t {buf}[ZC_COL_CHUNK];")
+                self._emit_line(f"int64_t *const {rows} = zc_col_rows(&{sym}, {first}, {many}, {buf});")
+                held.append((col, sym, buf, rows, written))
+            self._emit_line(
+                f"for (uint32_t {di_tmp} = {first}; {di_tmp} < {first} + {many}; ++{di_tmp}) {{"
+            )
+            self._indent += 1
+        elif not walked:
+            if stop is not None:
+                self._emit_line(f"uint32_t {di_tmp} = 0u;")
+                self._emit_line(f"for (; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
+            else:
+                self._emit_line(f"for (uint32_t {di_tmp} = {start or '0u'}; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{")
+            self._indent += 1
+        else:
+            # Removing a row moves the last one into its place, so walk the handles
+            # taken at loop entry: each row still in this state is visited once.
+            rows_tmp = self._fresh_tmp("rows")
+            i_tmp = self._fresh_tmp("i")
+            self._emit_line(f"ZcRowHandle {rows_tmp}[{tinfo.capacity}u];")
+            # Only silences GCC's maybe-uninitialized: slots below the count are filled.
+            self._emit_line(f"{rows_tmp}[0] = zc_row_handle_null();")
+            if limit_expr is None:
+                self._emit_line(
+                    f"for (uint32_t {di_tmp} = 0u; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{ "
+                    f"{rows_tmp}[{di_tmp}] = zc_table_dense_handle({tbl_tmp}, {sinfo.state_id}u, {di_tmp}); }}"
+                )
+            else:
+                # The view's heap is keyed by row slot: only the part at or below the limit is read.
+                slots_tmp = self._fresh_tmp("due")
+                self._emit_line(f"uint32_t {slots_tmp}[{tinfo.capacity}u];")
+                self._emit_line(
+                    f"{cnt_tmp} = zc_dbsp_minmax_keys_upto(&zc_view_{_mangle_ident(fe.upto_view)}_mm, "
+                    f"{limit_expr}, {slots_tmp}, {tinfo.capacity}u);"
+                )
+                self._emit_line(
+                    f"for (uint32_t {di_tmp} = 0u; {di_tmp} < {cnt_tmp}; ++{di_tmp}) {{ "
+                    f"{rows_tmp}[{di_tmp}] = (ZcRowHandle){{ {slots_tmp}[{di_tmp}], {tbl_tmp}->slots[{slots_tmp}[{di_tmp}]].gen }}; }}"
+                )
+            self._emit_line(f"for (uint32_t {i_tmp} = 0u; {i_tmp} < {cnt_tmp}; ++{i_tmp}) {{")
+            self._indent += 1
+            self._emit_line(
+                f"if (!zc_table_is_valid({tbl_tmp}, {rows_tmp}[{i_tmp}]) || "
+                f"zc_table_get_state({tbl_tmp}, {rows_tmp}[{i_tmp}]) != {sinfo.state_id}) {{ continue; }}"
+            )
+            self._emit_line(f"uint32_t {di_tmp} = zc_table_get_dense_idx({tbl_tmp}, {rows_tmp}[{i_tmp}]);")
         self._emit_line(f"ZcRowView {row_c} = {{ {tbl_tmp}, {sinfo.state_id}u, {di_tmp} }};")
         self._emit_line(f"(void){row_c};")
         self._push_scope()
@@ -21848,15 +24233,524 @@ class _C11Codegen:
                 is_mut=True,
             )
         )
+        saved_writes = self._situation_writes
+        outer_held = dict(self._block_rows)
+        for col, _sym, _buf, rows, _written in held:
+            slot = f"{rows}[{di_tmp} - {first}]"
+            col_c = self._c_val_type(sinfo.col_map[col].ty)
+            self._block_rows[(stmt.var, col)] = (slot if col_c == "int64_t" else f"(({col_c}){slot})", slot)
+        if sit is not None:
+            self._emit_situation_lookup(sit, fe, sinfo, row_c, di_tmp, stop)
         for sub_st in stmt.body.stmts:
             self._emit_stmt(sub_st)
         if stmt.body.tail_expr is not None:
             tv = self._emit_expr(stmt.body.tail_expr)
             if tv != "0u":
                 self._emit_line(f"(void)({tv});")
+        if sit is not None:
+            self._emit_situation_store(sit, fe, row_c)
+        self._situation_writes = saved_writes
+        self._block_rows = outer_held
         self._pop_scope(emit_cleanup=True)
         self._indent -= 1
         self._emit_line("}")
+        if by_block:
+            for _col, sym, buf, rows, written in held:
+                if written:
+                    self._emit_block_save(sym, first, many, buf, rows)
+            self._indent -= 1
+            self._emit_line("}")
+        if stop is not None:
+            self._emit_line(f"{stop} = {di_tmp};")
+        if sit is not None:
+            self._emit_line(f"if ({sit['on']}) {{ ZC_SIT_DONE({sit['busy']}); }}")
+
+    def _emit_block_save(self, sym: str, first: str, many: str, buf: str, rows: str) -> None:
+        """Write back rows from `zc_col_rows`; those of the block itself already are."""
+        self._emit_line(
+            f"if ({rows} == {buf}) {{ "
+            f"zc_rt_assert(zc_col_save(&{sym}, {first}, {many}, {buf}) == ZC_COL_OK, \"column store\"); }}"
+        )
+
+    def _emit_block_shortcut(
+        self, short: "Shortcut", table: str, state: str, first: str, many: str, done: str
+    ) -> None:
+        """Settle the chunk from `first` by its block's window when `short` allows it.
+
+        Each way out is a `continue`; falling through runs the loop as written.
+        """
+
+        def _col(name: str) -> str:
+            return f"&{self._block_cols[(table, state, name)]}"
+
+        def _value(e: Expr) -> str:
+            return f"(int64_t)({self._emit_expr(e)})"
+
+        self._emit_line("{")
+        self._indent += 1
+        rng = how = ""
+        cond = short.condition
+        if cond is not None:
+            rng, how = self._fresh_tmp("zr"), self._fresh_tmp("how")
+            op = {"==": "EQ", "!=": "NE", "<": "LT", "<=": "LE", ">": "GT", ">=": "GE"}[cond.op]
+            self._emit_line(f"const ZcColRange {rng} = zc_col_range(ZC_COL_{op}, {_value(cond.value)});")
+            self._emit_line(f"const int {how} = zc_col_match_range({_col(cond.column)}, {first}, {rng});")
+            self._emit_line(f"if ({how} == 0) {{ continue; }}")
+        if short.shifts:
+            self._emit_block_shifts(short, _col, _value, first, done)
+        elif cond is None:
+            self._emit_block_sums(short.sums, _col, _value, first, many, None)
+        elif not any(f.column for a in short.sums for f in a.factors):
+            # only constants are added: counting the rows picked is enough
+            self._emit_block_sums(short.sums, _col, _value, first, many, (cond.column, rng))
+        else:
+            self._emit_line(f"if ({how} == 1) {{")
+            self._indent += 1
+            self._emit_block_sums(short.sums, _col, _value, first, many, None)
+            self._indent -= 1
+            # wide values are faster walked: the loop as written, below
+            picked = sorted({cond.column} | {f.column for a in short.sums for f in a.factors if f.column})
+            narrow = " && ".join(f"zc_col_narrow({_col(name)}, {first})" for name in picked)
+            self._emit_line(f"}} else if ({narrow}) {{")
+            self._indent += 1
+            self._emit_block_sums(short.sums, _col, _value, first, many, (cond.column, rng))
+            self._indent -= 1
+            self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _emit_block_shifts(
+        self,
+        short: "Shortcut",
+        col: Callable[[str], str],
+        value: Callable[[Expr], str],
+        first: str,
+        done: str,
+    ) -> None:
+        """`e.x += k`: a whole block at its first chunk, every column or none.
+
+        `first` still goes chunk by chunk over a block already done: moving it
+        here makes GCC emit a slower loop for the blocks that are not.
+        """
+        self._emit_line(f"if ({first} < {done}) {{ continue; }}")
+        checked: List[Tuple[str, str]] = []
+        wrapping: List[Tuple[str, str]] = []
+        tests = [f"({first} & (ZC_COL_BLOCK - 1u)) == 0u"]
+        for sh in short.shifts:
+            step = self._fresh_tmp("step")
+            self._emit_line(f"int64_t {step} = {value(sh.value)};")
+            if sh.minus:
+                # -INT64_MIN does not exist: a checked `-=` then walks the rows.
+                # Wrapping, it is its own opposite.
+                if not sh.wrap:
+                    tests.append(f"{step} != INT64_MIN")
+                self._emit_line(f"{step} = (int64_t)(0u - (uint64_t){step});")
+            (wrapping if sh.wrap else checked).append((col(sh.column), step))
+        self._emit_line(f"if ({' && '.join(tests)}) {{")
+        self._indent += 1
+        # A checked step that may overflow leaves every column as it was for the
+        # loop that traps on the right row.
+        hows: List[str] = []
+        for sym, step in checked:
+            how = self._fresh_tmp("how")
+            self._emit_line(f"const int {how} = zc_col_try_add({sym}, {first}, {step});")
+            self._emit_line(f"if ({how}) {{")
+            self._indent += 1
+            hows.append(how)
+        for (sym, step), how in zip(checked, hows):
+            self._emit_line(f"zc_col_add_commit({sym}, {first}, {step}, {how});")
+        for sym, step in wrapping:
+            self._emit_line(f"zc_rt_assert(zc_col_wrap_add({sym}, {first}, {step}), \"column store\");")
+        self._emit_line(f"{done} = (uint64_t){first} + ZC_COL_BLOCK;")
+        self._emit_line("continue;")
+        for (sym, step), how in reversed(list(zip(checked, hows))):
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"zc_col_add_undo({sym}, {first}, {step}, {how});")
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _emit_block_sums(
+        self,
+        sums: Tuple["Accumulate", ...],
+        col: Callable[[str], str],
+        value: Callable[[Expr], str],
+        first: str,
+        many: str,
+        keep: Optional[Tuple[str, str]],
+    ) -> None:
+        """Add a chunk to each accumulator behind one overflow test for all its rows.
+
+        `keep` is the (column, range) that picks the rows when only some take part.
+        """
+        # A wrapping sum never traps; a checked product in it still can.
+        checked = [not a.wrap_add or (len(a.factors) == 2 and not a.wrap_mul) for a in sums]
+        whole: Dict[str, Tuple[str, str]] = {}  # column -> (sum of its rows, its bits)
+        counted = ""
+
+        def _one(name: str) -> Tuple[str, str]:
+            if name not in whole:
+                total, mag = self._fresh_tmp("all"), self._fresh_tmp("mag")
+                bounded = any(t for a, t in zip(sums, checked) if any(f.column == name for f in a.factors))
+                if keep is not None:
+                    hits = self._fresh_tmp("hits")
+                    self._emit_line(f"uint64_t {hits}, {mag};")
+                    self._emit_line(
+                        f"const uint64_t {total} = zc_col_sum_where({col(keep[0])}, {keep[1]}, {col(name)}, "
+                        f"{first}, {many}, &{hits}, &{mag});"
+                    )
+                    self._emit_line(f"(void){mag};")
+                elif bounded:
+                    self._emit_line(f"uint64_t {mag};")
+                    self._emit_line(
+                        f"const uint64_t {total} = zc_col_sum_bits({col(name)}, {first}, {many}, &{mag});"
+                    )
+                else:
+                    self._emit_line(f"const uint64_t {total} = zc_col_sum_chunk({col(name)}, {first}, {many});")
+                whole[name] = (total, mag)
+            return whole[name]
+
+        totals: List[str] = []
+        mags: List[List[str]] = []
+        for a, test in zip(sums, checked):
+            total = self._fresh_tmp("sum")
+            totals.append(total)
+            parts: List[str] = []
+            own: List[str] = []
+            for f in a.factors:
+                if f.column:
+                    continue
+                k = self._fresh_tmp("k")
+                self._emit_line(f"const uint64_t {k} = (uint64_t){value(f.expr)};")
+                parts.append(k)
+                if test:
+                    mag = self._fresh_tmp("mag")
+                    self._emit_line(f"const uint64_t {mag} = {k} ^ ({k} + {k});")
+                    own.append(mag)
+            column = next((f.column for f in a.factors if f.column), None)
+            if column is not None:
+                part, mag = _one(column)
+                parts.append(part)
+                own.append(mag)
+            elif keep is None:
+                parts.append(f"(uint64_t){many}")
+            else:
+                if not counted:
+                    counted = self._fresh_tmp("hits")
+                    self._emit_line(
+                        f"const uint64_t {counted} = "
+                        f"zc_col_count_range({col(keep[0])}, {first}, {many}, {keep[1]});"
+                    )
+                parts.append(counted)
+            self._emit_line(f"const uint64_t {total} = {' * '.join(parts)};")
+            mags.append(own)
+
+        tests: List[str] = []
+        applies: List[str] = []
+        for a, total, own, test in zip(sums, totals, mags, checked):
+            acc_vb = self._lookup_var(a.acc)
+            assert acc_vb is not None
+            acc = acc_vb.c_name
+            if test:
+                second = own[1] if len(own) > 1 else "UINT64_C(0)"
+                base = "INT64_C(0)" if a.wrap_add else acc
+                tests.append(f"zc_rt_i64_sum_fits({base}, {own[0]}, {second}, (uint64_t){many})")
+            applies.append(f"{acc} = (int64_t)((uint64_t){acc} {'-' if a.minus else '+'} {total});")
+        if tests:
+            self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+            self._indent += 1
+        for line in applies:
+            self._emit_line(line)
+        self._emit_line("continue;")
+        if tests:
+            self._indent -= 1
+            self._emit_line("}")
+
+    def _block_cols_used(self, stmt: ForEachStmt, fe: Any) -> Dict[str, bool]:
+        """Block columns of the loop row that the body touches -> whether it writes them."""
+        if not self._block_cols:
+            return {}
+        used: Dict[str, bool] = {}
+        todo: List[object] = [stmt.body]
+        while todo:
+            node = todo.pop()
+            if isinstance(node, (list, tuple)):
+                todo.extend(node)
+                continue
+            if not is_dataclass(node) or isinstance(node, type):
+                continue
+            target = node.target if isinstance(node, AssignStmt) else node
+            if (
+                isinstance(target, FieldExpr)
+                and isinstance(target.target, IdentExpr)
+                and target.target.name == stmt.var
+                and (fe.table_name, fe.state_name, target.field) in self._block_cols
+            ):
+                used[target.field] = used.get(target.field, False) or isinstance(node, AssignStmt)
+            todo.extend(getattr(node, f.name) for f in fields(node) if f.name != "span")
+        return dict(sorted(used.items()))
+
+    # ------------------------------------------------------------------
+    # One computation per distinct situation (see `zclang/situations.py`)
+    # ------------------------------------------------------------------
+
+    def _may_be_left_lazy(self, fe: Any, tinfo: Any) -> bool:
+        """True if a phase may leave rows of this table untouched."""
+        if self._situations is None or fe.is_instance or tinfo.capacity < 256 or self._threaded_table_loops:
+            return False
+        return any(c[0] == fe.table_name for info in self.tc.phases.values() for c in info.writes)
+
+    def _plan_situations(
+        self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any
+    ) -> Tuple[Optional[Any], bool, bool]:
+        """`(plan, cache, lazy)`: how a `for e in Table.State` loop may avoid per-row work."""
+        # A loop over a block column runs by blocks: it is not planned twice.
+        if self._situations is None or self._block_cols_used(stmt, fe):
+            return None, False, False
+        plan, why = self._situations.plan(stmt, lambda n: self._lookup_var(n) is not None)
+        cache = lazy = False
+        if plan is not None:
+            odd = [c for c in plan.reads + plan.writes if str(sinfo.col_map[c].ty) not in SITUATION_SCALARS]
+            if odd:
+                plan, why = None, f"column `{odd[0]}` is not a plain number or boolean"
+        if plan is not None:
+            why_cache = why_lazy = ""
+            if not plan.reads:
+                why_cache = "it reads no column"
+            elif plan.cost < SITUATION_MIN_COST:
+                why_cache = f"a row costs about {plan.cost} operations, cheaper to compute than to look up"
+            fn_name = self._cur_fn.name if self._cur_fn is not None else ""
+            if not fn_name.startswith(PHASE_FN_PREFIX):
+                why_lazy = "the loop is not in a `phase`"
+            elif fe.is_instance:
+                why_lazy = "the table is a copy or a fork"
+            elif self._dbsp_report is not None and self._dbsp_report.subscribers.get((fe.table_name, fe.state_name)):
+                why_lazy = "a view follows every row of this state"
+            elif self._threaded_table_loops:
+                why_lazy = "a `par` block also runs table loops"
+            elif fe.table_name in self._tables_in_parallel_waves():
+                why_lazy = "phases that run at the same time use this table"
+            elif tinfo.capacity < 256:
+                why_lazy = "the table is small"
+            cache, lazy = not why_cache, not why_lazy
+            why = "; ".join(w for w in (why_lazy, why_cache) if w)
+        # The column plan may emit the same loop twice: report it once.
+        if self._situation_sink is not None and stmt.span not in self._situation_seen:
+            self._situation_seen.append(stmt.span)
+            where = self._cur_fn.name.removeprefix(PHASE_FN_PREFIX) if self._cur_fn is not None else "?"
+            self._situation_sink.append(
+                {
+                    "in": where,
+                    "table": f"{fe.table_name}.{fe.state_name}",
+                    "line": stmt.span.start_line,
+                    "rows_untouched": lazy,
+                    "cached": cache,
+                    "reads": list(plan.reads) if plan else [],
+                    "writes": list(plan.writes) if plan else [],
+                    "why_not": why,
+                }
+            )
+        return plan, cache, lazy
+
+    def _choose_block_columns(self, situations: bool, sink: Optional[List[Dict[str, Any]]]) -> None:
+        """Pick the integer columns stored in blocks (see `block_columns.py`)."""
+
+        def situation_of(loop: ForEachStmt) -> Optional[int]:
+            plan, _why = self._purity.plan(loop, lambda n: n not in self.tc.consts)
+            return None if plan is None else plan.cost
+
+        choices = choose_block_columns(
+            self.prog,
+            self.tc,
+            situation_of if situations else None,
+            self._tables_in_parallel_waves(),
+            SITUATION_MIN_COST,
+        )
+        for c in choices:
+            if c.blocks:
+                self._block_cols[(c.table, c.state, c.column)] = (
+                    f"zc_bcol_{_mangle_ident(c.table)}_{_mangle_ident(c.state or 'row')}_{_mangle_ident(c.column)}"
+                )
+            if sink is not None:
+                sink.append({"table": c.table, "state": c.state, "column": c.column,
+                             "blocks": c.blocks, "why_not": c.why})
+
+    def _tables_in_parallel_waves(self) -> Set[str]:
+        """Tables touched by a phase that shares a wave with another phase on them."""
+        out: Set[str] = set()
+        if self._phase_report is None:
+            return out
+        for sched in self._phase_report.schedules:
+            for wave in sched.waves:
+                seen: Set[str] = set()
+                for name in wave.phases:
+                    info = self.tc.phases[name]
+                    mine = {c[0] for c in info.reads} | {c[0] for c in info.writes} | {t[0] for t in info.transitions}
+                    out |= seen & mine
+                    seen |= mine
+        return out
+
+    def _emit_lazy_enter(
+        self, plan: Any, fe: Any, tinfo: Any, sinfo: Any, table: str
+    ) -> str:
+        """Let the loop run over one row per situation instead of every table row."""
+        self.uses_lazy_rows = True
+        unified = self._table_unified_cols[fe.table_name]
+        group = 0
+        for name in plan.reads + plan.writes:
+            group |= 1 << self._table_col_ids[(fe.table_name, fe.state_name, name)]
+        limit = min(4096, max(64, tinfo.capacity // 8))
+        rows = 2 * limit
+        index_len = _next_pow2(4 * limit)
+        arena = self._zc20_arena_bytes(rows, len(tinfo.states), unified)
+        # A light row costs about as much as grouping it, so many loops must follow.
+        need = 1 if plan.cost >= SITUATION_MIN_COST else 16
+        tag = self._fresh_tmp("lz")
+        emit = self._emit_line
+        emit(f"static ZcStateTable {tag}_shadow;")
+        emit(f"static _Alignas(64) uint8_t {tag}_arena[{arena}u];")
+        emit(f"static uint32_t {tag}_ids[{tinfo.capacity}u], {tag}_index[{index_len}u];")
+        emit(f"static ZcTableLazy {tag};")
+        emit(f"if ({tag}.shadow == NULL) {{")
+        self._indent += 1
+        emit(f"ZcColDesc {tag}_cols[{len(unified)}u];")
+        for cid, (_cname, cty, _esz, _eal) in enumerate(unified):
+            c_ty = self._c_val_type(cty)
+            emit(f"{tag}_cols[{cid}u].elem_size = (uint32_t)sizeof({c_ty});")
+            emit(f"{tag}_cols[{cid}u].elem_align = (uint32_t)_Alignof({c_ty});")
+        emit(
+            f"zc_rt_assert(zc_table_init(&{tag}_shadow, {rows}u, {len(tinfo.states)}u, {len(unified)}u, "
+            f"{tag}_cols, {tag}_arena, sizeof({tag}_arena)) == ZC_TABLE_OK, \"situation table init\");"
+        )
+        emit(f"{tag}.ids = {tag}_ids; {tag}.ids_len = {tinfo.capacity}u;")
+        emit(f"{tag}.index = {tag}_index; {tag}.index_len = {index_len}u;")
+        emit(f"{tag}.limit = {limit}u; {tag}.need = {need}u;")
+        emit(f"{tag}.group = UINT64_C({group});")
+        emit(f"{tag}.shadow = &{tag}_shadow;")
+        self._indent -= 1
+        emit("}")
+        emit(f"ZcTableLazy *{tag}_in = zc_table_lazy_enter(&{tag}, {table}, {sinfo.state_id}u);")
+        return f"{tag}_in"
+
+    def _emit_situation_cache(self, plan: Any, tinfo: Any) -> Dict[str, Any]:
+        """Declare the static cache of one loop and try to take it for this call."""
+        sinfo_cols = {c.name: c for st in tinfo.states for c in st.columns}
+
+        def _pack(cols: Tuple[str, ...]) -> Tuple[List[Tuple[str, int]], int]:
+            out: List[Tuple[str, int]] = []
+            off = 0
+            for name in cols:
+                size = max(1, c_size_estimate(sinfo_cols[name].ty, self.tc.enums, self.tc.structs))
+                out.append((name, off))
+                off += size
+            return out, (off + 7) // 8
+
+        keys, nkey = _pack(plan.reads)
+        vals, nval = _pack(plan.writes)
+        # Twice the table, at least 256 and at most 65536 entries, within 2 MiB.
+        entries = min(65536, max(256, _next_pow2(tinfo.capacity * 2)))
+        while entries > 256 and entries * (8 * (nkey + nval) + 16) > 2 * 1024 * 1024:
+            entries //= 2
+        tag = self._fresh_tmp("sit")
+        sit = {
+            "tag": tag, "keys": keys, "vals": vals, "nkey": nkey, "nval": nval,
+            "entries": entries, "bits": entries.bit_length() - 1, "sample": min(entries, 8192),
+            "on": f"{tag}_on", "busy": f"{tag}_busy",
+        }
+        self._emit_line(
+            f"static struct {{ uint64_t key[{nkey}u]; uint64_t val[{nval}u]; uint64_t wrote; bool used; }} {tag}_tab[{entries}u];"
+        )
+        # `sleep` counts the calls still to skip; `penalty` is the last such count.
+        self._emit_line(f"static uint32_t {tag}_busy, {tag}_seen, {tag}_hits, {tag}_sleep, {tag}_penalty;")
+        return sit
+
+    def _emit_situation_lookup(
+        self, sit: Dict[str, Any], fe: Any, sinfo: Any, row_c: str, di_c: str, stop: str
+    ) -> None:
+        tag, n = sit["tag"], sit["sample"]
+        tm = _mangle_ident(fe.table_name)
+        sm = _mangle_ident(fe.state_name)
+        args = f"{row_c}.tbl, {row_c}.state, {row_c}.dense_idx"
+        bit_of = {name: i for i, (name, _off) in enumerate(sit["vals"])}
+        self._situation_writes = (row_c, bit_of, f"{tag}_wrote")
+        emit = self._emit_line
+        emit(f"uint64_t {tag}_key[{sit['nkey']}u] = {{0u}};")
+        emit(f"uint64_t {tag}_wrote = 0u;")
+        emit(f"uint32_t {tag}_at = 0u;")
+        # A sample with few repeats leaves the rest to the plain loop, and the next
+        # calls too: twice as many each time the cache does not pay again.
+        emit(f"if ({sit['on']} && {tag}_seen == {n}u) {{")
+        emit(f"    bool {tag}_poor = {tag}_hits < {n // 8}u;")
+        emit(f"    {tag}_seen = 0u; {tag}_hits = 0u;")
+        emit(f"    if ({tag}_poor) {{")
+        emit(f"        {tag}_penalty = {tag}_penalty > 510u ? 1023u : {tag}_penalty * 2u + 1u;")
+        emit(f"        {tag}_sleep = {tag}_penalty;")
+        emit("        break;")
+        emit("    }")
+        emit(f"    {tag}_penalty = 0u;")
+        emit("}")
+        emit(f"if ({sit['on']}) {{")
+        self._indent += 1
+        for name, off in sit["keys"]:
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, name)]
+            c_ty = self._c_val_type(sinfo.col_map[name].ty)
+            emit(f"{{ {c_ty} v = zc_tbl_{tm}_get_col_{cid}({args}); memcpy((unsigned char *){tag}_key + {off}u, &v, sizeof(v)); }}")
+        emit(f"uint64_t {tag}_h = 0u;")
+        for w in range(sit["nkey"]):
+            emit(f"{tag}_h = ({tag}_h ^ {tag}_key[{w}u]) * UINT64_C(0x9E3779B97F4A7C15); {tag}_h ^= {tag}_h >> 32;")
+        emit(f"{tag}_at = (uint32_t)(({tag}_h * UINT64_C(0x9E3779B97F4A7C15)) >> {64 - sit['bits']});")
+        match = f"({tag}_tab[{tag}_at].used && memcmp({tag}_tab[{tag}_at].key, {tag}_key, sizeof({tag}_key)) == 0)"
+        emit(f"bool {tag}_found = {match};")
+        emit(f"if (!{tag}_found) {{ {tag}_at ^= 1u; {tag}_found = {match}; }}")
+        emit(f"++{tag}_seen;")
+        emit(f"if ({tag}_found) {{")
+        self._indent += 1
+        emit(f"++{tag}_hits;")
+        # A row that wrote nothing must not tell the views it changed.
+        emit(f"if ({tag}_tab[{tag}_at].wrote != 0u) {{")
+        self._indent += 1
+        emit(f"uint32_t {tag}_slot = zc_table_dense_handle({args}).slot;")
+        emit(f"zc_tbl_{tm}_notify_{sm}({row_c}.tbl, {row_c}.dense_idx, {tag}_slot, -1);")
+        for bit, (name, off) in enumerate(sit["vals"]):
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, name)]
+            c_ty = self._c_val_type(sinfo.col_map[name].ty)
+            emit(
+                f"if ({tag}_tab[{tag}_at].wrote & (UINT64_C(1) << {bit})) {{ {c_ty} v; "
+                f"memcpy(&v, (const unsigned char *){tag}_tab[{tag}_at].val + {off}u, sizeof(v)); "
+                f"zc_tbl_{tm}_set_col_{cid}({args}, v); }}"
+            )
+        emit(f"zc_tbl_{tm}_notify_{sm}({row_c}.tbl, {row_c}.dense_idx, {tag}_slot, 1);")
+        self._indent -= 1
+        emit("}")
+        emit("continue;")
+        self._indent -= 1
+        emit("}")
+        # Miss: both slots taken means the first one is overwritten.
+        emit(f"if (!{tag}_tab[{tag}_at ^ 1u].used) {{ {tag}_at ^= 1u; }}")
+        emit(f"else if ({tag}_tab[{tag}_at].used) {{ {tag}_at ^= 1u; }}")
+        self._indent -= 1
+        emit("}")
+
+    def _emit_situation_store(self, sit: Dict[str, Any], fe: Any, row_c: str) -> None:
+        tag = sit["tag"]
+        tm = _mangle_ident(fe.table_name)
+        args = f"{row_c}.tbl, {row_c}.state, {row_c}.dense_idx"
+        sinfo = self.tc.tables[fe.table_name].state_map[fe.state_name]
+        emit = self._emit_line
+        emit(f"if ({tag}_on) {{")
+        self._indent += 1
+        emit(f"{tag}_tab[{tag}_at].used = true;")
+        emit(f"{tag}_tab[{tag}_at].wrote = {tag}_wrote;")
+        emit(f"memcpy({tag}_tab[{tag}_at].key, {tag}_key, sizeof({tag}_key));")
+        for bit, (name, off) in enumerate(sit["vals"]):
+            cid = self._table_col_ids[(fe.table_name, fe.state_name, name)]
+            c_ty = self._c_val_type(sinfo.col_map[name].ty)
+            emit(
+                f"if ({tag}_wrote & (UINT64_C(1) << {bit})) {{ {c_ty} v = zc_tbl_{tm}_get_col_{cid}({args}); "
+                f"memcpy((unsigned char *){tag}_tab[{tag}_at].val + {off}u, &v, sizeof(v)); }}"
+            )
+        self._indent -= 1
+        emit("}")
 
     def _emit_row_col_assign(
         self, stmt: AssignStmt, target: FieldExpr, rty: RowViewTy
@@ -21864,26 +24758,55 @@ class _C11Codegen:
         rv_val = self._emit_expr(target.target)
         rv_tmp = self._fresh_tmp("rv")
         self._emit_line(f"ZcRowView {rv_tmp} = {rv_val};")
+        self._emit_line(f"(void){rv_tmp};")
         tm = _mangle_ident(rty.table_name)
         sm = _mangle_ident(rty.state_name)
         cid = self._table_col_ids[(rty.table_name, rty.state_name, target.field)]
+        raw = "raw_" if rty.table_name in self._raw_tables else ""
         col_ty = self.tc.tables[rty.table_name].state_map[rty.state_name].col_map[target.field].ty
         c_ty = self._c_val_type(col_ty)
         rhs_val = self._emit_expr(stmt.value)
         new_tmp = self._fresh_tmp("colv")
+        row_name = target.target.name if isinstance(target.target, IdentExpr) else None
         if stmt.op is None:
-            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({rhs_val});")
+            self._emit_line(f"{c_ty} {new_tmp} = {self._as_column(col_ty, rhs_val)};")
         else:
             old_tmp = self._fresh_tmp("oldv")
-            self._emit_line(
-                f"{c_ty} {old_tmp} = zc_tbl_{tm}_get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx);"
+            loaded = self._direct_cols.get((row_name, target.field))
+            if (row_name, target.field) in self._block_rows:
+                old_val = self._block_rows[(row_name, target.field)][0]
+            elif loaded is not None:
+                old_val = f"zc_tbl_{tm}_load_col_{cid}({loaded}, {rv_tmp}.dense_idx)"
+            else:
+                old_val = f"zc_tbl_{tm}_{raw}get_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx)"
+            self._emit_line(f"{c_ty} {old_tmp} = {old_val};")
+            # Through the same emitter as any `a op b`, so a column is checked like a local:
+            # signed overflow, `MIN / -1` and division by zero trap.
+            proved = id(stmt) in self._tested_sums or self._is_proved_no_signed_overflow(
+                stmt.op, target, stmt.value, col_ty
             )
-            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({old_tmp} {stmt.op} ({rhs_val}));")
+            expr_c = self._emit_bin_c_expr(stmt.op, old_tmp, rhs_val, col_ty, no_ovf_proved=proved)
+            self._emit_line(f"{c_ty} {new_tmp} = ({c_ty})({expr_c});")
+        seen_by_a_view = self._views_may_read(rty.table_name, rty.state_name, target.field)
         slot_tmp = self._fresh_tmp("slot")
-        self._emit_line(f"uint32_t {slot_tmp} = zc_table_dense_handle({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx).slot;")
-        self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, -1);")
-        self._emit_line(f"zc_tbl_{tm}_set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
-        self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, 1);")
+        if seen_by_a_view:
+            self._emit_line(f"uint32_t {slot_tmp} = zc_table_dense_handle({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx).slot;")
+            self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, -1);")
+        store = self._direct_stores.get((row_name, target.field))
+        if (row_name, target.field) in self._block_rows:
+            self._emit_line(f"{self._block_rows[(row_name, target.field)][1]} = {new_tmp};")
+        elif store is not None:
+            ptr, each = store
+            self._emit_line(f"zc_tbl_{tm}_store_col_{cid}({ptr}, {rv_tmp}.dense_idx, {new_tmp});")
+            if each:
+                self._emit_line(f"zc_table_mark_dirty({rv_tmp}.tbl, {rv_tmp}.state, {cid}u, {rv_tmp}.dense_idx);")
+        else:
+            self._emit_line(f"zc_tbl_{tm}_{raw}set_col_{cid}({rv_tmp}.tbl, {rv_tmp}.state, {rv_tmp}.dense_idx, {new_tmp});")
+        if seen_by_a_view:
+            self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, 1);")
+        if self._situation_writes is not None and rv_val == self._situation_writes[0]:
+            _row, bit_of, wrote = self._situation_writes
+            self._emit_line(f"{wrote} |= UINT64_C(1) << {bit_of[target.field]};")
 
     def _emit_table_method_call(self, expr: CallExpr, ct: Any) -> str:
         assert isinstance(expr.callee, FieldExpr)
@@ -21894,6 +24817,35 @@ class _C11Codegen:
         tbl_c = self._emit_expr(expr.callee.target)
         tbl_tmp = self._fresh_tmp("tbl")
         self._emit_line(f"ZcStateTable *{tbl_tmp} = {tbl_c};")
+
+        if ct.name == "zc_key":
+            h = self._fresh_tmp("kh")
+            self._emit_line(f"(void){tbl_tmp};")
+            self._emit_line(f"ZcRowHandle {h} = {self._emit_expr(expr.args[0])};")
+            return f"((int64_t)(((uint64_t)({h}.gen & 0x7fffffffu) << 32) | {h}.slot))"
+        if ct.name == "zc_wake":
+            # Wake the row of `#[task]` state `Run` behind a key, if it is still there.
+            key = self._fresh_tmp("wk")
+            slot = self._fresh_tmp("ws")
+            row = self._fresh_tmp("wd")
+            self._emit_line(f"uint64_t {key} = (uint64_t)({self._emit_expr(expr.args[0])});")
+            now = self._emit_expr(expr.args[1])
+            run = tinfo.state_map["Run"]
+            due = self._table_col_ids[(tname, "Run", "zc_due")]
+            fd = self._table_col_ids[(tname, "Run", "zc_fd")]
+            self._emit_line(f"uint32_t {slot} = (uint32_t){key};")
+            self._emit_line(
+                f"if ({slot} < {tbl_tmp}->max_rows && {tbl_tmp}->slots[{slot}].alive != 0u "
+                f"&& ({tbl_tmp}->slots[{slot}].gen & 0x7fffffffu) == (uint32_t)({key} >> 32) "
+                f"&& {tbl_tmp}->slots[{slot}].state == {run.state_id}u) {{"
+            )
+            self._emit_line(f"    uint32_t {row} = {tbl_tmp}->slots[{slot}].dense_idx;")
+            self._emit_line(f"    zc_tbl_{tm}_notify_Run({tbl_tmp}, {row}, {slot}, -1);")
+            self._emit_line(f"    zc_tbl_{tm}_set_col_{due}({tbl_tmp}, {run.state_id}u, {row}, {now});")
+            self._emit_line(f"    zc_tbl_{tm}_set_col_{fd}({tbl_tmp}, {run.state_id}u, {row}, INT64_C(-1));")
+            self._emit_line(f"    zc_tbl_{tm}_notify_Run({tbl_tmp}, {row}, {slot}, 1);")
+            self._emit_line("}")
+            return "0u"
 
         if ct.name.startswith("spawn:"):
             sname = ct.name[len("spawn:") :]
@@ -21909,9 +24861,8 @@ class _C11Codegen:
             self._emit_line(f"uint32_t {di_tmp} = zc_table_get_dense_idx({tbl_tmp}, {h_tmp});")
             for ci, aval in zip(sinfo.columns, arg_vals):
                 cid = self._table_col_ids[(tname, sname, ci.name)]
-                c_ty = self._c_val_type(ci.ty)
                 self._emit_line(
-                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, ({c_ty})({aval}));"
+                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {sinfo.state_id}u, {di_tmp}, {self._as_column(ci.ty, aval)});"
                 )
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({tbl_tmp}, {di_tmp}, {h_tmp}.slot, 1);")
             return h_tmp
@@ -21971,11 +24922,18 @@ class _C11Codegen:
             sm_src = _mangle_ident(src_name)
             sm_dst = _mangle_ident(dst_name)
             h_val = self._emit_expr(expr.args[0])
-            extra_vals = [self._emit_expr(a) for a in expr.args[2:]]
             h_tmp = self._fresh_tmp("mh")
             old_di = self._fresh_tmp("odi")
             new_di = self._fresh_tmp("ndi")
             self._emit_line(f"ZcRowHandle {h_tmp} = {h_val};")
+            # Evaluate the new values before the row moves: they may read it.
+            extra_vals: List[str] = []
+            for cname, arg in zip(provided_cols, expr.args[2:]):
+                value = self._emit_expr(arg)
+                v_tmp = self._fresh_tmp("mv")
+                c_ty = self._c_val_type(dst_s.col_map[cname].ty)
+                self._emit_line(f"{c_ty} {v_tmp} = {self._as_column(dst_s.col_map[cname].ty, value)};")
+                extra_vals.append(v_tmp)
             self._emit_line(
                 f"zc_rt_assert(zc_table_is_valid({tbl_tmp}, {h_tmp}) && zc_table_get_state({tbl_tmp}, {h_tmp}) == (int32_t){src_s.state_id}u, \"move_state invalid source state\");"
             )
@@ -21987,9 +24945,8 @@ class _C11Codegen:
             self._emit_line(f"uint32_t {new_di} = zc_table_get_dense_idx({tbl_tmp}, {h_tmp});")
             for cname, aval in zip(provided_cols, extra_vals):
                 cid = self._table_col_ids[(tname, dst_name, cname)]
-                c_ty = self._c_val_type(dst_s.col_map[cname].ty)
                 self._emit_line(
-                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {dst_s.state_id}u, {new_di}, ({c_ty})({aval}));"
+                    f"zc_tbl_{tm}_set_col_{cid}({tbl_tmp}, {dst_s.state_id}u, {new_di}, {aval});"
                 )
             self._emit_line(f"zc_tbl_{tm}_notify_{sm_dst}({tbl_tmp}, {new_di}, {h_tmp}.slot, 1);")
             return "0u"
@@ -22103,36 +25060,208 @@ class _C11Codegen:
             span=expr.span,
         )
 
+    def _emit_run_until_idle_call(self, expr: CallExpr) -> str:
+        """The only loop of a program written as cycles of states: run, in
+        rounds, every phase whose state has rows, until a round finds none."""
+        info = self.tc.run_phases_calls[id(expr)]
+        ran = self._fresh_tmp("ran")
+        wall = self._fresh_tmp("wall")
+        idle = self._fresh_tmp("wallless")
+        watch = self._fresh_tmp("watch")
+        if info.tasks:
+            self._emit_line(f"uint64_t {watch} = 0u;")
+            for _step, _due, rearm, watched in info.tasks:
+                self._emit_line(f"(void)({self._emit_expr(rearm)});")
+                self._emit_line(f"{watch} |= (uint64_t)({self._emit_expr(watched)});")
+        self._emit_line(f"for (uint32_t {idle} = 0u;;) {{")
+        self._indent += 1
+        self._emit_line(f"bool {ran} = false, {wall} = false;")
+        for table_phase, call, (table, state), is_wall_phase in zip(info.phase_names, info.calls, info.waits, info.walls):
+            state_id = self.tc.tables[table].state_map[state].state_id
+            tbl = f"(&zc_tbl_{_mangle_ident(table)})"
+            self._emit_line(f"if (zc_table_state_count({tbl}, {state_id}u) != 0u) {{")
+            self._indent += 1
+            if self._phase_times:
+                self._emit_line(self._timed_phase(table_phase, f"(void)({self._emit_expr(call)});"))
+            else:
+                self._emit_line(f"(void)({self._emit_expr(call)});")
+            self._emit_line(f"{ran} = true;")
+            if is_wall_phase:
+                self._emit_line(f"{wall} = true;")
+            self._indent -= 1
+            self._emit_line("}")
+        # A task row that runs was woken by the clock or a descriptor: a wall.
+        for step, _due, _rearm, _watched in info.tasks:
+            self._emit_line(f"if ({self._emit_expr(step)}) {{ {ran} = true; {wall} = true; }}")
+        if not info.tasks:
+            self._emit_line(f"if (!{ran}) break;")
+        else:
+            # Nothing is ready: sleep until the next deadline or descriptor.
+            until = self._fresh_tmp("until")
+            left = self._fresh_tmp("asleep")
+            self._emit_line(f"if (!{ran}) {{")
+            self._indent += 1
+            self._emit_line(f"int64_t {until} = INT64_MAX;")
+            self._emit_line(f"bool {left} = false;")
+            for _step, due, _rearm, _watched in info.tasks:
+                value = self._fresh_tmp("due")
+                self._emit_line(f"int64_t {value} = {self._emit_expr(due)};")
+                self._emit_line(f"if ({value} >= 0) {{ {left} = true; if ({value} < {until}) {until} = {value}; }}")
+            self._emit_line(f"if (!{left}) break;")
+            self._emit_line(f"zc_task_idle_many({watch}, {until});")
+            self._emit_line("continue;")
+            self._indent -= 1
+            self._emit_line("}")
+        self._emit_line(
+            f"if ({wall}) {idle} = 0u; "
+            f"else if (ZC_RT_UNLIKELY(++{idle} > {info.bound}u)) "
+            f'zc_rt_trap("run_until_idle: states cycle without reaching a wall", {idle}, {info.bound}u);'
+        )
+        self._indent -= 1
+        self._emit_line("}")
+        return "0u"
+
+    def _timed_phase(self, pname: str, call: str) -> str:
+        """`call` runs phase `pname`; with `--phase-times`, also add what it took."""
+        if not self._phase_times:
+            return call
+        if pname not in self._zc20_timed_phases:
+            self._zc20_timed_phases.append(pname)
+        slot = self._zc20_timed_phases.index(pname)
+        return f"{{ const uint64_t zc_pt0 = zc_clock_ns(); {call} zc_pt_add({slot}u, zc_clock_ns() - zc_pt0); }}"
+
+    def _phase_call_c(self, pname: str) -> str:
+        """C statement running phase `pname` from `run_phases`, which passes no arguments."""
+        info = self.tc.phases[pname]
+        assert not info.params
+        env = "zc_env" if phase_fn_name(pname) in self._fns_needing_env else ""
+        return self._timed_phase(pname, f"zc_fn_{_mangle_ident(phase_fn_name(pname))}({env});")
+
     def _emit_run_phases_call(self, expr: CallExpr) -> str:
         assert self._phase_report is not None
         plan = self._phase_report.schedule_by_call[id(expr)]
+        due: Dict[str, str] = {}  # C condition of each phase that does not run every time
+        info_call = self.tc.run_phases_calls[id(expr)]
+        if info_call.timed:
+            instant = self._emit_expr(expr.args[0])
+            ty = self.tc.type_of(expr.args[0])
+            unsigned = isinstance(ty, PrimTy) and ty.name.startswith("u")
+            self._zc20_wave_id += 1
+            tick = f"zc_instant_{self._zc20_wave_id}"
+            self._emit_line(f"const {'uint64_t' if unsigned else 'int64_t'} {tick} = {instant};")
+            self._emit_line(f"(void){tick};")
+            for name in plan.phase_order:
+                info = self.tc.phases[name]
+                if info.every == 1:
+                    continue
+                if unsigned:
+                    due[name] = f"{tick} % UINT64_C({info.every}) == UINT64_C({info.after})"
+                else:
+                    n = f"INT64_C({info.every})"
+                    due[name] = f"({tick} % {n} + {n}) % {n} == INT64_C({info.after})"
+
+        # With a time budget: an optional phase runs only if what it took last time
+        # still fits, after the phases that must run have had theirs.
+        cost: Dict[str, str] = {}  # C lvalue: last duration of each phase
+        optional: Set[str] = set()
+        flat = [name for w in plan.waves for name in w.phases]
+        if info_call.budgeted:
+            optional = {name for name in flat if self.tc.phases[name].optional}
+            arg = expr.args[1 if info_call.timed else 0]
+            ty = self.tc.type_of(arg)
+            unsigned = isinstance(ty, PrimTy) and ty.name.startswith("u")
+            value = self._emit_expr(arg)
+            self._zc20_wave_id += 1
+            cid = self._zc20_wave_id
+            budget, start = f"zc_budget_{cid}", f"zc_start_{cid}"
+            if unsigned:
+                self._emit_line(f"const uint64_t {budget} = (uint64_t)({value});")
+            else:
+                self._emit_line(f"const int64_t zc_ns_{cid} = (int64_t)({value});")
+                self._emit_line(f"const uint64_t {budget} = zc_ns_{cid} < 0 ? 0u : (uint64_t)zc_ns_{cid};")
+            self._emit_line(f"const uint64_t {start} = zc_clock_ns();")
+            self._emit_line(f"(void){budget}; (void){start};")
+            names = list(dict.fromkeys(plan.phase_order))
+            self._zc20_cost_defs.append(f"static ZC_RT_UNUSED uint64_t zc_cost_{cid}[{len(names)}];")
+            cost = {name: f"zc_cost_{cid}[{i}]" for i, name in enumerate(names)}
+
+        def fits(pname: str, rest_from: int) -> str:
+            """Decide now whether an optional phase runs; returns the C flag."""
+            rest = [
+                f"({due[r]} ? {cost[r]} : 0u)" if r in due else cost[r]
+                for r in flat[rest_from:] if r not in optional
+            ]
+            self._zc20_wave_id += 1
+            flag = f"zc_go_{self._zc20_wave_id}"
+            need = " + ".join([f"(zc_clock_ns() - {start})", cost[pname]] + rest)
+            cond = f"({due[pname]}) && " if pname in due else ""
+            self._emit_line(f"const int {flag} = {cond}{need} < {budget};")
+            # A skipped phase forgets part of its last duration, so it gets another try.
+            when = f"({due[pname]}) && " if pname in due else ""
+            self._emit_line(f"if ({when}!{flag}) {{ {cost[pname]} -= {cost[pname]} / 8u; }}")
+            return flag
+
+        def run(pname: str, pos: int) -> None:
+            call = self._phase_call_c(pname)
+            cond = fits(pname, pos + 1) if pname in optional else due.get(pname)
+            if cost:
+                call = f"{{ const uint64_t zc_t0 = zc_clock_ns(); {call} {cost[pname]} = zc_clock_ns() - zc_t0; }}"
+            self._emit_line(f"if ({cond}) {{ {call} }}" if cond else call)
+
+        pos = 0  # position in `flat` of the next phase to run
         for w in plan.waves:
+            first, pos = pos, pos + len(w.phases)
             if len(w.phases) == 1:
-                pm = _mangle_ident(w.phases[0])
-                self._emit_line(f"zc_phase_{pm}();")
+                run(w.phases[0], first)
+            # A phase that allocates needs `zc_env`, which the workers do not share.
+            elif any(phase_fn_name(p) in self._fns_needing_env for p in w.phases) or not wave_may_share_cores(
+                w.phases,
+                self.tc.phase_traits,
+                self._dbsp_report.subscribers if self._dbsp_report is not None else {},
+            ):
+                for i, pname in enumerate(w.phases):
+                    run(pname, first + i)
             else:
                 self._zc20_needs_par_preamble = True
                 self._zc20_wave_id += 1
                 wid = self._zc20_wave_id
                 wfn = f"zc_phase_wave_fn_{wid}"
+                n = len(w.phases)
                 cases: List[str] = []
                 for idx_p, pname in enumerate(w.phases):
-                    pm = _mangle_ident(pname)
-                    cases.append(f"        case {idx_p}: zc_phase_{pm}(); break;")
+                    cases.append(f"        case {idx_p}: {self._phase_call_c(pname)} break;")
                 self._zc20_wave_defs.append(
+                    f"static ZC_RT_UNUSED uint64_t zc_wave_ns_{wid}[{n}];\n"
                     f"static ZC_RT_UNUSED void {wfn}(int64_t zc_lo, int64_t zc_hi, uint32_t zc_tid, void *zc_uctx) {{\n"
-                    f"    (void)zc_tid; (void)zc_uctx;\n"
+                    f"    const int *zc_due = (const int *)zc_uctx;\n"
+                    f"    (void)zc_tid;\n"
                     f"    for (int64_t zc_pi = zc_lo; zc_pi < zc_hi; ++zc_pi) {{\n"
+                    f"        if (!zc_due[zc_pi]) {{ continue; }}\n"
+                    f"        uint64_t zc_t0 = zc_clock_ns();\n"
                     f"        switch (zc_pi) {{\n"
                     + "\n".join(cases)
                     + "\n        default: break;\n"
                     f"        }}\n"
+                    f"        zc_wave_ns_{wid}[zc_pi] = zc_clock_ns() - zc_t0;\n"
                     f"    }}\n"
                     f"}}"
                 )
-                self._emit_line(
-                    f"zc_par_dispatch_min(INT64_C(0), INT64_C({len(w.phases)}), 1u, {wfn}, NULL, NULL);"
+                # The last timings of the phases due now decide; the first run is in order.
+                flags = ", ".join(
+                    fits(pname, first) if pname in optional else due.get(pname, "1") for pname in w.phases
                 )
+                known = ", ".join(f"zc_due[{i}] ? zc_wave_ns_{wid}[{i}] : 0u" for i in range(n))
+                self._emit_line(f"{{ int zc_due[{n}] = {{ {flags} }};")
+                self._emit_line(f"  const uint64_t zc_known[{n}] = {{ {known} }};")
+                self._emit_line(
+                    f"  if (zc_wave_pays(zc_known, {n}u)) "
+                    f"{{ zc_par_dispatch_min(INT64_C(0), INT64_C({n}), 1u, {wfn}, zc_due, NULL); }} "
+                    f"else {{ {wfn}(INT64_C(0), INT64_C({n}), 0u, zc_due); }}"
+                )
+                for i, pname in enumerate(w.phases):
+                    if cost:
+                        self._emit_line(f"  if (zc_due[{i}]) {{ {cost[pname]} = zc_wave_ns_{wid}[{i}]; }}")
+                self._emit_line("}")
         return "0u"
 
 
@@ -22247,9 +25376,17 @@ def emit_c11(
     gpu_bundles_sink: Optional[List[Any]] = None,
     dbsp_report: Optional[Any] = None,
     phase_report: Optional[Any] = None,
+    phase_times: bool = False,
     ram_budget_rep: Optional[Any] = None,
+    prefetch: bool = True,
+    situations: bool = True,
+    situation_sink: Optional[List[Dict[str, Any]]] = None,
+    vulkan: bool = False,
+    block_columns: bool = False,
+    column_sink: Optional[List[Dict[str, Any]]] = None,
 ) -> str:
     """Emit strict ISO C11 source targeting `csrc/zclang_rt.h`."""
+    prog = with_phase_fns(prog, tc)
     return _C11Codegen(
         prog,
         tc,
@@ -22268,7 +25405,14 @@ def emit_c11(
         gpu_bundles_sink=gpu_bundles_sink,
         dbsp_report=dbsp_report,
         phase_report=phase_report,
+        phase_times=phase_times,
         ram_budget_rep=ram_budget_rep,
+        prefetch=prefetch,
+        situations=situations,
+        situation_sink=situation_sink,
+        vulkan=vulkan,
+        block_columns=block_columns,
+        column_sink=column_sink,
     ).generate()
 
 
@@ -22282,6 +25426,8 @@ def emit_c11_header(
     header_guard: str = "ZCLANG_LIB_H",
 ) -> str:
     """Emit standalone ISO C11 public header `.h` for `pub extern \"C\" fn` exports."""
+    prog = with_phase_fns(prog, tc)
+    prog = with_phase_fns(prog, tc)
     return _C11Codegen(prog, tc, qr, sc, aara, lib_mode=True).generate_header(
         header_guard=header_guard
     )

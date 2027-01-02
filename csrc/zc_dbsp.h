@@ -856,6 +856,18 @@ static inline int zc_dbsp_group_sum_apply_one(
     return ZC_DBSP_ERR_FULL;
 }
 
+/* A view without `group_by` holds one group: replace it by totals computed
+ * from scratch. */
+static inline void zc_dbsp_group_sum_set_only(ZcDbspGroupSum *gs, uint64_t group_key, int64_t sum, int64_t count) {
+    ZcDbspGroupAggEntry *e = &gs->entries[(uint32_t)(zc_dbsp_hash64(group_key) & (uint64_t)gs->mask)];
+    bool live = count != 0 || sum != 0;
+    e->group_key = live ? group_key : 0u;
+    e->sum = sum;
+    e->count = count;
+    e->state = live ? ZC_ZSET_OCCUPIED : ZC_ZSET_EMPTY;
+    gs->active_groups = live ? 1u : 0u;
+}
+
 static inline int zc_dbsp_group_sum_step(
     ZcDbspGroupSum *gs,
     const ZcDbspGroupDelta *deltas,
@@ -2438,6 +2450,36 @@ static inline bool zc_dbsp_minmax_get_min(
         *out_key = s->key;
     }
     return true;
+}
+
+/* Keys whose value is <= limit, in O(number found): a heap child is never below
+ * its parent, so a subtree whose root is above the limit is skipped whole. The
+ * found positions double as the queue of the walk. Order is the heap's. */
+static inline uint32_t zc_dbsp_minmax_keys_upto(
+    const ZcDbspMinMax *mm,
+    int64_t limit,
+    uint32_t *out_keys,
+    uint32_t out_cap
+) {
+    uint32_t n = 0u;
+    uint32_t done = 0u;
+    if (mm == NULL || mm->count == 0u || out_cap == 0u ||
+        mm->slots[mm->min_heap[0]].value > limit) {
+        return 0u;
+    }
+    out_keys[n++] = 0u;
+    while (done < n) {
+        uint32_t child = out_keys[done] * 2u + 1u;
+        uint32_t end = child + 2u;
+        for (; child < end && child < mm->count && n < out_cap; ++child) {
+            if (mm->slots[mm->min_heap[child]].value <= limit) {
+                out_keys[n++] = child;
+            }
+        }
+        out_keys[done] = (uint32_t)mm->slots[mm->min_heap[out_keys[done]]].key;
+        done++;
+    }
+    return n;
 }
 
 static inline bool zc_dbsp_minmax_get_max(

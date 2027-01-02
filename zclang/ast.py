@@ -161,6 +161,23 @@ class ConstDef(TopItem):
 
 
 @dataclass(frozen=True)
+class StaticDef(TopItem):
+    """Global variable: `[pub extern "C"] static [mut] NAME: Type [:= Expr]`.
+
+    `extern "C" static` without `pub` declares a variable defined elsewhere.
+    """
+
+    attrs: Tuple[Attr, ...]
+    name: str
+    type_expr: TypeExpr
+    init: Optional[Expr]
+    span: SourceSpan
+    is_mut: bool = False
+    is_pub: bool = False
+    extern_c: bool = False
+
+
+@dataclass(frozen=True)
 class GenericParam(AstNode):
     """Generic type parameter `T[: Contract1 [+ Contract2]]` or const parameter `const N: usize`."""
 
@@ -450,6 +467,9 @@ class PhaseDef(TopItem):
     span: SourceSpan
     is_pub: bool = False
     exec_space: str = "auto"  # "auto" | "cpu" | "numa" | "steal" | "gpu" | "gpus" | "all"
+    every: Optional[Expr] = None  # `every N`: due when the instant % N == `after`
+    after: Optional[Expr] = None
+    optional: bool = False  # `run_phases_within` may skip it when time runs short
 
 
 # ---------------------------------------------------------------------------
@@ -674,6 +694,8 @@ class WhileStmt(Stmt):
     attrs: Tuple[Attr, ...] = ()
     invariants: Tuple[Expr, ...] = ()
     decreases: Optional[Expr] = None
+    # `decreases(_)`: no measure, the program traps if the loop repeats a state.
+    repeat_guard: bool = False
 
 
 @dataclass(frozen=True)
@@ -1245,6 +1267,7 @@ __all__ = [
     "Field",
     "StructDef",
     "ConstDef",
+    "StaticDef",
     "GenericParam",
     "ContractMethod",
     "ContractDecl",

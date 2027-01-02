@@ -11,7 +11,7 @@ Zero floating-point literals, zero `float()` conversions, and zero `/` ops.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, is_dataclass
 from fractions import Fraction
 import math
 import re
@@ -2128,23 +2128,6 @@ def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, S
     """Collect local variable names bound to `FixedArrayTy` per function."""
     result: Dict[str, Set[str]] = {}
 
-    def _walk_expr(fn_name: str, expr: Optional[Expr]) -> None:
-        if expr is None:
-            return
-        if isinstance(expr, Block):
-            for st in expr.stmts:
-                _walk_stmt(fn_name, st)
-            _walk_expr(fn_name, expr.tail_expr)
-        elif isinstance(expr, (RegionExpr, RawBlockExpr)):
-            _walk_expr(fn_name, expr.body)
-        elif isinstance(expr, IfExpr):
-            _walk_expr(fn_name, expr.then_block)
-            if expr.else_branch is not None:
-                _walk_expr(fn_name, expr.else_branch)
-        elif isinstance(expr, MatchExpr):
-            for arm in expr.arms:
-                _walk_expr(fn_name, arm.body)
-
     def _type_contains_fixed_array(ty: Optional[Type]) -> bool:
         if ty is None:
             return False
@@ -2156,23 +2139,25 @@ def _collect_fixed_array_vars(prog: Program, tc: TypeCheckResult) -> Dict[str, S
             return any(_type_contains_fixed_array(f.ty) for f in tc.structs[ty.name].fields)
         return False
 
-    def _walk_stmt(fn_name: str, stmt: Stmt) -> None:
-        if isinstance(stmt, LetStmt):
-            if isinstance(stmt.bind, IdentBind):
-                bty = tc.bind_types.get(id(stmt.bind))
-                if _type_contains_fixed_array(bty):
-                    result.setdefault(fn_name, set()).add(stmt.bind.name)
-            if stmt.init is not None:
-                _walk_expr(fn_name, stmt.init)
-        elif isinstance(stmt, (ForStmt, ParForStmt, WhileStmt)):
-            _walk_expr(fn_name, stmt.body)
+    def _walk(fn_name: str, node: object) -> None:
+        """Every `let` below `node`, wherever it nests."""
+        if isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(fn_name, item)
+        elif is_dataclass(node) and not isinstance(node, type):
+            if isinstance(node, LetStmt) and isinstance(node.bind, IdentBind):
+                if _type_contains_fixed_array(tc.bind_types.get(id(node.bind))):
+                    result.setdefault(fn_name, set()).add(node.bind.name)
+            for f in fields(node):
+                if f.name != "span":
+                    _walk(fn_name, getattr(node, f.name))
 
     for item in prog.items:
         if isinstance(item, FnDef):
-            _walk_expr(item.name, item.body)
+            _walk(item.name, item.body)
         elif isinstance(item, ImplBlock):
             for meth in item.methods:
-                _walk_expr(meth.name, meth.body)
+                _walk(meth.name, meth.body)
     return result
 
 

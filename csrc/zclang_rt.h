@@ -18,6 +18,13 @@
       (__GNUC__ == 14 && __GNUC_MINOR__ < 2)
 #    pragma GCC optimize ("no-ipa-modref")
 #  endif
+/* A hoisted loop runs unchecked only after its interval test. GCC reads that body even when
+ * the test is always false, warns about iterations that never run, and `-Werror` rejects a
+ * program that would have stopped on its own check. */
+#  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
+ * 32 byte write past an array on a path that the index check has already stopped. */
+#  pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
 #if !defined(_WIN32)
@@ -99,6 +106,17 @@
 #  else
 #    define ZC_RT_HAVE_STRUCTURED_CONCURRENCY 1
 #  endif
+#endif
+
+/* Indirect reads asked for a few loop rows ahead (zclang/prefetch.py). A hint only:
+ * tables smaller than ZC_PF_MIN_BYTES are taken to be in cache and left alone. */
+#ifndef ZC_PF_MIN_BYTES
+#  define ZC_PF_MIN_BYTES UINT64_C(4194304)
+#endif
+#if (defined(__GNUC__) || defined(__clang__)) && !defined(__COMPCERT__)
+#  define ZC_PF(p, w) __builtin_prefetch((const void *)(p), (w), 3)
+#else
+#  define ZC_PF(p, w) ((void)(p))
 #endif
 
 #include "zc_region_dps.h"
@@ -1648,6 +1666,49 @@ typedef struct {
     bool    ok;
 } ZcRtIdxRange;
 
+/* The steps `for k in start..end { if s[p..] == pat { break } p++ }` takes, or
+ * -1 when the search could leave `s` and the loop itself must say where.
+ * Inlined so that `m` is a constant: a short pattern is then one comparison per
+ * position, cheaper than a call to `memchr` for a hit that is a few bytes away. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p, int64_t start, int64_t end,
+                                       const uint8_t *pat, uint64_t m) {
+    if (start >= end)
+        return 0;
+    uint64_t n = (uint64_t)end - (uint64_t)start;
+    if (n > len || (uint64_t)p > len - n || m - 1u > len - n - (uint64_t)p)
+        return -1;
+    const uint8_t *base = s + p;
+    if (m == 1u) {
+        const uint8_t *hit = (const uint8_t *)memchr(base, pat[0], (size_t)n);
+        return hit == NULL ? (int64_t)n : (int64_t)(hit - base);
+    }
+    /* The first bytes in one load, and a counted loop that clang unrolls:
+     * with `memcmp` on the whole pattern it does neither. */
+    size_t head = m < 4u ? (size_t)m : 4u;
+    uint32_t want = 0;
+    memcpy(&want, pat, head);
+    uint64_t k = 0;
+    for (; k < n; k++) {
+        uint32_t got = 0;
+        memcpy(&got, base + k, head);
+        if (got == want && memcmp(base + k + head, pat + head, (size_t)m - head) == 0)
+            break;
+    }
+    return (int64_t)k;
+}
+
+static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+/* A recursion that follows indices stored in a slice nests at most once per element:
+ * going deeper means an index came back, and the calls would repeat for ever. */
+static inline uint64_t zc_rt_walk_step(uint64_t left) {
+    if (left == 0u) zc_rt_trap("recursion comes back to an index it is visiting", 0u, 0u);
+    return left - 1u;
+}
+
 static inline ZcRtIdxRange zc_rt_irange_const(int64_t v) {
     ZcRtIdxRange r = { v, v, true };
     return r;
@@ -1655,6 +1716,16 @@ static inline ZcRtIdxRange zc_rt_irange_const(int64_t v) {
 
 static inline ZcRtIdxRange zc_rt_irange_span(int64_t lo, int64_t hi_incl) {
     ZcRtIdxRange r = { lo, hi_incl, lo <= hi_incl };
+    return r;
+}
+
+/* Values of `for i in lo..hi_excl`; not ok when the loop is empty, so `hi_excl - 1` is never INT64_MIN - 1. */
+static inline ZcRtIdxRange zc_rt_irange_half_open(int64_t lo, int64_t hi_excl) {
+    ZcRtIdxRange r = { 0, 0, false };
+    if (lo >= hi_excl) return r;
+    r.lo = lo;
+    r.hi = hi_excl - 1;
+    r.ok = true;
     return r;
 }
 
@@ -2447,6 +2518,35 @@ static inline bool zc_rt_spsc_try_recv_u64(ZcSpscChan *ch, uint64_t *out_val) {
 static inline uint64_t zc_rt_spsc_recv_u64(ZcSpscChan *ch) {
     uint64_t v = 0u;
     while (!zc_rt_spsc_try_recv_u64(ch, &v)) {
+        zc_rt_yield();
+    }
+    return v;
+}
+
+/* Scalar pipes of ZC programs (`ZcSpscSlotChan`). */
+static inline bool zc_rt_slot_try_send_u64(ZcSpscSlotChan *ch, uint64_t val) {
+    ZcConcStatus st = zc_spsc_slot_try_push(ch, val);
+    if (st == ZC_CONC_OK) return true;
+    if (st == ZC_CONC_ERR_FULL) return false;
+    zc_rt_trap("spsc_try_send_u64 failed", (uint64_t)(int64_t)st, 0u);
+}
+
+static inline void zc_rt_slot_send_u64(ZcSpscSlotChan *ch, uint64_t val) {
+    while (!zc_rt_slot_try_send_u64(ch, val)) {
+        zc_rt_yield();
+    }
+}
+
+static inline bool zc_rt_slot_try_recv_u64(ZcSpscSlotChan *ch, uint64_t *out_val) {
+    ZcConcStatus st = zc_spsc_slot_try_pop(ch, out_val);
+    if (st == ZC_CONC_OK) return true;
+    if (st == ZC_CONC_ERR_EMPTY) return false;
+    zc_rt_trap("spsc_try_recv_u64 failed", (uint64_t)(int64_t)st, 0u);
+}
+
+static inline uint64_t zc_rt_slot_recv_u64(ZcSpscSlotChan *ch) {
+    uint64_t v = 0u;
+    while (!zc_rt_slot_try_recv_u64(ch, &v)) {
         zc_rt_yield();
     }
     return v;

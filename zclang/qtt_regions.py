@@ -69,6 +69,7 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.errors import Diagnostic, RelatedSpan, SourceSpan, ZcError
+from zclang.phase_cycle import with_phase_fns
 from zclang.typesys import (
     ZC_RD_MAX_DEPTH,
     ZCRUDP_PAGE_SIZE,
@@ -1652,7 +1653,13 @@ class _QttRegionAnalyzer:
 
         if isinstance(expr, BinExpr):
             self._analyze_expr(expr.left, cur_reg=cur_reg, consume=True)
+            snap = self._snapshot_rem() if expr.op in ("&&", "||", "and", "or") else None
             self._analyze_expr(expr.right, cur_reg=cur_reg, consume=True)
+            if snap is not None:
+                # the right side may not run, so it cannot be where a linear value goes away
+                self._check_same_consumption(
+                    snap, snap, self._snapshot_rem(), expr.span, f"the two sides of `{expr.op}`"
+                )
             return _ExprResult(
                 reg=cur_reg,
                 mult=Mult.MANY,
@@ -1964,8 +1971,18 @@ class _QttRegionAnalyzer:
 
         if isinstance(expr, TernaryExpr):
             self._analyze_expr(expr.cond, cur_reg=cur_reg, consume=True)
+            # Only one arm runs: each starts from the same state, and both must consume the same.
+            snap = self._snapshot_rem()
+            borrow_snap = self._snapshot_slice_borrows()
             r1 = self._analyze_expr(expr.then_expr, cur_reg=cur_reg, consume=True)
+            then_after = self._snapshot_rem()
+            then_borrows = self._snapshot_slice_borrows()
+            self._restore_rem(snap)
+            self._restore_slice_borrows(borrow_snap)
             r2 = self._analyze_expr(expr.else_expr, cur_reg=cur_reg, consume=True)
+            self._check_same_consumption(snap, then_after, self._snapshot_rem(), expr.span, "`?:` arms")
+            self._restore_rem(then_after)
+            self._merge_slice_borrows((then_borrows, self._snapshot_slice_borrows()))
             return _ExprResult(
                 reg=max(r1.reg, r2.reg),
                 mult=Mult.MANY,
@@ -2151,6 +2168,29 @@ class _QttRegionAnalyzer:
                     span=ci.span,
                     init_res=res,
                 )
+
+    def _check_same_consumption(
+        self,
+        before: Dict[int, Mult],
+        left: Dict[int, Mult],
+        right: Dict[int, Mult],
+        span: SourceSpan,
+        where: str,
+    ) -> None:
+        for vid in before:
+            if left[vid] != right[vid]:
+                st = self._all_vars[vid]
+                if st.is_strict_linear or st.is_region_resource:
+                    raise ZcError.single(
+                        code="E3005",
+                        message=f"inconsistent linear consumption of `{st.name}` across {where}",
+                        span=span,
+                        kind="linear_branch_mismatch",
+                        related=(
+                            RelatedSpan(st.span, f"linear resource `{st.name}` declared here", role="definition"),
+                        ),
+                        facts={"variable": st.name, "function": self._fn_name},
+                    )
 
     def _analyze_if_expr(
         self, expr: IfExpr, *, cur_reg: int, allow_hoist: bool
@@ -3571,6 +3611,7 @@ class _QttRegionAnalyzer:
             "row_method",
             "view_method",
             "run_phases",
+            "run_until_idle",
         ):
             if isinstance(callee, FieldExpr):
                 self._analyze_expr(callee.target, cur_reg=cur_reg, consume=False)
@@ -3752,6 +3793,7 @@ class _QttRegionAnalyzer:
 
 def analyze_qtt_regions(prog: Program, tc: TypeCheckResult) -> QttRegionReport:
     """Run Pass 2 (QTT {0,1,ω}, region inference wfIn d, and structured concurrency)."""
+    prog = with_phase_fns(prog, tc)
     return _QttRegionAnalyzer(prog, tc).analyze()
 
 

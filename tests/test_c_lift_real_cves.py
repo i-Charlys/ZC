@@ -681,7 +681,7 @@ fn main() -> i32 {
     p.c_len = 2u64
     root := parse_value(&pool, &p, empty_arr[0..2], 4112)
     v := cjson_first_child_val(&pool, root)
-    cjson_delete(&pool, root)
+    cjson_delete(&pool, root, 4112)
     if v != 0 {
         return 1i32
     }
