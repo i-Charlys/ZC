@@ -54,7 +54,7 @@ Deux lignes trompent si on s'arrête au tableau :
 | arbre_petit | 1,8 fois Rust, 1,55 fois C à procédé égal | | récursion avec budget de profondeur, index au lieu de pointeurs |
 | interp_petit | 1,31 fois | C | pas encore cherchée |
 | lz | 1,2 à 1,4 fois | Rust et C | pas encore cherchée |
-| creuses_petit | 1,26 fois | C | pas encore cherchée (confirmé avec dix fois plus de tours) |
+| creuses_petit | 1,26 fois | C | surtout le rangement des tableaux en mémoire, voir plus bas |
 
 ## Ce que ZC a refusé ou mal compilé
 
@@ -85,3 +85,41 @@ Deux causes, toutes deux dans le C généré (clang n'était pas touché) :
 
 Une `enum` dont deux variantes mettent des types différents à la même position
 garde sa `union`, et reste probablement lente avec gcc : pas mesuré.
+
+## D'où vient l'écart de `creuses_petit`
+
+Mesures à part, médiane de 7, sur le C généré par ZC retouché à la main.
+
+| version | gcc | clang |
+|---|---|---|
+| C d'origine, un `malloc` par tableau | 298 | 282 |
+| C dont tous les tableaux viennent d'une seule zone (`creuses_arene.c`) | 350 | 346 |
+| ZC | 404 | 358 |
+| ZC, contrôles sur les index de colonne retirés | 394 | 350 |
+| ZC, tous les contrôles d'index retirés | 375 | 339 |
+
+- À rangement égal, ZC avec clang est à 1,03 fois C. La cause précise de l'effet
+  du rangement n'est pas identifiée : espacer les tableaux, les prendre dans le
+  tas ou par `mmap` n'y change rien, et il vient des tableaux de travail
+  (`acc`, `seen`) et de sortie.
+- Les contrôles d'index pèsent 5 à 7 %. Garder le maximum des colonnes pour
+  n'en faire qu'un par bloc ne rendrait que 2 % ici : non fait.
+- gcc juge la boucle de calcul peu exécutée, parce que sa fonction n'est appelée
+  qu'une fois, et ne cherche pas à la vectoriser. Marquer `hot` les fonctions à
+  boucles gagne 25 ms ici mais perd ailleurs (`interp_petit` de 239 à 257) :
+  non retenu.
+
+## Sur la branche commune
+
+Les deux séries relancées avec le compilateur de `claude/project-thread-c0dht7`
+à 9e6b3eb, puis chaque programme ZC alterné 7 fois contre celui de cette
+branche. Pas de gêne entre les gains : tout est à moins de 6 % (ou 5 ms), sauf
+
+- `formes` avec gcc (894 et 930 ms contre 54 et 231) : la correction b327750
+  n'y est pas encore ;
+- `mots_petit` (286 contre 271 avec gcc, 285 contre 253 avec clang) : la
+  branche commune n'a pas encore 185f3c6, le contrôle unique des découpes.
+  En l'ajoutant seul à la branche commune, on retombe à 260 et 253.
+
+La réponse de `ncorps_petit` diffère toujours entre les versions qui fusionnent
+multiplication et addition et les autres, comme noté dans la première série.
