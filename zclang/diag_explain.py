@@ -546,6 +546,15 @@ _RAW_EXPLANATIONS: List[ErrorExplanation] = [
         fix="Add the capability to `#[caps(...)]`, or move the host access out of the restricted function.",
     ),
     ErrorExplanation(
+        code="E5303",
+        title="Seen before the exact answer",
+        category="Capabilities",
+        cause="What follows `ahead(p, decide, then)` runs before the exact answer is known, and may be thrown away. It wrote memory it does not own, used a table, `raw {}`, a C function, a function value or a parallel construct, or returned a view.",
+        bad="import \"std/io\"\nimport \"std/guess\"\nfn main() -> i64 { ahead(Probable { guess: true }, || Exact { yes: true }, |y| { print_i64(c\"y\", 1); 0 }) }",
+        good="import \"std/io\"\nimport \"std/guess\"\nfn main() -> i64 { r := ahead(Probable { guess: true }, || Exact { yes: true }, |y| y ? 1 : 0); print_i64(c\"y\", r); 0 }",
+        fix="Return a value from what follows, and write, print or send it once `ahead` has returned.",
+    ),
+    ErrorExplanation(
         code="E5401",
         title="Phase reads undeclared table column",
         category="Relational & Phases",

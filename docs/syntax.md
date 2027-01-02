@@ -434,7 +434,7 @@ Inside `raw { ... }`, `raw_slice(ptr, len)` makes a slice over memory the progra
 
 `std/span` (Linux) holds lists on reserved virtual memory: `span_new(room)`, `span_file(path, extra)`, and `span_computed(len, rule, src)`, where a named `#[caps()] fn rule(out: u8[], at: u64, src: const u8[])` fills a block the first time it is read. Appending never moves a list.
 
-`std/flow` (Linux) reads a file, or the files of a folder in name order, with several requests in flight: `flow_open(path)`, `flow_read(f, buf)` (the next whole lines, 0 at the end), `flow_close(f)`. The bytes come in the order one `read()` pass gives them, so any loop is allowed; 32 requests for a folder, doubled up to 128 while that brings more bytes, and fewer for one file; halved if the bytes then come much slower. A read that fails, or a file changed or shortened while being read, is an error. A `flow_read` loop that only adds up is moved into the reading threads by the compiler, without a change to the program (`zclang/flow_loops.py`): `for … in 0..1000000 { n := flow_read(f, buf)?; if n == 0i64 => stop; total += g(buf[0..n]) }`. The body may loop and call functions; it must only add (`x += e` or `x = x +% e`) into `u64` locals of the function, read nothing else from outside the loop, use `buf` only as `buf[i]` or `buf[a..b]` and nowhere after, not leave the loop, reach no `table`, and be what a `#[caps()] fn` may do. Each reader then runs it on the lines it has just read, so the text is cut between lines at other places, which `flow_read` never promised. Otherwise the loop runs as written and warning `W5002` says which of these it broke. `flow_open_any(path)` is for a result that does not depend on which file comes first: it hands out a folder's files, whole, by inode number, which is often close to the order the disk holds them.
+`std/flow` (Linux) reads a file, or the files of a folder in name order, with several requests in flight: `flow_open(path)`, `flow_read(f, buf)` (the next whole lines, 0 at the end), `flow_close(f)`. The bytes come in the order one `read()` pass gives them, so any loop is allowed; 32 requests for a folder, doubled up to 128 while that brings more bytes, and fewer for one file; halved if the bytes then come much slower. A file or a folder mostly not in memory is read around it (`O_DIRECT`), a folder's small files one to a reader; a loop that only adds up then takes them by inode number. A read that fails, or a file changed or shortened while being read, is an error. A `flow_read` loop that only adds up is moved into the reading threads by the compiler, without a change to the program (`zclang/flow_loops.py`): `for … in 0..1000000 { n := flow_read(f, buf)?; if n == 0i64 => stop; total += g(buf[0..n]) }`. The body may loop and call functions; it must only add (`x += e` or `x = x +% e`) into `u64` locals of the function, read nothing else from outside the loop, use `buf` only as `buf[i]` or `buf[a..b]` and nowhere after, not leave the loop, reach no `table`, and be what a `#[caps()] fn` may do. Each reader then runs it on the lines it has just read, so the text is cut between lines at other places, which `flow_read` never promised. Otherwise the loop runs as written and warning `W5002` says which of these it broke. `flow_open_any(path)` is for a result that does not depend on which file comes first: it hands out a folder's files, whole, by inode number, which is often close to the order the disk holds them.
 
 ### 7.1 `assert` & Seeded Tests
 
@@ -581,6 +581,24 @@ A project can limit code it did not write, without editing it, under `[caps]` in
 ```
 
 Keys are files or directories, and the most specific one wins. Every function defined there is held to the list, with what it calls. A library may still call the functions the program passes to it. `csource`, `cimport` and `link` need `ffi`. `zc build`, `zc test` and `zc run` check it in a project; compiling a single file does not read `zc.toml`.
+
+### Going ahead of the exact answer: `ahead`
+
+`std/guess` has two types: `Probable` rests on part of the data and `Exact` on all of it. One is never passed for the other (`E2001`); turning one into the other takes a written gesture, such as `Exact { yes: p.guess }`.
+
+`ahead(p, decide, then)` runs `then(p.guess)` on a second thread while `decide()` finds the `Exact` answer. Its value is the one `then(decide().yes)` gives: the speculative result is kept when the guess held, otherwise `then` runs again with the exact answer. A trap in the speculative run ends that run only; the program traps if the run with the exact answer does.
+
+```zc
+import "std/guess"
+
+fn answer(data: const u8[], sure: Probable) -> u64 {
+    ahead(sure, || Exact { yes: count(data) >= 1000u64 }, |yes| summarize(data, yes))
+}
+```
+
+`then` may change nothing outside itself (`E5303`): it takes no writable view from the enclosing function, uses no table, no `raw`, no C function but libm, no function value and no parallel construct, and returns a value of its own (no view). `decide` takes no writable view either, since it runs at the same time; it may read files. Both are closures. What the program prints, writes or sends, it does after `ahead` returns.
+
+The wait drops only when `then` has something to do while `decide` waits, on a disk or on another core. A wrong guess costs nothing more as long as the discarded run is shorter than the decision plus the run that replaces it. Figures: `benchmarks/avance/LISEZMOI.md`.
 
 ---
 
@@ -907,6 +925,7 @@ Run `zc explain <CODE>` (or `zc explain --list`) for full details and quick fixe
 | `E5001`–`E5106` | AARA, Farkas & GPU | `E5001` stack bound, `E5101` `par for` data race, `E5102` reduction determinism, `E5105`/`E5106` GPU admissibility |
 | `E5201`–`E5205` | Static Contracts | `E5201`–`E5204` violated `requires`/`ensures`/`invariant`/`decreases`, `E5205` unproved under `--strict` |
 | `E5301` | Determinism | Non-deterministic effect inside `#[deterministic]` |
+| `E5303` | Ahead | Something in `ahead` could be seen before the exact answer |
 | `E5401`–`E5404` | Relational Tables & Phases | `E5401`/`E5402` undeclared read/write, `E5403` state invariant, `E5404` bad transition/view |
 | `E5501`–`E5503` | FFI Bridge | `E5501` non-C-ABI type, `E5502` missing `restrict`, `E5503` unbounded raw pointer |
 | `E5601`–`E5604` | Ultra-Memory Engine | `E5601` `#[ram_budget]` exceeded, `E5602`–`E5604` `@virtual` / catalytic constraints |

@@ -1,0 +1,19 @@
+// std/guess.zc — an answer that may be wrong and an answer that may not.
+//
+// `Probable` rests on part of the data; `Exact` rests on all of it, or on a
+// proof. They are two types, so one is never passed for the other. Turning a
+// `Probable` into an `Exact` takes a written gesture: `Exact { yes: p.guess }`.
+//
+// `ahead(p, decide, then)` is built into the compiler: it runs `then(p.guess)`
+// on a second thread while `decide()` finds the `Exact` answer, and runs
+// `then` again only if the answer differs. Its result is what
+// `then(decide().yes)` gives. `then` may change nothing outside itself (E5303):
+// write files, print or send with the value `ahead` returns.
+
+pub struct Probable {
+    pub guess: bool
+}
+
+pub struct Exact {
+    pub yes: bool
+}
