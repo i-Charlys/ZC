@@ -5,6 +5,7 @@ extern "C" {
     fn zc_std_stdout_write(data: *u8, len: i64) -> i64
     fn zc_std_stderr_write(data: *u8, len: i64) -> i64
     fn zc_std_stdin_read(buf: *u8, cap: i64) -> i64
+    fn zc_std_stdin_read_some(buf: *u8, cap: i64) -> i64
 }
 
 pub fn print_i64(label: cstr, val: i64) {
@@ -43,8 +44,21 @@ pub fn stderr_writeln(data: const u8[]) -> u32 ! i32 {
     Ok(n + 1u32)
 }
 
+// Fills `buf`: it waits for `buf.len` bytes, or for the input to end. 0 is the end.
 pub fn stdin_read(buf: u8[]) -> u32 ! i32 {
     rc := zc_std_stdin_read(as_mut_bytes_ptr(buf), buf.len)
+    if rc < 0 {
+        Err(rc as i32)
+    } else {
+        Ok(rc as u32)
+    }
+}
+
+// Returns what has arrived, up to `buf.len`, without waiting to fill it: for a program
+// that answers while its input is still open. 0 is the end. On Windows it waits like
+// `stdin_read`.
+pub fn stdin_read_some(buf: u8[]) -> u32 ! i32 {
+    rc := zc_std_stdin_read_some(as_mut_bytes_ptr(buf), buf.len)
     if rc < 0 {
         Err(rc as i32)
     } else {

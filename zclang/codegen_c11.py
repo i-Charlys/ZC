@@ -3343,6 +3343,23 @@ class _C11Codegen:
             )
         return self._type_names[key]
 
+    def _payload_slots(self, einfo) -> Optional[List[str]]:
+        """The C type at each payload position, when no two variants disagree on one."""
+        slots: List[str] = []
+        for v in einfo.variants:
+            for i, pt in enumerate(v.payload_types):
+                c = self._c_val_type(pt)
+                if i == len(slots):
+                    slots.append(c)
+                elif slots[i] != c:
+                    return None
+        return slots or None
+
+    def _variant_field(self, einfo, variant_c: str, i: int) -> str:
+        """Where payload `i` of a variant lives in its C enum."""
+        holder = "v_any" if self._payload_slots(einfo) is not None else f"v_{variant_c}"
+        return f"u.{holder}.f{i}"
+
     def _enum_is_int_backed(self, ename: str) -> bool:
         einfo = self.tc.enums.get(ename)
         return einfo is not None and einfo.underlying_type is not None and ename not in self.fbip_enums
@@ -4697,26 +4714,33 @@ class _C11Codegen:
                 )
             return
 
-        union_variants: List[str] = []
-        for v in einfo.variants:
-            if not v.payload_types:
-                continue
-            vfields = [
-                f"            {self._c_val_type(pt)} f{i};"
-                for i, pt in enumerate(v.payload_types)
-            ]
-            union_variants.append(
-                f"        struct {{\n"
-                + "\n".join(vfields)
-                + f"\n        }} v_{_mangle_ident(v.name)};"
-            )
+        slots = self._payload_slots(einfo)
+        if slots is not None:
+            # every variant keeps the same type at each position, so one struct holds
+            # them all in the layout the union would have. gcc splits a struct into
+            # its fields but not a union, which it copied whole after narrow stores.
+            fields = "\n".join(f"            {c} f{i};" for i, c in enumerate(slots))
+            body = f"    struct {{\n        struct {{\n{fields}\n        }} v_any;\n    }} u;\n"
+        else:
+            union_variants: List[str] = []
+            for v in einfo.variants:
+                if not v.payload_types:
+                    continue
+                vfields = [
+                    f"            {self._c_val_type(pt)} f{i};"
+                    for i, pt in enumerate(v.payload_types)
+                ]
+                union_variants.append(
+                    f"        struct {{\n"
+                    + "\n".join(vfields)
+                    + f"\n        }} v_{_mangle_ident(v.name)};"
+                )
+            body = "    union {\n" + "\n".join(union_variants) + "\n    } u;\n"
         self._type_defs.append(
             f"typedef struct {cname} {{\n"
             f"    uint32_t tag;\n"
-            f"    union {{\n"
-            + "\n".join(union_variants)
-            + f"\n    }} u;\n"
-            f"}} {cname};"
+            + body
+            + f"}} {cname};"
         )
         for v in einfo.variants:
             vname_m = _mangle_ident(v.name)
@@ -4732,7 +4756,7 @@ class _C11Codegen:
                     for i, pt in enumerate(v.payload_types)
                 )
                 assigns = "\n".join(
-                    f"    r.u.v_{vname_m}.f{i} = f{i};"
+                    f"    r.{self._variant_field(einfo, vname_m, i)} = f{i};"
                     for i in range(len(v.payload_types))
                 )
                 self._helper_defs.append(
@@ -11326,9 +11350,7 @@ class _C11Codegen:
             return f"{h.ptr_c}[(size_t)({idx_val})]"
         out = self._fresh_tmp("el")
         self._emit_line(f"{h.elem_c} {out};")
-        self._emit_line(
-            f"memcpy(&{out}, {h.ptr_c} + (size_t)({idx_val}) * sizeof({h.elem_c}), sizeof({h.elem_c}));"
-        )
+        self._emit_elem_load(out, f"{h.ptr_c} + (size_t)({idx_val}) * sizeof({h.elem_c})", h.elem_c)
         return out
 
     def _emit_hoisted_store(
@@ -11343,9 +11365,7 @@ class _C11Codegen:
             return
         etmp = self._fresh_tmp("setv")
         self._emit_line(f"{h.elem_c} {etmp} = {rhs_val};")
-        self._emit_line(
-            f"memcpy({h.ptr_c} + (size_t)({idx_val}) * sizeof({h.elem_c}), &{etmp}, sizeof({h.elem_c}));"
-        )
+        self._emit_elem_store(f"{h.ptr_c} + (size_t)({idx_val}) * sizeof({h.elem_c})", etmp, h.elem_c)
 
     def _emit_unboxed_view_load(
         self, vb: _VarBinding, elem_ty: Type, idx_val: str, *, elide_check: bool = False
@@ -11359,9 +11379,7 @@ class _C11Codegen:
             return f"{vb.c_name}.data[(size_t)({idx_val})]"
         out = self._fresh_tmp("el")
         self._emit_line(f"{elem_c} {out};")
-        self._emit_line(
-            f"memcpy(&{out}, {vb.c_name}.data + (size_t)({idx_val}) * sizeof({elem_c}), sizeof({elem_c}));"
-        )
+        self._emit_elem_load(out, f"{vb.c_name}.data + (size_t)({idx_val}) * sizeof({elem_c})", elem_c)
         return out
 
     def _emit_unboxed_view_store(
@@ -11377,9 +11395,7 @@ class _C11Codegen:
             return
         etmp = self._fresh_tmp("setv")
         self._emit_line(f"{elem_c} {etmp} = {rhs_val};")
-        self._emit_line(
-            f"memcpy({vb.c_name}.data + (size_t)({idx_val}) * sizeof({elem_c}), &{etmp}, sizeof({elem_c}));"
-        )
+        self._emit_elem_store(f"{vb.c_name}.data + (size_t)({idx_val}) * sizeof({elem_c})", etmp, elem_c)
 
     @staticmethod
     def _fits_int_type(val: int, ty: Type) -> bool:
@@ -15623,9 +15639,7 @@ class _C11Codegen:
                     elem_c = self._c_val_type(arr_ty.elem)
                     etmp = self._fresh_tmp("setv")
                     self._emit_line(f"{elem_c} {etmp} = {rhs_val};")
-                    self._emit_line(
-                        f"memcpy({data_expr} + (size_t)({idx_val}) * sizeof({elem_c}), &{etmp}, sizeof({elem_c}));"
-                    )
+                    self._emit_elem_store(f"{data_expr} + (size_t)({idx_val}) * sizeof({elem_c})", etmp, elem_c)
                 else:
                     self._emit_line(f"{data_expr}[(size_t)({idx_val})] = {rhs_val};")
                 if fa_assign_commit is not None:
@@ -15650,9 +15664,7 @@ class _C11Codegen:
                     elem_c = self._c_val_type(arr_ty.elem)
                     etmp = self._fresh_tmp("setv")
                     self._emit_line(f"{elem_c} {etmp} = {rhs_val};")
-                    self._emit_line(
-                        f"memcpy({stmp}.data + (size_t)({idx_val}) * sizeof({elem_c}), &{etmp}, sizeof({elem_c}));"
-                    )
+                    self._emit_elem_store(f"{stmp}.data + (size_t)({idx_val}) * sizeof({elem_c})", etmp, elem_c)
                 return
             arr_vb = self._resolve_var_binding(stmt.target.target)
             assert isinstance(arr_ty, VarArrayTy)
@@ -15828,6 +15840,40 @@ class _C11Codegen:
             message="unsupported lvalue target in C11 emission",
             span=target.span,
         )
+
+    def _copy_by_field(self, elem_c: str) -> bool:
+        """Whether one element is a struct holding a data enum, which gcc reloads
+        wrong-sized when copied whole. Other structs are cheaper as one memcpy."""
+        def holds(ty) -> bool:
+            if isinstance(ty, FixedArrayTy):
+                return holds(ty.elem)
+            if isinstance(ty, EnumTy):
+                einfo = self.tc.enums.get(ty.name)
+                return einfo is not None and any(v.payload_types for v in einfo.variants)
+            if isinstance(ty, StructTy):
+                sinfo = self.tc.structs.get(ty.name)
+                return sinfo is not None and any(holds(f.ty) for f in sinfo.fields)
+            return False
+
+        return any(
+            elem_c == f"ZcStruct_{_mangle_ident(name)}" and holds(StructTy(name))
+            for name in self.tc.structs
+        )
+
+    def _emit_elem_load(self, out: str, addr: str, elem_c: str) -> None:
+        """Read one element out of a byte buffer into the local `out`."""
+        if self._copy_by_field(elem_c):
+            # gcc splits an assignment into its fields but keeps a memcpy whole
+            self._emit_line(f"ZC_RT_LOAD({out}, {addr});")
+        else:
+            self._emit_line(f"memcpy(&{out}, {addr}, sizeof({elem_c}));")
+
+    def _emit_elem_store(self, addr: str, val: str, elem_c: str) -> None:
+        """Write the local `val` into a byte buffer."""
+        if self._copy_by_field(elem_c):
+            self._emit_line(f"ZC_RT_STORE({addr}, {val});")
+        else:
+            self._emit_line(f"memcpy({addr}, &{val}, sizeof({elem_c}));")
 
     def _emit_slice_field_elem(self, expr: IndexExpr) -> Optional[str]:
         """`s[i].field[k]` on a struct slice: memcpy the one element, not the struct."""
@@ -16746,9 +16792,7 @@ class _C11Codegen:
                     elem_c = self._c_val_type(arr_ty.elem)
                     out = self._fresh_tmp("el")
                     self._emit_line(f"{elem_c} {out};")
-                    self._emit_line(
-                        f"memcpy(&{out}, {data_expr} + (size_t)({idx_val}) * sizeof({elem_c}), sizeof({elem_c}));"
-                    )
+                    self._emit_elem_load(out, f"{data_expr} + (size_t)({idx_val}) * sizeof({elem_c})", elem_c)
                     return out
                 if is_cimport_raw and isinstance(arr_ty.elem, FixedArrayTy):
                     out = self._fresh_tmp("cfarr")
@@ -16775,9 +16819,7 @@ class _C11Codegen:
                 elem_c = self._c_val_type(arr_ty.elem)
                 out = self._fresh_tmp("el")
                 self._emit_line(f"{elem_c} {out};")
-                self._emit_line(
-                    f"memcpy(&{out}, {stmp}.data + (size_t)({idx_val}) * sizeof({elem_c}), sizeof({elem_c}));"
-                )
+                self._emit_elem_load(out, f"{stmp}.data + (size_t)({idx_val}) * sizeof({elem_c})", elem_c)
                 return out
             arr_vb = self._resolve_var_binding(expr.target)
             assert isinstance(arr_ty, VarArrayTy)
@@ -16792,20 +16834,39 @@ class _C11Codegen:
             elem_c = self._c_val_type(res_ty.elem)
             base_s = self._emit_buf_as_slice(expr.target, res_ty, target_c_type=c_ty)
             start_val = self._emit_expr(expr.start)
-            end_val = self._emit_expr(expr.end)
-            start_u = self._fresh_tmp("slst")
-            end_u = self._fresh_tmp("slen")
-            self._emit_line(f"uint64_t {start_u} = (uint64_t)({start_val});")
-            self._emit_line(f"uint64_t {end_u} = (uint64_t)({end_val});")
-            if expr.inclusive:
+            proven = not expr.inclusive and self._farkas_try_subslice_bounds(
+                expr.target, expr.start, expr.end
+            )
+            width = None if expr.inclusive or proven else self._subslice_width(expr.start, expr.end)
+            if width is not None:
+                # `a[x..x + n]`: one test stands for the overflow check of `x + n` and
+                # both bound checks. It passes exactly when `0 <= x`, `0 <= n` and
+                # `x + n <= len`, which is when those three pass.
+                width_val = self._emit_expr(width)
+                start_u = self._fresh_tmp("slst")
+                width_u = self._fresh_tmp("slwd")
+                end_u = self._fresh_tmp("slen")
+                self._emit_line(f"uint64_t {start_u} = (uint64_t)({start_val});")
+                self._emit_line(f"uint64_t {width_u} = (uint64_t)({width_val});")
                 self._emit_line(
-                    f"if (ZC_RT_UNLIKELY({start_u} > {end_u} || {end_u} >= (uint64_t)({base_s}).len)) {{ "
-                    "zc_rt_trap(\"subslice OOB\", 0u, 0u); }"
+                    f"zc_rt_check_span({start_u}, {width_u}, (uint64_t)({base_s}).len, \"subslice OOB\");"
                 )
-            elif not self._farkas_try_subslice_bounds(expr.target, expr.start, expr.end):
-                self._emit_line(
-                    f"zc_rt_check_subslice({start_u}, {end_u}, (uint64_t)({base_s}).len, \"subslice OOB\");"
-                )
+                self._emit_line(f"uint64_t {end_u} = {start_u} + {width_u};")
+            else:
+                end_val = self._emit_expr(expr.end)
+                start_u = self._fresh_tmp("slst")
+                end_u = self._fresh_tmp("slen")
+                self._emit_line(f"uint64_t {start_u} = (uint64_t)({start_val});")
+                self._emit_line(f"uint64_t {end_u} = (uint64_t)({end_val});")
+                if expr.inclusive:
+                    self._emit_line(
+                        f"if (ZC_RT_UNLIKELY({start_u} > {end_u} || {end_u} >= (uint64_t)({base_s}).len)) {{ "
+                        "zc_rt_trap(\"subslice OOB\", 0u, 0u); }"
+                    )
+                elif not proven:
+                    self._emit_line(
+                        f"zc_rt_check_subslice({start_u}, {end_u}, (uint64_t)({base_s}).len, \"subslice OOB\");"
+                    )
             sub_s = self._fresh_tmp("subsl")
             base_nonnull = isinstance(self.tc.type_of(expr.target), FixedArrayTy) or isinstance(expr.target, BytesLitExpr)
             if res_ty.elem == U8_TY:
@@ -16854,6 +16915,39 @@ class _C11Codegen:
             message=f"unsupported expression `{type(expr).__name__}` in C11 codegen",
             span=expr.span,
         )
+
+    def _subslice_width(self, start: Expr, end: Expr) -> Optional[Expr]:
+        """`n` when `end` is written `start + n` on 64-bit integers, both free of
+        effects, so that reading `start` once stands for reading it twice."""
+        if not (isinstance(end, BinExpr) and end.op == "+"):
+            return None
+        # a narrower `start + n` can overflow its type while still fitting the slice
+        if self.tc.type_of(end) not in (I64_TY, U64_TY):
+            return None
+
+        def same(a: Expr, b: Expr) -> bool:
+            if type(a) is not type(b):
+                return False
+            if isinstance(a, IdentExpr):
+                return a.name == b.name
+            if isinstance(a, LitExpr):
+                return a.value == b.value
+            if isinstance(a, FieldExpr):
+                return a.field == b.field and same(a.target, b.target)
+            if isinstance(a, IndexExpr):
+                return same(a.target, b.target) and same(a.index, b.index)
+            return False
+
+        def plain(e: Expr) -> bool:
+            if isinstance(e, (IdentExpr, LitExpr)):
+                return True
+            if isinstance(e, FieldExpr):
+                return plain(e.target)
+            return isinstance(e, IndexExpr) and plain(e.target) and plain(e.index)
+
+        if same(start, end.left) and plain(end.right):
+            return end.right
+        return None
 
     def _emit_vararray_get(self, arr_vb: _VarBinding, arr_ty: VarArrayTy, idx_expr: Expr, idx_val: str) -> str:
         elem_c = self._c_val_type(arr_ty.elem)
@@ -17509,7 +17603,7 @@ class _C11Codegen:
                 return f"(({scrut_expr}) == ZC_TAG_{ename_m}_{vname_m})"
             head_c = f"(({scrut_expr}).tag == ZC_TAG_{ename_m}_{vname_m})"
             sub_parts = [
-                self._pattern_cond(sp, f"({scrut_expr}).u.v_{vname_m}.f{idx}", pt)
+                self._pattern_cond(sp, f"({scrut_expr}).{self._variant_field(self.tc.enums[ty.name], vname_m, idx)}", pt)
                 for idx, (sp, pt) in enumerate(zip(pat.args, vinfo.payload_types))
             ]
             sub_parts = [p for p in sub_parts if p != "true"]
@@ -17579,7 +17673,7 @@ class _C11Codegen:
                 return
 
             for idx, (sp, pt) in enumerate(zip(pat.args, vinfo.payload_types)):
-                self._emit_pattern_binds(sp, f"({scrut_expr}).u.v_{vname_m}.f{idx}", pt)
+                self._emit_pattern_binds(sp, f"({scrut_expr}).{self._variant_field(self.tc.enums[ty.name], vname_m, idx)}", pt)
 
     # ------------------------------------------------------------------
     # Calls & Built-ins

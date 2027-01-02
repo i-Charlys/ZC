@@ -1,0 +1,77 @@
+import "std/io"
+import "std/lines"
+import "std/env"
+import "std/fmt"
+import "std/string"
+
+// the library has no sleep
+extern "C" {
+    fn usleep(us: u32) -> i32
+}
+
+fn pair(out: &FmtBuf, a: i64, b: i64) -> i32 ! i32 {
+    fmt_reset(&out)
+    _a := fmt_push_i64(&out, a)
+    _b := fmt_push_byte(&out, ' ')
+    _c := fmt_push_i64(&out, b)
+    _d := fmt_push_byte(&out, '\n')
+    stdout_write(out.data[0..out.len])?
+    Ok(0i32)
+}
+
+fn total(out: &FmtBuf, a: i64, b: i64) -> i32 ! i32 {
+    stdout_write(b"total ")?
+    pair(&out, a, b)
+}
+
+fn lines(out: &FmtBuf, filtering: bool) -> i32 ! i32 {
+    buf := [0u8; 65536]
+    r := line_reader()
+    n := 0
+    sum := 0
+    for _n in 0..1000000000 {
+        at := stdin_next_line(&r, buf)?
+        if at.len < 0 { stop }
+        line := buf[at.at..at.at + at.len]
+        space := str_find_byte(line, ' ')
+        if filtering {
+            key := str_parse_i64(line[0..space])?
+            if key % 4 == 0 {
+                fmt_reset(&out)
+                _a := fmt_push_bytes(&out, line)
+                _b := fmt_push_byte(&out, '\n')
+                stdout_write(out.data[0..out.len])?
+            }
+        } else {
+            sum += str_parse_i64(line[space + 1..line.len])?
+            if n % 100 == 0 { pair(&out, n + 1, sum)? }
+            n += 1
+        }
+    }
+    if !filtering { total(&out, n, sum)? }
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arg := [0u8; 16]
+    n := i64(arg_copy(1i32, arg)?)
+    mode := arg[0..n]
+    out := fmt_new()
+    if str_eq(mode, b"lente") {
+        v := 0
+        for _batch in 0..100 {
+            for _i in 0..20 {
+                pair(&out, v, v * 7919 % 1000)?
+                v += 1
+            }
+            _s := usleep(5000u32)
+        }
+    } else if str_eq(mode, b"rapide") {
+        for v in 0..2000000 { pair(&out, v, v * 7919 % 1000)? }
+    } else {
+        _r := lines(&out, str_eq(mode, b"filtre"))?
+    }
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

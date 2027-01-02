@@ -1,0 +1,63 @@
+// std/lines.zc: lines of standard input, each one as soon as it has arrived.
+// Apart from std/io so that only the programs that read lines carry it.
+
+import "std/io"
+
+// Lines as they arrive. `buf` holds the input, so a line and its '\n' must fit in it.
+//
+//     r := line_reader()
+//     for _n in 0..LIMIT {
+//         line := stdin_next_line(&r, buf)?
+//         if line.len < 0 { stop }
+//         use(buf[line.at..line.at + line.len])
+//     }
+pub struct LineReader {
+    start: i64 // first byte not yet given out
+    seen: i64 // no '\n' between `start` and here
+    fill: i64 // bytes held
+    ended: bool
+}
+
+pub struct Line {
+    pub at: i64
+    pub len: i64 // without the '\n'; -1 once the input has ended
+}
+
+pub fn line_reader() -> LineReader {
+    LineReader { start: 0, seen: 0, fill: 0, ended: false }
+}
+
+// The next line, as soon as it has arrived. It stays in `buf` until the next call.
+// A last line without '\n' is given too. A line longer than `buf` is an error.
+pub fn stdin_next_line(r: &LineReader, buf: u8[]) -> Line ! i32 {
+    // each round returns or takes at least one byte
+    for _round in 0..buf.len + 2 {
+        for i in r.seen..r.fill {
+            if buf[i] == '\n' {
+                line := Line { at: r.start, len: i - r.start }
+                r.start = i + 1
+                r.seen = i + 1
+                return Ok(line)
+            }
+        }
+        r.seen = r.fill
+        if r.ended {
+            if r.start == r.fill => return Ok(Line { at: 0, len: -1 })
+            last := Line { at: r.start, len: r.fill - r.start }
+            r.start = r.fill
+            return Ok(last)
+        }
+        // bring the unfinished line to the front, then ask for more
+        rest := r.fill - r.start
+        if r.start > 0 {
+            for k in 0..rest { buf[k] = buf[r.start + k] }
+        }
+        r.start = 0
+        r.seen = rest
+        r.fill = rest
+        if rest == buf.len => return Err(-34i32)
+        got := i64(stdin_read_some(buf[rest..buf.len])?)
+        if got == 0 { r.ended = true } else { r.fill += got }
+    }
+    Err(-5i32)
+}

@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -197,7 +198,8 @@ def test_same_output_and_same_trap() -> None:
         assert (on.stdout, on.returncode, on.stderr) == (off.stdout, off.returncode, off.stderr)
 
         # Small tables are skipped at run time, so force every hint on and run it under sanitizers.
-        cc = detect_c_compiler("auto")
+        # gcc first: a clang install may come without the sanitizer runtime
+        cc = detect_c_compiler("gcc" if shutil.which("gcc") else "auto")
         forced = work / "forced"
         subprocess.run([cc, "-std=c11", "-O1", "-g", "-fsanitize=undefined", "-fno-sanitize-recover=all",
                         "-Wall", "-Wextra", "-Werror", "-Wpedantic", "-DZC_PF_MIN_BYTES=0",

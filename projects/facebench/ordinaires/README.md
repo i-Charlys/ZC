@@ -122,3 +122,24 @@ le C que ZC génère aujourd'hui le temps ne bouge pas. Le gain (environ 100 ms
 sur 3 millions de chaînes) n'apparaît qu'avec un comparateur écrit à la main en
 C, sans les contrôles des deux tranches `text[a..b]`. Il faudrait d'abord
 alléger ces tranches, puis reprendre la passe.
+
+## Découpes `a[x..x+n]`
+
+La plupart des découpes étaient déjà prouvées sûres et sans contrôle. Quand les
+bornes viennent des données, il restait une addition contrôlée et deux
+comparaisons ; `a[x..x+n]` sur des entiers de 64 bits n'a plus qu'un test, qui
+passe exactement dans les mêmes cas (`tests/test_subslice_span.py`).
+
+Nouvelle mesure des deux programmes de texte, après fusion de `main` :
+
+| programme | C gcc | C clang | Rust | ZC gcc | ZC clang |
+|---|---|---|---|---|---|
+| chaines_petit | 208 | 205 | 54 | 96 | 99 |
+| chaines_grand | 1014 | 971 | 338 | 674 | 652 |
+| mots_petit | 194 | 197 | 218 | 274 | 256 |
+| mots_grand | 1026 | 1030 | 2336 | 1161 | 1108 |
+
+Un autre fil a depuis écrit `std/strsort` (pas encore dans cette branche) et
+mesure 274 ms sur 3 millions de chaînes. C'est un autre algorithme (tri à trois
+voies sur des morceaux de 7 octets gardés à côté) avec un mot de mémoire de plus
+par chaîne : ce n'est pas la même comparaison avec C et Rust que ci-dessus.

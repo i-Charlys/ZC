@@ -306,21 +306,97 @@ int64_t zc_std_stderr_write(uint8_t *data, int64_t len) {
     return (int64_t)written;
 }
 
-int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap) {
-    if (cap < 0) {
+#ifndef _WIN32
+/* Both stdin calls go through this buffer, so a program may use them in turn. */
+static uint8_t zc_stdin_held[65536];
+static size_t zc_stdin_at, zc_stdin_end;
+static bool zc_stdin_over; /* the end was seen: do not wait on a terminal again */
+
+/* What is held, or else what one read(2) brings. The caller holds the stdin lock. */
+static int64_t zc_stdin_take(uint8_t *buf, size_t cap) {
+    if (zc_stdin_at == zc_stdin_end) {
+        if (zc_stdin_over) {
+            return 0;
+        }
+        /* a large request is read in place, a small one through the buffer */
+        bool direct = cap >= sizeof zc_stdin_held;
+        ssize_t got;
+        do {
+            got = read(STDIN_FILENO, direct ? buf : zc_stdin_held,
+                       direct ? cap : sizeof zc_stdin_held);
+        } while (got < 0 && errno == EINTR);
+        if (got < 0) {
+            return -5; /* -EIO */
+        }
+        if (got == 0) {
+            zc_stdin_over = true;
+            return 0;
+        }
+        if (direct) {
+            return (int64_t)got;
+        }
+        zc_stdin_at = 0;
+        zc_stdin_end = (size_t)got;
+    }
+    size_t n = zc_stdin_end - zc_stdin_at;
+    if (n > cap) {
+        n = cap;
+    }
+    memcpy(buf, zc_stdin_held + zc_stdin_at, n);
+    zc_stdin_at += n;
+    return (int64_t)n;
+}
+#endif
+
+static int64_t zc_stdin_checked(const uint8_t *buf, int64_t cap) {
+    if (cap < 0 || (cap > 0 && buf == NULL)) {
         return -22; /* -EINVAL */
     }
-    if (cap == 0) {
-        return 0;
+    return cap;
+}
+
+/* Fills `buf`, short only at the end of the input. */
+int64_t zc_std_stdin_read(uint8_t *buf, int64_t cap) {
+    if (zc_stdin_checked(buf, cap) <= 0) {
+        return zc_stdin_checked(buf, cap);
     }
-    if (buf == NULL) {
-        return -22;
-    }
+#ifdef _WIN32
     size_t n = fread(buf, 1u, (size_t)cap, stdin);
     if (n == 0u && ferror(stdin)) {
         return -5; /* -EIO */
     }
     return (int64_t)n;
+#else
+    int64_t done = 0;
+    flockfile(stdin);
+    while (done < cap) {
+        int64_t got = zc_stdin_take(buf + done, (size_t)(cap - done));
+        if (got <= 0) {
+            if (done == 0) {
+                done = got;
+            }
+            break;
+        }
+        done += got;
+    }
+    funlockfile(stdin);
+    return done;
+#endif
+}
+
+/* Returns what has arrived without waiting to fill `buf`. Windows waits, as above. */
+int64_t zc_std_stdin_read_some(uint8_t *buf, int64_t cap) {
+#ifdef _WIN32
+    return zc_std_stdin_read(buf, cap);
+#else
+    if (zc_stdin_checked(buf, cap) <= 0) {
+        return zc_stdin_checked(buf, cap);
+    }
+    flockfile(stdin);
+    int64_t got = zc_stdin_take(buf, (size_t)cap);
+    funlockfile(stdin);
+    return got;
+#endif
 }
 
 /* =========================================================================

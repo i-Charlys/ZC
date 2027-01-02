@@ -1,0 +1,149 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+import "std/string"
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn compress(const input: u8[], out: u8[], head: i32[]) -> i64 {
+    o := 0
+    i := 0
+    lit := 0
+    n := input.len
+    for k in 0..head.len { head[k] = -1i32 }
+    for _step in 0..n {
+        if i + 4 > n { stop }
+        v := u32(input[i]) | (u32(input[i + 1]) << 8u32) | (u32(input[i + 2]) << 16u32) | (u32(input[i + 3]) << 24u32)
+        h := i64((v *% 2654435761u32) >> 17u32)
+        at := i64(head[h])
+        head[h] = i32(i)
+        len := 0
+        if at >= 0 && i - at <= 65535 {
+            for _m in 0..255 {
+                if i + len >= n || input[at + len] != input[i + len] { stop }
+                len += 1
+            }
+        }
+        if len >= 4 {
+            off := i - at
+            if lit > 0 {
+                out[o - lit - 1] = u8(lit)
+                lit = 0
+            }
+            out[o] = 0u8
+            out[o + 1] = u8(len)
+            out[o + 2] = u8(off & 255)
+            out[o + 3] = u8(off >> 8)
+            o += 4
+            i += len
+        } else {
+            // a run of literals: one count byte then up to 255 bytes
+            if lit == 0 { o += 1 }
+            out[o] = input[i]
+            o += 1
+            i += 1
+            lit += 1
+            if lit == 255 {
+                out[o - lit - 1] = u8(lit)
+                lit = 0
+            }
+        }
+    }
+    for _step in 0..4 {
+        if i >= n { stop }
+        if lit == 0 { o += 1 }
+        out[o] = input[i]
+        o += 1
+        i += 1
+        lit += 1
+        if lit == 255 {
+            out[o - lit - 1] = u8(lit)
+            lit = 0
+        }
+    }
+    if lit > 0 { out[o - lit - 1] = u8(lit) }
+    o
+}
+
+fn expand(const packed: u8[], out: u8[]) -> i64 {
+    i := 0
+    o := 0
+    for _step in 0..packed.len {
+        if i >= packed.len { stop }
+        count := i64(packed[i])
+        i += 1
+        if count > 0 {
+            for k in 0..count { out[o + k] = packed[i + k] }
+            i += count
+            o += count
+        } else {
+            len := i64(packed[i])
+            off := i64(packed[i + 1]) | (i64(packed[i + 2]) << 8)
+            i += 3
+            for k in 0..len { out[o + k] = out[o + k - off] }
+            o += len
+        }
+    }
+    o
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, repeat: i64) -> i32 ! i32 {
+    voc := [0u8; 6144]
+    vlen := [0; 512]
+    for w in 0..512 {
+        vlen[w] = i64(3u64 + next(&rng) % 8u64)
+        for j in 0..vlen[w] { voc[w * 12 + j] = 'a' + u8(next(&rng) % 26u64) }
+    }
+    in_p := arena_carve_ptr(arena, u64(n), 64u64)?
+    pk_p := arena_carve_ptr(arena, u64(n + n / 128 + 16), 64u64)?
+    bk_p := arena_carve_ptr(arena, u64(n), 64u64)?
+    hd_p := arena_carve_ptr(arena, 4u64 << 15u64, 64u64)?
+    input: u8[] := raw { raw_slice(in_p, n) }
+    packed: u8[] := raw { raw_slice(pk_p, n + n / 128 + 16) }
+    back: u8[] := raw { raw_slice(bk_p, n) }
+    head: i32[] := raw { raw_slice(hd_p, 1 << 15) }
+    i := 0
+    for _word in 0..n {
+        if i >= n { stop }
+        w := i64(next(&rng) % 512u64)
+        for j in 0..vlen[w] {
+            if i >= n { stop }
+            input[i] = voc[w * 12 + j]
+            i += 1
+        }
+        if i < n {
+            input[i] = ' '
+            i += 1
+        }
+    }
+    answer := 0
+    t := now_ns()
+    for k in 0..512 {
+        if k >= repeat { stop }
+        size := compress(input, packed, head)
+        got := expand(packed[0..size], back)
+        h := u64(size)
+        for j in 0..(got + 96) / 97 { h = h *% 31u64 +% u64(back[j * 97]) }
+        answer = if got == n && str_eq(input, back) { i64(h) } else { -1 }
+    }
+    report(name, msname, t, answer)
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 29u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"lz_petit", c"lz_petit_ms", 1 << 16, 300)?
+    _b := one(arena, &rng, c"lz_grand", c"lz_grand_ms", 1 << 26, 1)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }
