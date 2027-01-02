@@ -52,6 +52,8 @@ struct Sim {
     uint64_t ramp_left;
     uint64_t last_ps;    /* when the device last finished */
     uint64_t job_ps; /* what each send costs the device before its first row */
+    /* until it has run cold_for_ps in all, a run takes cold_percent of its time */
+    uint64_t cold_percent, cold_for_ps, ran_ps;
     /* after 20 ms idle, this many runs each take wake_ps more to finish */
     uint64_t wake_ps;
     uint32_t wake_runs, wake_left;
@@ -141,6 +143,10 @@ static uint64_t dev_send(Sim *s, uint32_t group, uint64_t first, uint64_t count,
         run = run * 14u / 10u;
     }
     run += s->job_ps;
+    if (s->cold_percent != 0u && s->ran_ps < s->cold_for_ps) {
+        run = run * s->cold_percent / 100u;
+    }
+    s->ran_ps += run;
     if (s->wake_ps != 0u) {
         if (s->now_ps > s->rest_from_ps + UINT64_C(20000000000)) {
             s->wake_left = s->wake_runs;
@@ -745,6 +751,7 @@ int main(void) {
             {{"i7 all pairs, hinted", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 0, 0, true, true, true},
             {{"hinted, 150 ms apart", 1, {16384}, {342000}, {287000}, {0}, {0}, 0}, PAIRS, 150, 0, false, false, true},
             {{"hinted, card 5x slower", 1, {16384}, {342000}, {1710000}, {0}, {0}, 0}, PAIRS, 0, 0, true, false, true},
+            {{"hinted, card 3x slower", 1, {16384}, {342000}, {1026000}, {0}, {0}, 0}, PAIRS, 0, 0, true, false, true},
             {{"hinted, slow and asleep", 1, {16384}, {342000}, {1710000}, {0}, {0}, 0}, PAIRS, 150, 0, false, false, true},
             {{"M1 bench, hinted", 1, {100000}, {260000}, {235000}, {0}, {0}, 0}, BENCH_M1, 0, 50, false, true, true},
         };
@@ -781,9 +788,8 @@ int main(void) {
                    (unsigned long long)(at[1] / (cpu / 100u * 200u)), (unsigned long long)(at[2] / (cpu / 100u * 1000u)),
                    first_use, (unsigned long long)(worst / 1000000u), (unsigned long long)(cpu / 1000000u));
             /* A hint given to a loop whose device is no faster may cost its
-             * cold start twice by call 45. */
-            assert(at[0] <= cpu * 45u + cpu * 45u / (REST[i].heavy && !REST[i].on_card ? 16u : 20u) ||
-                   (REST[i].heavy && REST[i].sleep == BENCH_M1 && at[0] <= cpu * 45u + cpu * 45u / 14u));
+             * cold start and its trials by call 45: 7.5 % here. */
+            assert(at[0] <= cpu * 45u + cpu * 45u / (REST[i].heavy ? 13u : 20u));
             assert(at[1] <= cpu * 200u + cpu * 200u / 20u);
             assert(at[2] <= cpu * 1000u + cpu * 1000u / 30u);
             if (REST[i].on_card) {
@@ -820,6 +826,34 @@ int main(void) {
                (unsigned long long)(sum / (cpu / 100u * 1000u)), first_use);
         assert(first_use > 0 && first_use <= 100);
         assert(sum < cpu * 1000u - cpu * 100u);
+        free(r.sim);
+    }
+
+    /* That card left at a low clock, as in two launches of five: 2.4 times as
+     * slow (11.6 ms for 4.8) until it has run 200 ms. Timed alone it then loses
+     * to the CPU; its share beside the CPU still gains, and warms it. */
+    {
+        Scenario sc = {"i7 card at a low clock", 1, {16384}, {342000}, {291000}, {0}, {0}, 100000000};
+        uint64_t cpu = model_ps(&sc, 0, 0u);
+        Run r;
+        run_init(&r, &sc);
+        r.split.budget_permille = 0u;
+        r.split.heavy = true;
+        r.sim->wake_ps = UINT64_C(8000000000);
+        r.sim->wake_runs = 1u;
+        r.sim->cold_percent = 240u;
+        r.sim->cold_for_ps = UINT64_C(200000000000);
+        uint64_t sum = 0u, at[3] = {0u, 0u, 0u};
+        for (int t = 0; t < 1000; ++t) {
+            sum += run_wave(&r);
+            at[0] = t == 44 ? sum : at[0];
+            at[1] = t == 199 ? sum : at[1];
+            at[2] = t == 999 ? sum : at[2];
+        }
+        printf("%-26s of the CPU alone: 45 calls %llu %%, 200 calls %llu %%, 1000 calls %llu %%\n", sc.name,
+               (unsigned long long)(at[0] / (cpu / 100u * 45u)), (unsigned long long)(at[1] / (cpu / 100u * 200u)),
+               (unsigned long long)(at[2] / (cpu / 100u * 1000u)));
+        assert(at[0] < cpu * 45u && at[1] < cpu * 140u && at[2] < cpu * 600u);
         free(r.sim);
     }
 

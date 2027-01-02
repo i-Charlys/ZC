@@ -26,7 +26,8 @@
  *      series that costs twice that stops, and the next one asks for twice as
  *      much. So a loop called some tens of times never tries the device,
  *      unless it has much work per byte (heavy): its first series asks for a
- *      quarter of a call, and may lose two.
+ *      quarter of a call, may lose two, and goes on to the share of both even
+ *      past that.
  *   2. Four checks: while the CPU computes a whole call, the device redoes a
  *      quarter of its rows, into a buffer that is compared and thrown away,
  *      another quarter each time. Only when it has run them all are its results
@@ -731,10 +732,13 @@ static inline void zc_split_close(const ZcSplit *s, ZcSplitGroup *g, uint64_t cp
 }
 
 /* A device more than half as slow again as the CPU adds too little beside it
- * to be worth a try (an i7's bench: 2025 ps a row shared, 1174 on the CPU). */
-static inline bool zc_split_shares(const ZcSplitGroup *g) {
+ * to be worth a try (an i7's bench: 2025 ps a row shared, 1174 on the CPU).
+ * Up to four times with much work per byte (s->heavy): rows then cost little
+ * to move, and a device just woken is timed slow (an i7's card: 8 to 11 ms a
+ * call for 4.7), which its share of both would have shown. */
+static inline bool zc_split_shares(const ZcSplit *s, const ZcSplitGroup *g) {
     uint64_t c = g->way_row_ps[ZC_SPLIT_CPU], d = g->way_row_ps[ZC_SPLIT_DEVICE];
-    return d != 0u && d < zc_split_add(c, c / 2u);
+    return d != 0u && d < (s->heavy ? zc_split_mul(c, 4u) : zc_split_add(c, c / 2u));
 }
 
 /* A whole call on the CPU. Returns its time per row, which `keep` also records
@@ -955,7 +959,7 @@ static inline bool zc_split_long(const ZcSplit *s, ZcSplitWork *w) {
 }
 
 /* Which way this call goes; a trial starts here. */
-static inline int zc_split_way(ZcSplitGroup *g, uint32_t margin) {
+static inline int zc_split_way(const ZcSplit *s, ZcSplitGroup *g, uint32_t margin) {
     const uint64_t *t = g->way_row_ps;
     if (g->in_trial != 0u) {
         return g->trial;
@@ -978,7 +982,7 @@ static inline int zc_split_way(ZcSplitGroup *g, uint32_t margin) {
     int trial = -1;
     if ((g->tried & (1u << ZC_SPLIT_DEVICE)) == 0u) {
         trial = ZC_SPLIT_DEVICE;
-    } else if ((g->tried & (1u << ZC_SPLIT_BOTH)) == 0u && zc_split_shares(g)) {
+    } else if ((g->tried & (1u << ZC_SPLIT_BOTH)) == 0u && zc_split_shares(s, g)) {
         trial = ZC_SPLIT_BOTH;
     } else if (g->turns >= g->retry_at) {
         /* Try a way not kept again, less and less often: speeds change. A
@@ -987,7 +991,7 @@ static inline int zc_split_way(ZcSplitGroup *g, uint32_t margin) {
         int m = (best + 1 + (int)(g->retries++ % 2u)) % 3;
         g->retry_gap = g->retry_gap < 1024u ? g->retry_gap * 2u : 1024u;
         g->retry_at = g->turns + g->retry_gap;
-        trial = m == ZC_SPLIT_BOTH && !zc_split_shares(g) ? (best == ZC_SPLIT_DEVICE ? ZC_SPLIT_CPU : ZC_SPLIT_DEVICE) : m;
+        trial = m == ZC_SPLIT_BOTH && !zc_split_shares(s, g) ? (best == ZC_SPLIT_DEVICE ? ZC_SPLIT_CPU : ZC_SPLIT_DEVICE) : m;
     }
     if (trial < 0) {
         return best;
@@ -1059,7 +1063,7 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
     bool wants = g->checked != 0xFFFFu
                      ? g->hold == 0u
                      : g->in_trial != 0u || (g->tried & (1u << ZC_SPLIT_DEVICE)) == 0u ||
-                           ((g->tried & (1u << ZC_SPLIT_BOTH)) == 0u && zc_split_shares(g)) ||
+                           ((g->tried & (1u << ZC_SPLIT_BOTH)) == 0u && zc_split_shares(s, g)) ||
                            (g->retry_gap != 0u && g->turns >= g->retry_at);
     if (g->open != 0u) {
         /* An early series (s->heavy) starts on a quarter of a call but may lose
@@ -1069,7 +1073,9 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
             uint64_t c = g->way_row_ps[ZC_SPLIT_CPU], d = g->way_row_ps[ZC_SPLIT_DEVICE], b = g->way_row_ps[ZC_SPLIT_BOTH];
             uint64_t better = c - zc_split_mul(c / 1000u, margin);
             zc_split_close(s, g, cpu_ps, (d != 0u && d < better) || (b != 0u && b < better));
-        } else if (g->lost_ps - g->open_lost > (int64_t)zc_split_mul(asked, 2u)) {
+        } else if (g->lost_ps - g->open_lost > (int64_t)zc_split_mul(asked, 2u) &&
+                   !(s->heavy && (g->tried & (3u << ZC_SPLIT_DEVICE)) == (1u << ZC_SPLIT_DEVICE) &&
+                     zc_split_shares(s, g))) { /* the share of both is still to be tried: it warms a slow device */
             zc_split_close(s, g, cpu_ps, false);
         }
     } else if (wants && zc_split_can_pay(s, g, cpu_ps)) {
@@ -1091,7 +1097,7 @@ static inline void zc_split_single(const ZcSplit *s, ZcSplitWork *w) {
         }
         return;
     }
-    int way = zc_split_way(g, margin);
+    int way = zc_split_way(s, g, margin);
     bool trial = g->in_trial != 0u || way != (int)g->way;
     uint64_t k = way == ZC_SPLIT_DEVICE ? n : 0u;
     if (way == ZC_SPLIT_BOTH) {

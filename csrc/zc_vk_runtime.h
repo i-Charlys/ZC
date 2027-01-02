@@ -194,6 +194,7 @@ typedef struct ZcVkKernel_ {
     uint64_t cost;          /* inner-loop turns per row, set before each loop; 0 = 1 */
     uint64_t seen_rows;     /* the size and time of the last run waited for */
     uint64_t seen_ns;
+    uint64_t cold_ns; /* CPU time of the runs made before the device was ready */
     ZcVkTeamPick team;
     ZcVkHostRun host; /* NULL: the threads below take every run */
     ZcSplitGroup split[48]; /* what auto mode learned, per amount of work (power of two) */
@@ -1709,11 +1710,23 @@ static inline void zc_vk_cold_lead(ZcVkRows *rows, void *arg) {
 
 static inline void zc_vk_cold_start(ZcVkLoop *l, int64_t lo, int64_t hi, int hand_over) {
     /* Unless the device may join this very call (ZC_VK_LONG), the rows run as
-     * without --vulkan while the device is set up beside them. */
+     * without --vulkan. Auto mode asks for the device only once the loop has
+     * spent ZC_VK_AFTER ms on the CPU: setting it up beside the first calls
+     * slowed them by half (an i7: 13.9 ms instead of 9.1), and a program that
+     * stops before then never needed it. */
     if (zc_vk_as_host(l->k->host, hi - lo) && !(hand_over && zc_vk_env("ZC_VK_LONG", 0) != 0)) {
-        zc_vk_start_setup(l->k, l->args, l->push, lo, hi, 0);
+        const uint64_t after = (uint64_t)zc_vk_env("ZC_VK_AFTER", 50) * 1000000u;
+        const int ask = !hand_over || getenv("ZC_VK_MIN") != NULL ||
+                        __atomic_load_n(&l->k->cold_ns, __ATOMIC_RELAXED) >= after;
+        if (ask) {
+            zc_vk_start_setup(l->k, l->args, l->push, lo, hi, 0);
+        }
+        const uint64_t t0 = zc_vk_now();
         l->k->host(lo, hi, l->fn, l->ctx, NULL);
-        zc_vk_trace_cpu(lo, hi, zc_vk_warm(l->k) == -1 ? "no usable Vulkan device" : "the device is being set up");
+        (void)__atomic_fetch_add(&l->k->cold_ns, zc_vk_now() - t0, __ATOMIC_RELAXED);
+        zc_vk_trace_cpu(lo, hi, zc_vk_warm(l->k) == -1  ? "no usable Vulkan device"
+                                : zc_vk_warm(l->k) == 0 ? "the device is set up later"
+                                                        : "the device is being set up");
         return;
     }
     ZcVkRows rows;
@@ -2123,6 +2136,9 @@ static __attribute__((noinline, unused)) void zc_vk_auto_split(ZcVkLoop *l, int6
                         .rows = (uint64_t)(hi - first)};
     work.group->cpu = zc_vk_split_cpu;
     work.group->cpu_ctx = l;
+    /* The CPU time spent before the device was ready counts for the trials too. */
+    work.group->done_ps = zc_split_add(
+        work.group->done_ps, zc_split_mul(__atomic_exchange_n(&l->k->cold_ns, 0u, __ATOMIC_RELAXED), 1000u));
     const uint64_t t0 = zc_vk_now();
     zc_split_wave(&split, &work, 1);
     work.group->cpu_ctx = NULL; /* `l` does not outlive this call */
