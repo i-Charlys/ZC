@@ -694,13 +694,15 @@ widens by itself. Nothing changes in the program, only its memory and speed.
   walked by `for`: no handle is consumed, no `diff`, `snapshot` or `fork`, no view,
   invariant, `par`, `#[task]`, `zc_reload` or `run_until_idle`, and no loop over it that
   would run once per distinct situation. In any doubt the column stays a plain array.
-* A loop takes 512 rows at a time. A body with a call, a loop, `break` or `return` goes
-  row by row instead.
-* Overflow is still checked, but often once for 512 rows instead of once per row: for
-  `s += e.x` (or `e.x * e.y`), `if e.x > k { ... }` and `e.x += k`, the block's range
-  answers. When it cannot, the loop runs as written and traps on the same row.
-* Whole-column work on small values gets faster; a few large values widen only their
-  block. A block that needs 8 bytes costs more than a plain array to rewrite.
+* Blocks are chosen only if every loop over the table that reads or writes the column is
+  one they run faster: sums whose terms read one column (`s += e.x`, `s -= e.x * 3`,
+  `if e.k > 0 { s += e.x }`) and `e.x += k` or `e.x -= k` for a constant or a local.
+  Any other body (a cap, `e.x += e.v`, a product of two columns, a call) keeps plain
+  arrays, because walking rows through blocks was measured up to 2.8 times slower.
+* Overflow is still checked: once for 512 rows when the block's range allows it,
+  else row by row, so the program stops on the same row.
+* One case is still slower: a filtered sum over values spread beyond 2^32 inside a
+  block (8% to 30% in our measurements).
 * `--dump-columns` says what was chosen and why. `--no-block-columns` turns it off, as
   do `--tiny`, `--ram-budget`, `--target`, CompCert and Windows. `zc build` keeps plain
   arrays for now.

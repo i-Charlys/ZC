@@ -167,9 +167,9 @@ ZC_COL_FN int zc_col_open(ZcCol *c, uint64_t max_rows) {
         return ZC_COL_ENOMEM;
     }
 #elif defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
-    /* One huge page in an upper region would materialise 2 MiB for one wide block. */
+    /* One huge page in an upper region would materialise 2 MiB for one wide block.
+     * Region 0 asks for huge pages only once it has filled one: zc_col_grown. */
     (void)madvise(c->data, data_len, MADV_NOHUGEPAGE);
-    if (data_len / 8u >= huge) (void)madvise(c->data, (data_len / 8u) & ~(huge - 1u), MADV_HUGEPAGE);
 #endif
     return ZC_COL_OK;
 }
@@ -341,18 +341,30 @@ ZC_COL_FN int zc_col_save(ZcCol *c, uint64_t first, uint32_t n, const int64_t *i
     return ZC_COL_OK;
 }
 
+/* One more row. Asking for huge pages at open would cost up to 2 MiB to every
+ * large column that stays nearly empty; 2 Mi rows have touched that much. */
+ZC_COL_FN void zc_col_grown(ZcCol *c) {
+    c->len++;
+#if !defined(_WIN32) && defined(MADV_HUGEPAGE) && defined(MADV_NOHUGEPAGE)
+    if (c->len == ((uint64_t)2u << 20)) {
+        size_t region = (c->blocks << ZC_COL_BLOCK_LOG2) & ~(((size_t)2u << 20) - 1u);
+        if (region != 0u) (void)madvise(c->data, region, MADV_HUGEPAGE);
+    }
+#endif
+}
+
 /* Row `i` of a table column: `i` is an existing row or the next one. */
 ZC_COL_FN int zc_col_put(ZcCol *c, uint64_t i, int64_t v) {
     if (i > c->len || i >= c->max_rows) return ZC_COL_EBOUNDS;
     int rc = zc_col_store(c, i, v);
-    if (rc == ZC_COL_OK && i == c->len) c->len++;
+    if (rc == ZC_COL_OK && i == c->len) zc_col_grown(c);
     return rc;
 }
 
 ZC_COL_FN int zc_col_push(ZcCol *c, int64_t v) {
     if (c->len >= c->max_rows) return ZC_COL_EFULL;
     int rc = zc_col_store(c, c->len, v);
-    if (rc == ZC_COL_OK) c->len++;
+    if (rc == ZC_COL_OK) zc_col_grown(c);
     return rc;
 }
 
@@ -597,6 +609,30 @@ ZC_COL_FN void zc_col_shift(ZcCol *c, uint64_t first, int64_t d) {
     m->base = (int64_t)((uint64_t)m->base + (uint64_t)d);
 }
 
+/* `+= d` in place over rows of a block of width 8: false, with the rows as they
+ * were, if the block is narrower or a row overflows. One pass, vectorized. */
+ZC_COL_FN bool zc_col_add_chunk(ZcCol *c, uint64_t first, uint32_t n, int64_t d) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    if (c->meta[b].width != 8u) return false;
+    zc_col_u64 *p = (zc_col_u64 *)(void *)zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * 8u);
+    uint64_t k = (uint64_t)d, out = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint64_t a = p[i], r = a + k;
+        out |= (r ^ a) & (r ^ k); /* its top bit: the sign flipped away from both */
+        p[i] = r;
+    }
+    if ((out >> 63) == 0u) return true;
+    for (uint32_t i = 0u; i < n; ++i) p[i] -= k;
+    return false;
+}
+
+/* Undo a zc_col_add_chunk that returned true. */
+ZC_COL_FN void zc_col_sub_chunk(ZcCol *c, uint64_t first, uint32_t n, int64_t d) {
+    size_t b = (size_t)(first >> ZC_COL_BLOCK_LOG2);
+    zc_col_u64 *p = (zc_col_u64 *)(void *)zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * 8u);
+    for (uint32_t i = 0u; i < n; ++i) p[i] -= (uint64_t)d;
+}
+
 /* ---- Loops over two columns ------------------------------------------------ */
 
 /* Rows [first, first + n) as i64, as zc_col_load, but a block of width 8 already
@@ -611,88 +647,12 @@ ZC_COL_FN int64_t *zc_col_rows(ZcCol *c, uint64_t first, uint32_t n, int64_t *bu
     return buf;
 }
 
-/* An interval of i64, for one overflow test before a loop without tests. */
-typedef struct ZcIv {
-    int64_t lo, hi;
-} ZcIv;
-
-#define ZC_IV_ADD 0
-#define ZC_IV_SUB 1
-#define ZC_IV_MUL 2
-
-ZC_COL_FN bool zc_col_sub_i64(int64_t a, int64_t b, int64_t *out) {
-    if ((b < 0 && a > INT64_MAX + b) || (b > 0 && a < INT64_MIN + b)) return false;
-    *out = a - b;
-    return true;
-}
-
-ZC_COL_FN bool zc_col_mul_i64(int64_t a, int64_t b, int64_t *out) {
-#if defined(__GNUC__) || defined(__clang__)
-    long long r;
-    if (__builtin_mul_overflow((long long)a, (long long)b, &r)) return false;
-    *out = (int64_t)r;
-    return true;
-#else
-    if (a == 0 || b == 0) { *out = 0; return true; }
-    if ((a == -1 && b == INT64_MIN) || (b == -1 && a == INT64_MIN)) return false;
-    int64_t r = (int64_t)((uint64_t)a * (uint64_t)b);
-    if (r / b != a) return false;
-    *out = r;
-    return true;
-#endif
-}
-
-/* `a op b` for every a and b of the intervals. True when a loop may skip its
- * tests: nothing can overflow, or `wrap` says overflow wraps anyway. */
-ZC_COL_FN bool zc_iv_op(int op, bool wrap, ZcIv a, ZcIv b, ZcIv *out) {
-    bool ok;
-    if (op == ZC_IV_ADD) {
-        ok = zc_col_add_i64(a.lo, b.lo, &out->lo) && zc_col_add_i64(a.hi, b.hi, &out->hi);
-    } else if (op == ZC_IV_SUB) {
-        ok = zc_col_sub_i64(a.lo, b.hi, &out->lo) && zc_col_sub_i64(a.hi, b.lo, &out->hi);
-    } else {
-        int64_t p[4];
-        ok = zc_col_mul_i64(a.lo, b.lo, &p[0]) && zc_col_mul_i64(a.lo, b.hi, &p[1]) &&
-             zc_col_mul_i64(a.hi, b.lo, &p[2]) && zc_col_mul_i64(a.hi, b.hi, &p[3]);
-        if (ok) {
-            out->lo = out->hi = p[0];
-            for (int i = 1; i < 4; ++i) {
-                if (p[i] < out->lo) out->lo = p[i];
-                if (p[i] > out->hi) out->hi = p[i];
-            }
-        }
-    }
-    if (!ok) { out->lo = INT64_MIN; out->hi = INT64_MAX; }
-    return ok || wrap;
-}
-
-/* Where the rows `p` (from zc_col_rows) can lie: the window of a block of width
- * 1 or 2, else the highest power of two any of them reaches. */
-ZC_COL_FN ZcIv zc_col_bounds(const ZcCol *c, uint64_t first, uint32_t n, const int64_t *p) {
-    const ZcColMeta *m = &c->meta[first >> ZC_COL_BLOCK_LOG2];
-    ZcIv r = {INT64_MIN, INT64_MAX};
-    if (m->width <= 2u) {
-        r.lo = m->base;
-        r.hi = (int64_t)((uint64_t)m->base + zc_col_mask(m->width));
-        return r;
-    }
-    uint64_t bits = 0u;
-    for (uint32_t i = 0u; i < n; ++i) bits |= (uint64_t)p[i] ^ ((uint64_t)p[i] + (uint64_t)p[i]);
-    bits |= bits >> 1; bits |= bits >> 2; bits |= bits >> 4;
-    bits |= bits >> 8; bits |= bits >> 16; bits |= bits >> 32;
-    uint64_t top = bits - (bits >> 1);
-    if (top == 0u) top = 1u;
-    if (top <= (uint64_t)INT64_MAX) { r.lo = -(int64_t)top; r.hi = (int64_t)top; }
-    return r;
-}
-
-/* Bits for zc_rt_i64_sum_fits from a base and the OR of the deltas read: for a
- * width of 8 the OR is already over `v ^ (v + v)`. */
-ZC_COL_FN uint64_t zc_col_delta_bits(int64_t base, uint64_t any, unsigned w) {
-    if (w == 8u) return any;
-    int64_t top;
-    if (!zc_col_add_i64(base, (int64_t)any, &top)) top = INT64_MAX;
-    uint64_t lo = (uint64_t)base, hi = (uint64_t)top;
+/* Bits for zc_rt_i64_sum_fits from a base and the OR of the deltas read, which
+ * are below 2^32. */
+ZC_COL_FN uint64_t zc_col_delta_bits(int64_t base, uint64_t any) {
+    uint64_t lo = (uint64_t)base, hi = (uint64_t)base + any;
+    /* the OR may pass the window: its top is then the end of i64 */
+    if (base >= 0 && hi > (uint64_t)INT64_MAX) hi = (uint64_t)INT64_MAX;
     return (lo ^ (lo + lo)) | (hi ^ (hi + hi));
 }
 
@@ -711,57 +671,22 @@ ZC_COL_FN const void *zc_col_deltas(const ZcCol *c, uint64_t first, unsigned *w,
     return zc_col_at(c, b, ((size_t)first & (ZC_COL_BLOCK - 1u)) * m->width);
 }
 
-#define ZC_COL_OR_NARROW(v) (v)
-#define ZC_COL_OR_WIDE(v) ((v) ^ ((v) + (v)))
+/* Whether the rows from `first` take less than 8 bytes each. */
+ZC_COL_FN bool zc_col_narrow(const ZcCol *c, uint64_t first) {
+    return c->meta[first >> ZC_COL_BLOCK_LOG2].width < 8u;
+}
 
-/* One loop per pair of widths, over the deltas: sums, sum of products, and the
- * same for the rows another column picks. Vectorized by the C compiler. */
+/* One loop per pair of narrow widths, over the deltas, for the sum of one column
+ * over the rows another one picks. Vectorized by the C compiler. There is no
+ * pair with a width of 8: a plain loop that branches is faster there. */
 #define ZC_COL_PAIRS(X) \
-    X(1, uint8_t, 1, uint8_t, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint32_t) \
-    X(1, uint8_t, 2, zc_col_u16, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(1, uint8_t, 4, zc_col_u32, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(1, uint8_t, 8, zc_col_u64, ZC_COL_OR_NARROW, ZC_COL_OR_WIDE, uint64_t) \
-    X(2, zc_col_u16, 1, uint8_t, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(2, zc_col_u16, 2, zc_col_u16, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(2, zc_col_u16, 4, zc_col_u32, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(2, zc_col_u16, 8, zc_col_u64, ZC_COL_OR_NARROW, ZC_COL_OR_WIDE, uint64_t) \
-    X(4, zc_col_u32, 1, uint8_t, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(4, zc_col_u32, 2, zc_col_u16, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(4, zc_col_u32, 4, zc_col_u32, ZC_COL_OR_NARROW, ZC_COL_OR_NARROW, uint64_t) \
-    X(4, zc_col_u32, 8, zc_col_u64, ZC_COL_OR_NARROW, ZC_COL_OR_WIDE, uint64_t) \
-    X(8, zc_col_u64, 1, uint8_t, ZC_COL_OR_WIDE, ZC_COL_OR_NARROW, uint64_t) \
-    X(8, zc_col_u64, 2, zc_col_u16, ZC_COL_OR_WIDE, ZC_COL_OR_NARROW, uint64_t) \
-    X(8, zc_col_u64, 4, zc_col_u32, ZC_COL_OR_WIDE, ZC_COL_OR_NARROW, uint64_t) \
-    X(8, zc_col_u64, 8, zc_col_u64, ZC_COL_OR_WIDE, ZC_COL_OR_WIDE, uint64_t)
+    X(1, uint8_t, 1, uint8_t) X(1, uint8_t, 2, zc_col_u16) X(1, uint8_t, 4, zc_col_u32) \
+    X(2, zc_col_u16, 1, uint8_t) X(2, zc_col_u16, 2, zc_col_u16) X(2, zc_col_u16, 4, zc_col_u32) \
+    X(4, zc_col_u32, 1, uint8_t) X(4, zc_col_u32, 2, zc_col_u16) X(4, zc_col_u32, 4, zc_col_u32)
 
-typedef struct ZcColPair {
-    uint64_t a, b, ab;     /* sums of the deltas and of their products */
-    uint64_t any_a, any_b; /* for zc_col_delta_bits */
-    uint64_t hits;
-} ZcColPair;
-
-#define ZC_COL_DOT(WA, TA, WB, TB, ORA, ORB, ACC) \
-    ZC_COL_FN void zc_col_dot_##WA##_##WB(const void *pa, const void *pb, uint32_t n, ZcColPair *out) { \
-        const TA *a = (const TA *)pa; \
-        const TB *b = (const TB *)pb; \
-        ACC sa = 0u, sb = 0u, sab = 0u; \
-        TA oa = 0u; \
-        TB ob = 0u; \
-        for (uint32_t i = 0u; i < n; ++i) { \
-            TA x = a[i]; \
-            TB y = b[i]; \
-            sa = (ACC)(sa + x); \
-            sb = (ACC)(sb + y); \
-            sab = (ACC)(sab + (ACC)x * (ACC)y); \
-            oa = (TA)(oa | (TA)ORA(x)); \
-            ob = (TB)(ob | (TB)ORB(y)); \
-        } \
-        out->a = sa; out->b = sb; out->ab = sab; out->any_a = oa; out->any_b = ob; \
-    }
-
-#define ZC_COL_WHERE(WA, TA, WB, TB, ORA, ORB, ACC) \
+#define ZC_COL_WHERE(WA, TA, WB, TB) \
     ZC_COL_FN void zc_col_where_##WA##_##WB(const void *pa, const void *pb, uint32_t n, uint64_t lo, \
-                                            uint64_t span, unsigned flip, ZcColPair *out) { \
+                                            uint64_t span, unsigned flip, uint64_t *out) { \
         const TA *a = (const TA *)pa; \
         const TB *b = (const TB *)pb; \
         uint64_t sum = 0u; \
@@ -772,35 +697,15 @@ typedef struct ZcColPair {
             TB y = b[i]; \
             hits += hit; \
             sum += (TB)(y & (TB)(0u - (uint64_t)hit)); \
-            ob = (TB)(ob | (TB)ORB(y)); \
+            ob = (TB)(ob | y); \
         } \
-        out->b = sum; out->any_b = ob; out->hits = hits; \
+        out[0] = sum; out[1] = ob; out[2] = hits; \
     }
 
-ZC_COL_PAIRS(ZC_COL_DOT)
 ZC_COL_PAIRS(ZC_COL_WHERE)
 
-/* Sum of x * y over the rows, modulo 2^64, with each column's bits. */
-ZC_COL_FN uint64_t zc_col_dot(const ZcCol *x, const ZcCol *y, uint64_t first, uint32_t n,
-                              uint64_t *bits_x, uint64_t *bits_y) {
-    unsigned wx, wy;
-    int64_t bx, by;
-    const void *px = zc_col_deltas(x, first, &wx, &bx);
-    const void *py = zc_col_deltas(y, first, &wy, &by);
-    ZcColPair r = {0u, 0u, 0u, 0u, 0u, 0u};
-    switch (wx * 16u + wy) {
-#define ZC_COL_CASE(WA, TA, WB, TB, ORA, ORB, ACC) case (WA) * 16u + (WB): zc_col_dot_##WA##_##WB(px, py, n, &r); break;
-    ZC_COL_PAIRS(ZC_COL_CASE)
-#undef ZC_COL_CASE
-    default: break;
-    }
-    *bits_x = zc_col_delta_bits(bx, r.any_a, wx);
-    *bits_y = zc_col_delta_bits(by, r.any_b, wy);
-    return (uint64_t)bx * (uint64_t)by * n + (uint64_t)bx * r.b + (uint64_t)by * r.a + r.ab;
-}
-
 /* Sum of `v` over the rows where `cond` is in `r`, modulo 2^64, how many those
- * are, and bits for all the rows of `v`. */
+ * are, and bits for all the rows of `v`. Both columns are zc_col_narrow. */
 ZC_COL_FN uint64_t zc_col_sum_where(const ZcCol *cond, ZcColRange r, const ZcCol *v, uint64_t first, uint32_t n,
                                     uint64_t *hits, uint64_t *bits) {
     unsigned wc, wv;
@@ -815,7 +720,7 @@ ZC_COL_FN uint64_t zc_col_sum_where(const ZcCol *cond, ZcColRange r, const ZcCol
         lo = 0u;
         span = UINT64_MAX;
         flip = (unsigned)((how == 1) == r.outside);
-    } else if (wc < 8u) {
+    } else {
         uint64_t top = zc_col_mask(cond->meta[first >> ZC_COL_BLOCK_LOG2].width);
         uint64_t dlo = r.lo > bc ? (uint64_t)r.lo - (uint64_t)bc : 0u;
         uint64_t dhi = (uint64_t)r.hi - (uint64_t)bc;
@@ -823,16 +728,16 @@ ZC_COL_FN uint64_t zc_col_sum_where(const ZcCol *cond, ZcColRange r, const ZcCol
         lo = dlo;
         span = dhi - dlo;
     }
-    ZcColPair out = {0u, 0u, 0u, 0u, 0u, 0u};
+    uint64_t out[3] = {0u, 0u, 0u}; /* sum of deltas, OR, rows picked */
     switch (wc * 16u + wv) {
-#define ZC_COL_CASE(WA, TA, WB, TB, ORA, ORB, ACC) case (WA) * 16u + (WB): zc_col_where_##WA##_##WB(pc, pv, n, lo, span, flip, &out); break;
+#define ZC_COL_CASE(WA, TA, WB, TB) case (WA) * 16u + (WB): zc_col_where_##WA##_##WB(pc, pv, n, lo, span, flip, out); break;
     ZC_COL_PAIRS(ZC_COL_CASE)
 #undef ZC_COL_CASE
     default: break;
     }
-    *hits = out.hits;
-    *bits = zc_col_delta_bits(bv, out.any_b, wv);
-    return (uint64_t)bv * out.hits + out.b;
+    *hits = out[2];
+    *bits = zc_col_delta_bits(bv, out[1]);
+    return (uint64_t)bv * out[2] + out[0];
 }
 
 /* Signed sum with one check per block instead of one per row (widths below 8).

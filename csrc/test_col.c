@@ -116,48 +116,11 @@ static int check_all(const ZcCol *c, int seed, int64_t t) {
     return 0;
 }
 
-/* Two columns: sums of products, sums picked by the other column, bounds. */
+/* Two columns: sums picked by the other column; in-place adds on wide blocks. */
 static int64_t in_profile(int64_t base, unsigned spread) {
     static const uint64_t spreads[] = {1u, 2u, 200u, 256u, 60000u, 65536u, 1u << 20, 1ull << 33, 0u};
     uint64_t sp = spreads[spread];
     return (int64_t)((uint64_t)base + (sp == 0u ? rng() : rng() % sp));
-}
-
-/* zc_iv_op against the four corners computed without overflow. */
-static int check_intervals(void) {
-    int seed = 0;
-#if defined(__SIZEOF_INT128__)
-    __extension__ typedef __int128 wide;
-    static const int64_t marks[] = {0, 1, -1, 1ll << 31, -(1ll << 31), 1ll << 32, 3037000499ll, -3037000499ll,
-                                    INT64_MAX / 2, INT64_MIN / 2, INT64_MAX, INT64_MIN};
-    rng_s = 77u;
-    for (int round = 0; round < 400000; ++round) {
-        int64_t v[4];
-        for (int i = 0; i < 4; ++i) {
-            int64_t near = marks[rng() % 12u], off = (int64_t)(rng() % 600u) - 300;
-            v[i] = rng() % 4u == 0u ? near
-                 : (off > 0 && near > INT64_MAX - off) || (off < 0 && near < INT64_MIN - off) ? near : near + off;
-        }
-        ZcIv a = {v[0] < v[1] ? v[0] : v[1], v[0] < v[1] ? v[1] : v[0]};
-        ZcIv b = {v[2] < v[3] ? v[2] : v[3], v[2] < v[3] ? v[3] : v[2]};
-        for (int op = ZC_IV_ADD; op <= ZC_IV_MUL; ++op) {
-            wide lo = 0, hi = 0;
-            for (int k = 0; k < 4; ++k) {
-                wide x = k & 1 ? a.hi : a.lo, y = k & 2 ? b.hi : b.lo;
-                wide r = op == ZC_IV_ADD ? x + y : op == ZC_IV_SUB ? x - y : x * y;
-                if (k == 0 || r < lo) lo = r;
-                if (k == 0 || r > hi) hi = r;
-            }
-            bool fits = lo >= INT64_MIN && hi <= INT64_MAX;
-            ZcIv out;
-            CHECK(zc_iv_op(op, false, a, b, &out) == fits);
-            if (fits) CHECK(out.lo == (int64_t)lo && out.hi == (int64_t)hi);
-            else CHECK(out.lo == INT64_MIN && out.hi == INT64_MAX);
-            CHECK(zc_iv_op(op, true, a, b, &out));
-        }
-    }
-#endif
-    return 0;
 }
 
 static int check_pairs(void) {
@@ -185,22 +148,7 @@ static int check_pairs(void) {
             int64_t buf[ZC_COL_CHUNK], buf2[ZC_COL_CHUNK];
             const int64_t *px = zc_col_rows(&x, first, n, buf);
             const int64_t *py = zc_col_rows(&y, first, n, buf2);
-            ZcIv ix = zc_col_bounds(&x, first, n, px), iy = zc_col_bounds(&y, first, n, py);
-            uint64_t dot = 0u;
-            for (uint32_t k = 0u; k < n; ++k) {
-                CHECK(px[k] == shadow[first + k] && py[k] == other[first + k]);
-                CHECK(px[k] >= ix.lo && px[k] <= ix.hi && py[k] >= iy.lo && py[k] <= iy.hi);
-                dot += (uint64_t)px[k] * (uint64_t)py[k];
-            }
-            uint64_t mx, my;
-            CHECK(zc_col_dot(&x, &y, first, n, &mx, &my) == dot);
-            for (uint32_t k = 0u; k < n; ++k) {
-                uint64_t top = mx;
-                top |= top >> 1; top |= top >> 2; top |= top >> 4; top |= top >> 8; top |= top >> 16; top |= top >> 32;
-                top -= top >> 1;
-                int64_t v = shadow[first + k];
-                CHECK((v < 0 ? 0u - (uint64_t)v : (uint64_t)v) <= (top ? top : 1u));
-            }
+            for (uint32_t k = 0u; k < n; ++k) CHECK(px[k] == shadow[first + k] && py[k] == other[first + k]);
             for (int op = ZC_COL_EQ; op <= ZC_COL_GE; ++op) {
                 int64_t k_value = rng() % 5u == 0u ? (rng() % 2u ? INT64_MIN : INT64_MAX)
                                 : rng() % 2u ? shadow[first + rng() % n]
@@ -210,6 +158,8 @@ static int check_pairs(void) {
                 for (uint32_t k = 0u; k < n; ++k) {
                     if (zc_col_in(r, shadow[first + k])) { want += (uint64_t)other[first + k]; ++count; }
                 }
+                CHECK(zc_col_narrow(&x, first) == (x.meta[first >> ZC_COL_BLOCK_LOG2].width < 8u));
+                if (!zc_col_narrow(&x, first) || !zc_col_narrow(&y, first)) continue;
                 CHECK(zc_col_sum_where(&x, r, &y, first, n, &hits, &bits) == want && hits == count);
                 uint64_t top = bits;
                 top |= top >> 1; top |= top >> 2; top |= top >> 4; top |= top >> 8; top |= top >> 16; top |= top >> 32;
@@ -219,19 +169,19 @@ static int check_pairs(void) {
                     CHECK((v < 0 ? 0u - (uint64_t)v : (uint64_t)v) <= (top ? top : 1u));
                 }
             }
-            /* interval arithmetic holds the result of every pair of rows */
-            for (int op = ZC_IV_ADD; op <= ZC_IV_MUL; ++op) {
-                ZcIv out;
-                bool ok = zc_iv_op(op, false, ix, iy, &out);
-                CHECK(zc_iv_op(op, true, ix, iy, &out));
-                if (!ok) continue;
-                for (uint32_t k = 0u; k < n; ++k) {
-                    int64_t r = 0;
-                    bool fits = op == ZC_IV_ADD ? zc_col_add_i64(px[k], py[k], &r)
-                              : op == ZC_IV_SUB ? zc_col_sub_i64(px[k], py[k], &r)
-                                                : zc_col_mul_i64(px[k], py[k], &r);
-                    CHECK(fits && r >= out.lo && r <= out.hi);
-                }
+            /* `+= d` in place, all or nothing, only on blocks of width 8 */
+            int64_t d = rng() % 3u ? (int64_t)(rng() % 2001u) - 1000 : rng() % 2u ? INT64_MAX : INT64_MIN;
+            bool wide = x.meta[first >> ZC_COL_BLOCK_LOG2].width == 8u, fits = true;
+            for (uint32_t k = 0u; k < n; ++k) {
+                int64_t v;
+                fits &= zc_col_add_i64(shadow[first + k], d, &v);
+            }
+            CHECK(zc_col_add_chunk(&x, first, n, d) == (wide && fits));
+            if (wide && fits && rng() % 2u) zc_col_sub_chunk(&x, first, n, d);
+            else if (wide && fits) for (uint32_t k = 0u; k < n; ++k) shadow[first + k] += d;
+            for (uint32_t k = 0u; k < n; ++k) {
+                int64_t v;
+                CHECK(zc_col_get(&x, first + k, &v) == ZC_COL_OK && v == shadow[first + k]);
             }
         }
         zc_col_close(&x);
@@ -241,7 +191,7 @@ static int check_pairs(void) {
 }
 
 int main(void) {
-    if (check_intervals() != 0 || check_pairs() != 0) return 1;
+    if (check_pairs() != 0) return 1;
     for (int seed = 1; seed <= 60; ++seed) {
         rng_s = 0x1234567ull * (uint64_t)seed + 1u;
         ZcCol c;

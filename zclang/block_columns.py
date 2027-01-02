@@ -10,14 +10,17 @@ every use ZC can see and knows how to compile:
   * no view reads it, no invariant is declared on it, nothing reloads or suspends
     the tables, and no `par` construct can reach a table loop;
   * no loop over it would be run once per distinct situation instead;
-  * it holds at least `MIN_ROWS` rows (below that a block saves nothing).
+  * it holds at least `MIN_ROWS` rows (below that a block saves nothing);
+  * every loop that reads or writes it is one blocks run faster (`block_loops`):
+    sums of one column at a time, and `e.x += k`. A body that walks the rows was
+    measured up to 2.8 times slower on blocks, and choosing must never cost.
 
 Anything this module does not recognise keeps plain `i64`.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, fields, is_dataclass
+from dataclasses import dataclass, fields, is_dataclass, replace
 from typing import Any, Callable, Dict, Iterator, List, Optional, Set, Tuple
 
 from zclang.ast import (
@@ -45,6 +48,7 @@ from zclang.ast import (
     UnaryExpr,
     WhileStmt,
 )
+from zclang.block_loops import shortcut
 from zclang.situations import table_loops_may_run_in_parallel
 
 MIN_ROWS = 65536
@@ -200,4 +204,42 @@ def choose(
                 if not why and (decl is None or decl.attrs or decl.invariants):
                     why = "the column carries attributes or invariants"
                 out.append(ColumnChoice(name, state.name, col.name, not why, why))
-    return out
+    return _only_where_faster(prog, tc, tables, out)
+
+
+def _only_where_faster(prog: Program, tc: Any, tables: Any, choices: List[ColumnChoice]) -> List[ColumnChoice]:
+    """Take blocks back from every column some loop would walk row by row.
+
+    A loop is settled by its block windows only when all the row's columns it
+    touches are in blocks, so taking one back can take others with it.
+    """
+    blocks = {(c.table, c.state, c.column) for c in choices if c.blocks}
+    slower: Dict[Tuple[str, str, str], str] = {}
+    loops = [n for n in _walk(prog.items) if isinstance(n, ForEachStmt) and _loop_table(n, tables)]
+    changed = True
+    while changed:
+        changed = False
+        for loop in loops:
+            fe = tc.for_each_info.get(id(loop))
+            if fe is None:
+                continue
+            touched = {n.field for n in _walk(loop.body) if isinstance(n, FieldExpr) and _on(n.target, (loop.var,))}
+            inside = {c for c in touched if (fe.table_name, fe.state_name, c) in blocks}
+            if not inside:
+                continue
+            if (
+                inside == touched
+                and len(inside) <= MAX_LOOP_COLS
+                and loop_runs_by_block(loop)
+                and shortcut(loop, inside, tc.type_of, lambda name: True) is not None
+            ):
+                continue
+            for column in inside:
+                key = (fe.table_name, fe.state_name, column)
+                blocks.discard(key)
+                slower[key] = f"a loop goes through its rows, faster on a plain array{_line(loop)}"
+            changed = True
+    return [
+        replace(c, blocks=False, why=slower[key]) if (key := (c.table, c.state, c.column)) in slower else c
+        for c in choices
+    ]
