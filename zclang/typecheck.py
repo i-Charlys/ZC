@@ -25,6 +25,7 @@ from zclang.ast import (
     ChainedCmpExpr,
     ChanNewExpr,
     ClosureExpr,
+    ClosureParam,
     ColumnRef,
     CondInit,
     ConstDef,
@@ -1091,6 +1092,7 @@ class TypeChecker:
     def __init__(self, prog: Program, path_caps: Sequence[Tuple[str, Path, FrozenSet[str]]] = ()) -> None:
         self.prog = prog
         self.path_caps = path_caps  # `[caps]` of zc.toml: (key, resolved path, capabilities)
+        self.fn_value_refs: Dict[int, FnDef] = {}  # function names used as values
         self.enums: Dict[str, EnumDefInfo] = {}
         self.structs: Dict[str, StructDefInfo] = {}
         self.flags: Dict[str, FlagsDefInfo] = {}
@@ -5541,6 +5543,14 @@ class TypeChecker:
                 self._check_visibility(
                     finfo.ast_node.span.file, finfo.is_pub, "function", finfo.name, expr.span
                 )
+                if any(p.by_ref for p in finfo.params):
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`{expr.name}` has a `&` parameter and cannot be passed as a value: "
+                        "a `fn(..)` type takes its arguments by value",
+                        span=expr.span,
+                    )
+                self.fn_value_refs[id(expr)] = finfo.ast_node
                 return self._record_expr(expr, finfo.fn_type)
             if expr.name in self.tables:
                 return self._record_expr(expr, TableRefTy(expr.name, None, is_instance=False))
@@ -11387,6 +11397,7 @@ class TypeChecker:
         self._with_extern_arg(False, lambda: self._check_expr(expr.args[0], PrimTy("u64")))
         # Typed like any function value, so the capability walk follows into the rule.
         self._with_extern_arg(False, lambda: self._synth_expr(rule))
+        self.fn_value_refs.pop(id(rule), None)  # the code generator wants the function itself
         self._with_extern_arg(False, lambda: self._check_expr(expr.args[2], want[2]))
         self.call_targets[id(expr)] = CallTargetInfo(kind="builtin", name="span_computed")
         return self._record_expr(expr, OpaqueTy("Span"))
@@ -13510,7 +13521,41 @@ def check_program(
     prog: Program, path_caps: Sequence[Tuple[str, Path, FrozenSet[str]]] = ()
 ) -> TypeCheckResult:
     """Run Pass 1 (bidirectional typechecking, Maranget exhaustiveness, FFI/pointer safety)."""
+    checker = TypeChecker(prog, path_caps)
+    result = checker.check()
+    if not checker.fn_value_refs:
+        return result
+    # Checked once more as closures: every later pass then sees an ordinary call.
+    _close_over_functions(prog, checker.fn_value_refs)
     return TypeChecker(prog, path_caps).check()
+
+
+def _close_over_functions(prog: Program, refs: Dict[int, FnDef]) -> None:
+    """Replace, in place, each function name used as a value by `|a, ..| name(a, ..)`."""
+    closures: Dict[int, ClosureExpr] = {}
+
+    def walk(node: Any) -> Any:
+        if isinstance(node, (tuple, list)):
+            new = [walk(v) for v in node]
+            return node if all(a is b for a, b in zip(node, new)) else type(node)(new)
+        fdef = refs.get(id(node))
+        if fdef is not None:
+            if id(node) not in closures:
+                span = node.span
+                params = tuple(ClosureParam(f"zc__a{i}", p.type_expr, span) for i, p in enumerate(fdef.params))
+                args = tuple(IdentExpr(name=p.name, span=span) for p in params)
+                call = CallExpr(callee=IdentExpr(name=node.name, span=span), args=args, span=span)
+                closures[id(node)] = ClosureExpr(params=params, return_type=fdef.return_type, body=call, span=span)
+            return closures[id(node)]
+        if is_dataclass(node):
+            for f in fields(node):
+                old = getattr(node, f.name)
+                new = walk(old)
+                if new is not old:
+                    object.__setattr__(node, f.name, new)
+        return node
+
+    walk(prog)
 
 
 def inspect_program_holes(
