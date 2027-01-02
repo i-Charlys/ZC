@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
-from typing import Any, Dict, Mapping, Optional, Set, Tuple, Union
+from typing import Any, Dict, Mapping, Optional, Sequence, Set, Tuple, Union
 
 from zclang.ast import (
     Attr,
@@ -823,6 +823,7 @@ class TypedProgram:
     call_targets: Dict[int, CallTargetInfo]
     opaques: Dict[str, OpaqueDefInfo] = field(default_factory=dict)
     consts: Dict[str, ConstDefInfo] = field(default_factory=dict)
+    statics: Dict[str, Tuple[Type, Any]] = field(default_factory=dict)  # name -> (type, StaticDef)
     cond_opt_unwraps: Dict[int, Type] = field(default_factory=dict)
     sizeof_types: Dict[int, Type] = field(default_factory=dict)
     flags: Dict[str, FlagsDefInfo] = field(default_factory=dict)
@@ -918,6 +919,10 @@ class TypeCheckResult:
     @property
     def consts(self) -> Dict[str, ConstDefInfo]:
         return self.typed_program.consts
+
+    @property
+    def statics(self) -> Dict[str, Tuple[Type, Any]]:
+        return self.typed_program.statics
 
     @property
     def cond_opt_unwraps(self) -> Dict[int, Type]:
@@ -1691,6 +1696,15 @@ def resolve_type_expr(
     )
 
 
+def _c_fn_ptr_error(fn_ty, check, enums, structs) -> Optional[str]:
+    """`*fn(A, B) -> R` is a plain C function pointer: every part of it must be C-ABI."""
+    for p in fn_ty.params:
+        err = check(p, enums, structs, is_return=False)
+        if err is not None:
+            return err
+    return check(fn_ty.return_type, enums, structs, is_return=True)
+
+
 def is_ffi_allowed_type(
     ty: Type,
     enums: Mapping[str, EnumDefInfo],
@@ -1730,6 +1744,10 @@ def is_ffi_allowed_type(
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
             return None
+        if isinstance(ty.elem, PtrTy):
+            return is_ffi_allowed_type(ty.elem, enums, structs, is_return=False)
+        if isinstance(ty.elem, FnTy):
+            return _c_fn_ptr_error(ty.elem, is_ffi_allowed_type, enums, structs)
         return f"pointer type `{ty.pretty()}` is not supported across `extern \"C\"`"
 
     if isinstance(ty, StructTy) and ty.name in structs:
@@ -1804,6 +1822,10 @@ def is_exported_c_abi_type(
             return None
         if isinstance(ty.elem, StructTy) and ty.elem.name in structs:
             return is_exported_c_abi_type(ty.elem, enums, structs, is_return=False, _seen=_seen)
+        if isinstance(ty.elem, PtrTy):  # a pointer to a pointer is as good as what it ends on
+            return is_exported_c_abi_type(ty.elem, enums, structs, is_return=False, _seen=_seen)
+        if isinstance(ty.elem, FnTy):
+            return _c_fn_ptr_error(ty.elem, is_exported_c_abi_type, enums, structs)
         return f"pointer type `{ty.pretty()}` is not supported in `pub extern \"C\" fn`"
 
     if isinstance(ty, SliceTy):

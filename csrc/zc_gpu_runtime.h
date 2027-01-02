@@ -42,7 +42,11 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#if defined(_MSC_VER) && !defined(__clang__)
+#  include <intrin.h>
+#endif
 
 #if defined(_WIN32)
 #  ifndef WIN32_LEAN_AND_MEAN
@@ -94,7 +98,9 @@ typedef enum ZcGpuRedOp {
     ZC_GPU_RED_MUL = 1,
     ZC_GPU_RED_XOR = 2,
     ZC_GPU_RED_MIN = 3,
-    ZC_GPU_RED_MAX = 4
+    ZC_GPU_RED_MAX = 4,
+    ZC_GPU_RED_ADD_CHK = 5, /* signed `+`: overflow traps */
+    ZC_GPU_RED_MUL_CHK = 6  /* signed `*`: overflow traps */
 } ZcGpuRedOp;
 
 typedef struct ZcGpuDeviceInfo {
@@ -1161,8 +1167,31 @@ static inline double zc_gpu_combine_f64(ZcGpuRedOp op, double a, double b) {
     }
 }
 
+static inline void zc_gpu_overflow_trap(void) {
+    (void)fputs("zclang runtime trap: signed integer overflow in par reduce\n", stderr);
+#if defined(_MSC_VER) && !defined(__clang__)
+    __debugbreak();
+#else
+    __builtin_abort(); /* no <stdlib.h> in this header */
+#endif
+}
+
 static inline int64_t zc_gpu_combine_i64(ZcGpuRedOp op, int64_t a, int64_t b) {
     switch (op) {
+        case ZC_GPU_RED_ADD_CHK: {
+            int64_t s = zc_par_add_wrap_i64(a, b);
+            if (((a ^ s) & (b ^ s)) < 0) {
+                zc_gpu_overflow_trap();
+            }
+            return s;
+        }
+        case ZC_GPU_RED_MUL_CHK: {
+            int64_t p = zc_par_mul_wrap_i64(a, b);
+            if (b != 0 && ((b == -1 && a == INT64_MIN) || (b != -1 && p / b != a))) {
+                zc_gpu_overflow_trap();
+            }
+            return p;
+        }
         case ZC_GPU_RED_ADD: return zc_par_add_wrap_i64(a, b);
         case ZC_GPU_RED_MUL: return zc_par_mul_wrap_i64(a, b);
         case ZC_GPU_RED_XOR: return zc_par_xor_i64(a, b);
@@ -1196,6 +1225,7 @@ static inline int64_t zc_gpu_identity_i64(ZcGpuRedOp op) {
     switch (op) {
         case ZC_GPU_RED_ADD: return INT64_C(0);
         case ZC_GPU_RED_MUL: return INT64_C(1);
+        case ZC_GPU_RED_MUL_CHK: return INT64_C(1);
         case ZC_GPU_RED_XOR: return INT64_C(0);
         case ZC_GPU_RED_MIN: return INT64_MAX;
         case ZC_GPU_RED_MAX: return INT64_MIN;
