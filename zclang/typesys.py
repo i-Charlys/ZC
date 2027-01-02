@@ -619,6 +619,7 @@ class ExternFnInfo:
     fn_type: FnTy
     ast_node: ExternFn
     cimport_header: Optional[str] = None
+    is_variadic: bool = False
 
 
 @dataclass(frozen=True)
