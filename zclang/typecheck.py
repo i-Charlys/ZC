@@ -8078,6 +8078,14 @@ class TypeChecker:
                 efn = self.extern_fns[name]
                 self._record_expr(callee, efn.fn_type)
                 named = expr.args
+                # Nothing checks the extra arguments against the format that reads them.
+                if efn.is_variadic and self._raw_depth <= 0:
+                    raise ZcError.single(
+                        code="E2008",
+                        message=f"calling the variadic function `{name}` is only allowed inside a `raw {{ ... }}` block",
+                        span=expr.span,
+                        hint="wrap the call in `raw { ... }`",
+                    )
                 if efn.is_variadic and len(expr.args) >= len(efn.params):
                     named = expr.args[: len(efn.params)]
                     for arg in expr.args[len(efn.params) :]:
@@ -8495,12 +8503,18 @@ class TypeChecker:
         number = arg.operand if isinstance(arg, UnaryExpr) and arg.op == "-" else arg
         if isinstance(arg, BytesLitExpr):
             want = CSTR_TY  # a C string, as for a `cstr` parameter
-        elif isinstance(number, LitExpr) and number.kind == "int" and 0 <= number.value < 2**31:
+        elif (
+            isinstance(number, LitExpr)
+            and number.kind == "int"
+            and number.suffix is None
+            and 0 <= number.value < 2**31
+        ):
             want = I32_TY  # as in C: a small constant is an `int`
         got = self._with_extern_arg(
             True, lambda: self._check_expr(arg, want) if want else self._synth_expr(arg)
         )
-        if not isinstance(got, (PrimTy, PtrTy)) or got in (UNIT_TY, VOID_TY):
+        scalar = is_int_type(got) or is_float_type(got) or got in (BOOL_TY, CSTR_TY)
+        if not (scalar or isinstance(got, PtrTy)):
             raise ZcError.single(
                 code="E2005",
                 message=f"`{got.pretty()}` cannot be passed to the variadic function `{fn_name}`",

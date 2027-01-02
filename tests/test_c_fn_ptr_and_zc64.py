@@ -1419,6 +1419,10 @@ class TestNative64Zc(unittest.TestCase):
             (work / "bad.zc").write_text(bad, encoding="utf-8")
             res = _zc([str(work / "bad.zc"), "--check-only"])
             self.assertIn("cannot be passed to the variadic function", res.stdout + res.stderr)
+            unmarked = source.replace("raw { ", "").replace(" }\n}\n", "\n}\n")
+            (work / "unmarked.zc").write_text(unmarked, encoding="utf-8")
+            res = _zc([str(work / "unmarked.zc"), "--check-only"])
+            self.assertIn("only allowed inside a `raw", res.stdout + res.stderr)
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
