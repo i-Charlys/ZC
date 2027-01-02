@@ -1624,7 +1624,7 @@ fn sort_by_insert<T>(v: T[], lo: i64, hi: i64, less: fn(T, T) -> bool) {
         x := v[i]
         j := i
         for _s in 0..i - lo {
-            if !less(x, v[j - 1]) { break }
+            if !less(x, v[j - 1]) { stop }
             v[j] = v[j - 1]
             j -= 1
         }
@@ -1636,9 +1636,9 @@ fn sort_by_sift<T>(v: T[], lo: i64, root: i64, count: i64, less: fn(T, T) -> boo
     r := root
     for _level in 0..63 {
         c := 2 * r + 1
-        if c >= count { break }
+        if c >= count { stop }
         if c + 1 < count && less(v[lo + c], v[lo + c + 1]) { c += 1 }
-        if !less(v[lo + r], v[lo + c]) { break }
+        if !less(v[lo + r], v[lo + c]) { stop }
         t := v[lo + r]
         v[lo + r] = v[lo + c]
         v[lo + c] = t
@@ -1671,7 +1671,7 @@ pub fn sort_by<T>(v: T[], less: fn(T, T) -> bool) {
     n := v.len
     run := 1
     for i in 1..n {
-        if less(v[i], v[i - 1]) { break }
+        if less(v[i], v[i - 1]) { stop }
         run += 1
     }
     if run >= n { return }
@@ -1683,7 +1683,7 @@ pub fn sort_by<T>(v: T[], less: fn(T, T) -> bool) {
     hi := n
     depth := 0
     for _bit in 0..63 {
-        if (n >> _bit) == 0 { break }
+        if (n >> _bit) == 0 { stop }
         depth += 2
     }
     // every step either splits a run or drops one, so 2n + 1 steps are enough
@@ -1691,12 +1691,12 @@ pub fn sort_by<T>(v: T[], less: fn(T, T) -> bool) {
         len := hi - lo
         if len <= 20 || depth == 0 {
             if len <= 20 { sort_by_insert(v, lo, hi, less) } else { sort_by_heap(v, lo, hi, less) }
-            if sp == 0 { break }
+            if sp == 0 { stop }
             sp -= 1
             lo = lo_s[sp]
             hi = hi_s[sp]
             depth = depth_s[sp]
-            continue
+            next
         }
         mid := lo + len / 2
         p := mid
