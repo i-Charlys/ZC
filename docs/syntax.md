@@ -413,7 +413,7 @@ cimport "zcrudp_fec_ge.h"                    // direct C header import (0 ns FFI
 
 extern "C" {
     fn puts(s: cstr) -> i32
-    fn printf(fmt: cstr, ...) -> i32        // C variadic: extra args are numbers, booleans or pointers
+    fn printf(fmt: cstr, ...) -> i32        // C variadic: call it inside `raw`; the format is not checked
 }
 
 fn peek(p: const *u8) -> u8 {
