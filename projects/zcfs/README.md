@@ -100,7 +100,11 @@ per line or one array of objects: `sum:FIELD` (sum and number of the integers),
 `count:FIELD=VALUE`, `rows:FIELD=VALUE` (`offset:record`). VALUE is written as
 JSON (`"abc"`, `12`, `null`). The fields are kept as columns under each block's
 SHA-256, made in the background while the file is written; `queries.log` gives,
-for every question, the bytes of the file it had to read.
+for every question, the bytes of the file it had to read. When columns cannot be
+made (records running across blocks for more than 32 MiB, which indented JSON
+made of the same few lines can do, or more than 64 fields), the question is
+answered by one pass over the file: slower, never refused. Only a single record
+of 96 MiB or more is.
 
 1 GiB, 28 million lines `{"id":…,"v":…,"name":"abc"}`, 4 cores, file and cache
 in memory, one run each:
@@ -128,9 +132,6 @@ compares every answer with a full pass while it changes the files.
 
 ## Limits
 
-- JSON whose records run across blocks for more than 32 MiB is refused ("File too
-  large"). Indented JSON made of the same few lines over and over can be cut so
-  that every block ends inside a record, and then a file over 32 MiB is refused.
 - A file changed in the store, not through the mount, is computed in full at the
   first `stat` or read of a view: `stat` needs the size.
 - Those rules run on everything written, read or not.

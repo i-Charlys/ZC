@@ -180,6 +180,17 @@ try:
         except OSError:
             continue
         raise AssertionError((name, got))
+    # Files the columns cannot hold are answered from their bytes, not refused:
+    # the same indented lines over and over (no block ends between two records) on
+    # more than 32 MiB, and more fields in a block than columns are made for.
+    d = "[\n      " + ",\n      ".join("1" * 6) + "\n    ]"
+    same = [[["id", str(i)], ["v", "3"], ["name", '"abc"'], ["d", d]] for i in range(420000)]
+    many = [[[f"f{rng.randrange(200)}", str(i)], ["id", str(i)], ["v", str(i % 97)]] for i in range(20000)]
+    for name, records, shape in (("same.json", same, "pretty"), ("many.json", many, "lines")):
+        data, where = document(records, shape)
+        open(f"{mnt}/in/{name}", "wb").write(data)
+        check(name, records, where, name)
+        print(name, len(data), "bytes", len(records), "records")
     print(f"all {asked} JSON answers match a full pass")
 finally:
     subprocess.run(["fusermount3", "-u", "-z", mnt])

@@ -28,6 +28,8 @@ extern "C" {
     fn pwrite(fd: i32, buf: const *void, n: u64, off: i64) -> i64
     fn read(fd: i32, buf: *void, n: u64) -> i64
     fn write(fd: i32, buf: const *void, n: u64) -> i64
+    fn ftruncate(fd: i32, size: i64) -> i32
+    fn lseek(fd: i32, off: i64, whence: i32) -> i64
     fn close(fd: i32) -> i32
     fn unlink(path: cstr) -> i32
     fn rename(a: cstr, b: cstr) -> i32
@@ -1776,6 +1778,105 @@ fn prepare_groups(m: u8[], i: u64) {
     }
 }
 
+// Whether the string whose text is m[from..end] stands for m[want..want+len].
+fn says(m: u8[], from: u64, end: u64, want: u64, len: u64) -> bool {
+    // An escape is six bytes at most for one byte, so a longer text cannot be it.
+    if end - from < len or end - from > 6u64 * len => return false
+    decode(m, from, end, J_KEY) == len and memcmp(as_ptr(m[J_KEY..J_KEY + len]), as_ptr(m[want..want + len]), len) == 0
+}
+
+// The same answers as from the columns, by one pass over the bytes of the file. The
+// window slides from record to record, so only a record longer than it is refused.
+fn scan_records(m: u8[], input: i32, fd: i32, kind: u64, name: u64, name_len: u64,
+    want_tag: u8, want_int: u64, want_len: u64) -> u32 {
+    room := PART - IO
+    have := 0u64
+    off := 0u64 // where in the file the window starts
+    p := IO
+    ended := false
+    total := 0u64
+    found := 0u64
+    for _s in 0u64..0x7FFFFFFFFFFFu64 {
+        end := IO + have
+        p = skip_space(m, p, end)
+        if p < end and (m[p] == ',' or m[p] == '[' or m[p] == ']') {
+            p += 1u64
+            next
+        }
+        after := NONE // past the record at p, if it ends in the window
+        value := NONE // the wanted field in it, and where that ends
+        value_to := 0u64
+        if p < end {
+            if m[p] != '{' => return 84u32
+            q := skip_space(m, p + 1u64, end)
+            if q < end and m[q] == '}' => after = q + 1u64
+            for _member in p..end {
+                if after != NONE or q >= end or m[q] != '"' => stop
+                key_end := string_end(m, q, end)
+                if key_end == NONE => stop
+                wanted := says(m, q + 1u64, key_end - 1u64, name, name_len)
+                q = skip_space(m, key_end, end)
+                if q >= end or m[q] != ':' => stop
+                q = skip_space(m, q + 1u64, end)
+                stop_at := value_end(m, q, end)
+                if stop_at == NONE => stop
+                if wanted {
+                    value = q
+                    value_to = stop_at
+                }
+                q = skip_space(m, stop_at, end)
+                if q < end and m[q] == '}' {
+                    after = q + 1u64
+                    stop
+                }
+                if q >= end or m[q] != ',' => stop
+                q = skip_space(m, q + 1u64, end)
+            }
+        }
+        if after == NONE { // bring the record to the front and read on
+            if ended {
+                if p >= end => stop
+                return 84u32
+            }
+            if p == IO and have == room => return 27u32 // shortcut: a record of 96 MiB
+            _ := memmove(as_ptr(m[IO..PART]), as_ptr(m[p..PART]), end - p)
+            off += p - IO
+            have = end - p
+            p = IO
+            got := read_full(m, input, IO + have, room - have, off + have)
+            a64(m, G + G_FILE_READ, got)
+            ended = got < room - have
+            have += got
+            next
+        }
+        if value != NONE {
+            is_int := m[value] != '"' and integer(m, value, value_to, J_KEY + 4096u64)
+            number := if is_int { g64(m, J_KEY + 4096u64) } else { 0u64 }
+            if kind == 1u64 {
+                if is_int {
+                    total = total +% number
+                    found += 1u64
+                }
+            } else {
+                hit := if want_tag == T_INT {
+                    is_int and number == want_int
+                } else if want_tag == T_TEXT {
+                    m[value] == '"' and says(m, value + 1u64, value_to - 1u64, J_WANT, want_len)
+                } else {
+                    not is_int and m[value] != '"' and value_to - value == want_len and memcmp(as_ptr(m[value..value_to]), as_ptr(m[J_WANT..J_WANT + want_len]), want_len) == 0
+                }
+                if hit {
+                    found += 1u64
+                    if kind == 3u64 => write_row(m, fd, off + (p - IO), p, after)
+                }
+            }
+        }
+        p = after
+    }
+    if kind != 3u64 => write_total(m, fd, kind, total, found)
+    0u32
+}
+
 // The question at NEEDLE[0..n]: 1 sum, 2 count, 3 rows; 0 none.
 fn question(m: u8[], n: u64) -> u64 {
     colon := byte_from(m, NEEDLE, NEEDLE + n, ':')
@@ -1843,6 +1944,13 @@ fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32) -> u32 {
         if last != b or change != 0u64 or not whole {
             e := load_group(m, i, b, last)
             if e != 0u32 {
+                // Columns that cannot be made (a group too long, too many fields) are
+                // no reason to refuse the question: answer it from the bytes.
+                if e == 27u32 or e == 84u32 {
+                    _ := ftruncate(fd, 0i64)
+                    _ := lseek(fd, 0i64, 0)
+                    e = scan_records(m, input, fd, kind, name, name_len, want_tag, want_int, want_len)
+                }
                 _ := close(input)
                 return e
             }
@@ -1916,21 +2024,19 @@ fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32) -> u32 {
                 }
                 start := IO + u64(read_u32_le(m, OUT + 32u64 + r * 4u64))
                 stop_at := value_end(m, start, IO + span)
-                if stop_at == NONE => next
-                t := J_KEY
-                q := decimal(m, t, off + (start - IO))
-                m[q] = ':'
-                _ := write(fd, as_ptr(m[t..q + 1u64]), q + 1u64 - t)
-                _ := write(fd, as_ptr(m[start..stop_at]), stop_at - start)
-                m[t] = '\n'
-                _ := write(fd, as_ptr(m[t..t + 1u64]), 1u64)
+                if stop_at != NONE => write_row(m, fd, off + (start - IO), start, stop_at)
             }
             stop
         }
         b = last + 1u64
     }
     _ := close(input)
-    if kind == 3u64 => return 0u32
+    if kind != 3u64 => write_total(m, fd, kind, total, found)
+    0u32
+}
+
+// "TOTAL COUNT" for a sum, "COUNT" for a count.
+fn write_total(m: u8[], fd: i32, kind: u64, total: u64, found: u64) {
     t := J_KEY
     q := t
     if kind == 1u64 {
@@ -1946,7 +2052,17 @@ fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32) -> u32 {
     q = decimal(m, q, found)
     m[q] = '\n'
     _ := write(fd, as_ptr(m[t..q + 1u64]), q + 1u64 - t)
-    0u32
+}
+
+// One line of rows: "offset:record".
+fn write_row(m: u8[], fd: i32, offset: u64, start: u64, stop_at: u64) {
+    t := J_KEY
+    q := decimal(m, t, offset)
+    m[q] = ':'
+    _ := write(fd, as_ptr(m[t..q + 1u64]), q + 1u64 - t)
+    _ := write(fd, as_ptr(m[start..stop_at]), stop_at - start)
+    m[t] = '\n'
+    _ := write(fd, as_ptr(m[t..t + 1u64]), 1u64)
 }
 
 // ------------------------------------------------------------------ search
