@@ -1,0 +1,155 @@
+// bitslice.zc — a column of small integers stored one bit plane at a time, high bit first.
+//
+// `count_gt` asks "how many values are > t" and stops reading planes of a group of 64 values
+// as soon as the high bits have decided every one of them. It reports how many planes it
+// read, so a caller can check the cost of an answer instead of trusting it (the read counter
+// of docs: zc-garanties-de-lecture). The answer is always the exact count; only the cost changes.
+//
+// Measured (C version, 2^29 values, AVX-512): 1 bit 3.8x, 2 bits 2.3x, 4 bits 1.3x faster than a
+// vectorised byte array; slower or equal from 7 bits up. Paying the fold (one pass, about 2-4 scans)
+// is repaid after 2-8 questions. See NOTE-3 in the project notes.
+
+import "std/succinct"
+
+const VC_WORDS: i64 := 64
+const VC_PLANES: i64 := 8
+
+struct VCol {
+    planes: u64[512]
+    n: i64
+    width: i64
+}
+
+struct Count {
+    n: i64
+    planes_read: i64
+}
+
+pub fn vcol_new(width: i64) -> VCol {
+    VCol { planes: [0u64; 512], n: 0, width: width }
+}
+
+/// The fold: one pass over the values, paid once. Returns false when the column is full.
+pub fn vcol_push(c: &VCol, v: u64) -> bool {
+    if c.n >= VC_WORDS * 64 or c.width < 1 or c.width > VC_PLANES {
+        return false
+    }
+    w := c.n >> 6
+    b := u64(c.n & 63)
+    for k in 0..VC_PLANES {
+        if k < c.width {
+            bit := (v >> u64(c.width - 1 - k)) & 1u64
+            if bit != 0u64 {
+                c.planes[w * VC_PLANES + k] |= 1u64 << b
+            }
+        }
+    }
+    c.n += 1
+    true
+}
+
+/// Exact number of values > t, and the number of 64-value planes actually read.
+pub fn vcol_count_gt(c: &VCol, t: u64) -> Count {
+    total: i64 := 0
+    reads: i64 := 0
+    nw := (c.n + 63) >> 6
+    for w in 0..VC_WORDS {
+        if w < nw {
+            valid: u64 := 0xFFFF_FFFF_FFFF_FFFFu64
+            rem := c.n - w * 64
+            if rem < 64 {
+                valid = (1u64 << u64(rem)) - 1u64
+            }
+            gt: u64 := 0u64
+            eq: u64 := valid
+            for k in 0..VC_PLANES {
+                if k < c.width and eq != 0u64 {
+                    reads += 1
+                    p := c.planes[w * VC_PLANES + k]
+                    tb := (t >> u64(c.width - 1 - k)) & 1u64
+                    if tb == 0u64 {
+                        gt = gt | (eq & p)
+                        eq = eq & ~p
+                    } else {
+                        eq = eq & p
+                    }
+                }
+            }
+            total += i64(popcount64(gt))
+        }
+    }
+    Count { n: total, planes_read: reads }
+}
+
+/// Read one value back (about 5x slower than an array: one bit from each plane).
+pub fn vcol_get(c: &VCol, i: i64) -> u64 {
+    w := i >> 6
+    b := u64(i & 63)
+    v: u64 := 0u64
+    for k in 0..VC_PLANES {
+        if k < c.width {
+            v = (v << 1u64) | ((c.planes[w * VC_PLANES + k] >> b) & 1u64)
+        }
+    }
+    v
+}
+
+fn lcg(x: u64) -> u64 {
+    x *% 6364136223846793005u64 +% 1442695040888963407u64
+}
+
+/// Check against a plain scan on three shapes of data. Returns 0 when everything agrees.
+fn main() -> i32 {
+    vals := [0u64; 4096]
+    for shape in 0..3 {
+        x: u64 := 12345u64 + u64(shape)
+        for i in 0..4096 {
+            x = lcg(x)
+            r := (x >> 33) & 255u64
+            if shape == 0 {
+                vals[i] = r // random 8 bits: little to skip
+            } else if shape == 1 {
+                vals[i] = r & 15u64 // small values: the top bits decide at once
+            } else {
+                vals[i] = u64(i >> 4) // sorted: whole groups decided by the top planes
+            }
+        }
+        c := vcol_new(8)
+        for i in 0..4096 {
+            if !vcol_push(&c, vals[i]) {
+                return 1
+            }
+        }
+        for i in 0..4096 {
+            if vcol_get(&c, i) != vals[i] {
+                return 2
+            }
+        }
+        ts := [0u64, 1u64, 15u64, 37u64, 128u64, 200u64, 255u64]
+        worst: i64 := 0
+        for q in 0..7 {
+            t := ts[q]
+            want: i64 := 0
+            for i in 0..4096 {
+                if vals[i] > t {
+                    want += 1
+                }
+            }
+            got := vcol_count_gt(&c, t)
+            if got.n != want {
+                return i32(10 + shape)
+            }
+            if got.planes_read > worst {
+                worst = got.planes_read
+            }
+        }
+        // shape 1 (values < 16) against t >= 16: one plane per group is enough
+        if shape == 1 {
+            got := vcol_count_gt(&c, 200u64)
+            if got.planes_read > 64 * 4 {
+                return 20
+            }
+        }
+    }
+    0
+}

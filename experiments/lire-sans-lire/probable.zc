@@ -1,0 +1,250 @@
+// probable.zc — ask a yes/no question about a raw file that nobody has prepared, and get an answer in two steps:
+// first a PROBABLE one, with its margin, after a time or a number of units you choose; then the EXACT one.
+//
+//   f := mmap_open_ro("data.bin")?                    (an opaque handle cannot live in a struct, so the caller keeps it)
+//   a := ask_new(i64(mmap_len(f)), 10, 20, 1000, 42)  "are there at least 1000 bytes with value in [10, 20]?", order seed 42
+//   r := ask_run(&a, f, 20_000_000)?                  read for at most 20 ms ; r.decided is true only if the answer is certain
+//   r := ask_run(&a, f, 0)?                           budget 0 : read until the answer is certain (exact at the latest when all units are read)
+//   mmap_close(f)
+//
+// Reads are spread: units of 4 KiB in a seeded order that looks random (a bijection of the unit numbers, so no unit
+// is read twice), replayable from the seed. A YES is certain as soon as the matches already found reach `s`;
+// a NO is certain as soon as the matches found plus every unread byte cannot reach `s` (never sooner: see NOTE-4).
+//
+// Two margins, 95 %, because one of them can lie:
+//   margin_sure    holds for any data when the units come in random order (Serfling's bound on the per-unit
+//                  counts, each between 0 and 4096). Wide.
+//   margin_normal  the usual sample estimate. Narrow, and wrong when matches are rare or piled in a few units:
+//                  `normal_reliable` is false then (the matches, or the non-matches, are carried by fewer than
+//                  30 units' worth: (sum c)^2 / sum c^2 < 30), and the caller must use margin_sure.
+
+import "std/mmap"
+import "std/time"
+
+pub const UNIT: i64 := 4096
+const LN40: f64 := 3.6888794541139363
+
+pub struct Answer {
+    pub decided: bool // the yes/no is certain
+    pub exact: bool // every unit was read: count_read is the exact count
+    pub yes: bool // certain if decided, else the best guess (estimate >= s)
+    pub clear: bool // not decided but s lies outside estimate +- margin_sure: the guess holds with 95 % whatever the data
+    pub estimate: f64 // estimated number of matching bytes in the whole file
+    pub margin_sure: f64
+    pub margin_normal: f64
+    pub normal_reliable: bool
+    pub count_read: i64 // matches among the bytes read
+    pub units_read: i64
+    pub units_total: i64
+    pub seed: u64
+}
+
+pub struct Ask {
+    pub size: i64
+    pub units_total: i64
+    pub dom_bits: i64
+    pub k: u64 // position in the order
+    pub lo_v: u8
+    pub hi_v: u8
+    pub s: i64
+    pub seed: u64
+    pub n: i64 // units read
+    pub count_read: i64
+    pub bytes_read: i64
+    pub sum_c: f64
+    pub sum_c2: f64
+    pub sum_d2: f64 // same for the bytes that do NOT match (the count of the others)
+    pub with_match: i64 // units with at least one match
+    pub all_match: i64 // units where every byte matches
+}
+
+fn fsqrt(x: f64) -> f64 {
+    if x <= 0.0 {
+        return 0.0
+    }
+    y: f64 := x
+    if y < 1.0 {
+        y = 1.0
+    }
+    for i in 0..60 {
+        y = 0.5 * (y + x / y)
+    }
+    y
+}
+
+/// A bijection of 0..2^m-1 that depends on the seed: odd multiplications and xor-shifts.
+fn order_at(k: u64, m: i64, seed: u64) -> u64 {
+    mask := (1u64 << u64(m)) - 1u64
+    x := (k +% (seed *% 0x9E3779B97F4A7C15u64)) & mask
+    x = (x *% 0xBF58476D1CE4E5B9u64) & mask
+    x = x ^ (x >> u64(m / 2 + 1))
+    x = (x *% 0x94D049BB133111EBu64) & mask
+    x = x ^ (x >> u64(m / 3 + 1))
+    x = (x *% 0xD6E8FEB86659FD93u64) & mask
+    x ^ (x >> u64(m / 2 + 1))
+}
+
+pub fn ask_new(size: i64, lo_v: u8, hi_v: u8, s: i64, seed: u64) -> Ask {
+    nu := (size + UNIT - 1) / UNIT
+    m: i64 := 1
+    for i in 0..40 {
+        if (1i64 << m) < nu {
+            m += 1
+        }
+    }
+    Ask {
+        size: size, units_total: nu, dom_bits: m, k: 0u64, lo_v: lo_v, hi_v: hi_v, s: s, seed: seed,
+        n: 0, count_read: 0, bytes_read: 0, sum_c: 0.0, sum_c2: 0.0, sum_d2: 0.0, with_match: 0, all_match: 0,
+    }
+}
+
+fn snapshot(a: &Ask) -> Answer {
+    nu := a.units_total
+    n := a.n
+    unread := a.size - a.bytes_read
+    decided: bool := false
+    yes: bool := false
+    if a.count_read >= a.s {
+        decided = true
+        yes = true
+    } else if a.count_read + unread < a.s {
+        decided = true
+    }
+    exact := n >= nu
+    est: f64 := f64(a.count_read)
+    ms: f64 := 0.0
+    mn: f64 := 0.0
+    if n > 0 and not exact {
+        nf := f64(n)
+        nuf := f64(nu)
+        est = f64(a.count_read) * f64(a.size) / f64(a.bytes_read)
+        fpc := 1.0 - (nf - 1.0) / nuf
+        ms = nuf * f64(UNIT) * fsqrt(fpc * LN40 / (2.0 * nf))
+        if n > 1 {
+            mean := a.sum_c / nf
+            var := (a.sum_c2 - nf * mean * mean) / (nf - 1.0)
+            if var < 0.0 {
+                var = 0.0
+            }
+            mn = 1.96 * nuf * fsqrt((1.0 - nf / nuf) * var / nf)
+        }
+    }
+    // the usual margin needs no few units to carry the count: the "effective number of units" (sum c)^2 / sum c^2,
+    // for the matches and for the non-matches, must be at least 30
+    neff_c: f64 := 0.0
+    neff_d: f64 := 0.0
+    if a.sum_c2 > 0.0 {
+        neff_c = a.sum_c * a.sum_c / a.sum_c2
+    }
+    sum_d := f64(a.bytes_read - a.count_read)
+    if a.sum_d2 > 0.0 {
+        neff_d = sum_d * sum_d / a.sum_d2
+    }
+    reliable := not exact and n >= 30 and neff_c >= 30.0 and neff_d >= 30.0
+    if exact {
+        reliable = true
+    }
+    if not decided {
+        yes = est >= f64(a.s)
+    }
+    clear := decided or exact or (f64(a.s) < est - ms) or (f64(a.s) > est + ms)
+    Answer {
+        decided: decided, exact: exact, yes: yes, clear: clear, estimate: est, margin_sure: ms, margin_normal: mn,
+        normal_reliable: reliable, count_read: a.count_read, units_read: n, units_total: nu, seed: a.seed,
+    }
+}
+
+/// Read the next unit of the order. Returns false when there is none left.
+fn read_next(a: &Ask, f: MappedFile) -> bool ! i32 {
+    buf := [0u8; 4096]
+    dom := 1u64 << u64(a.dom_bits)
+    idx: i64 := -1
+    for w in 0..67108864 {
+        if idx < 0 and a.k < dom {
+            cand := i64(order_at(a.k, a.dom_bits, a.seed))
+            a.k += 1u64
+            if cand < a.units_total {
+                idx = cand
+            }
+        }
+        if idx >= 0 or a.k >= dom {
+            stop
+        }
+    }
+    if idx < 0 {
+        return Ok(false)
+    }
+    off := idx * UNIT
+    len := a.size - off
+    if len > UNIT {
+        len = UNIT
+    }
+    _got := switch mmap_read(f, u64(off), buf[0..len]) {
+        Ok(v) => v
+        Err(e) => return Err(e)
+    }
+    c: i64 := 0
+    for i in 0..4096 {
+        if i < len {
+            b := buf[i]
+            if b >= a.lo_v and b <= a.hi_v {
+                c += 1
+            }
+        }
+    }
+    a.n += 1
+    a.bytes_read += len
+    a.count_read += c
+    a.sum_c += f64(c)
+    a.sum_c2 += f64(c) * f64(c)
+    a.sum_d2 += f64(len - c) * f64(len - c)
+    if c > 0 {
+        a.with_match += 1
+    }
+    if c == len {
+        a.all_match += 1
+    }
+    Ok(true)
+}
+
+/// Read more units until the answer is certain, every unit is read, or `budget_ns` has passed (0 = no time limit).
+/// Call it again to go on from where it stopped.
+pub fn ask_run(a: &Ask, f: MappedFile, budget_ns: u64) -> Answer ! i32 {
+    start := now_ns()
+    for step in 0..67108864 {
+        cur := snapshot(a)
+        if cur.decided or cur.exact {
+            stop
+        }
+        if budget_ns > 0u64 and elapsed_ns(start) >= budget_ns {
+            stop
+        }
+        more := switch read_next(a, f) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+        }
+        if not more {
+            stop
+        }
+    }
+    Ok(snapshot(a))
+}
+
+/// Same, but stops after `max_units` more units (a budget counted in reads: for tests and replay).
+pub fn ask_run_units(a: &Ask, f: MappedFile, max_units: i64) -> Answer ! i32 {
+    target := a.n + max_units
+    for step in 0..67108864 {
+        cur := snapshot(a)
+        if cur.decided or cur.exact or a.n >= target {
+            stop
+        }
+        more := switch read_next(a, f) {
+            Ok(v) => v
+            Err(e) => return Err(e)
+        }
+        if not more {
+            stop
+        }
+    }
+    Ok(snapshot(a))
+}

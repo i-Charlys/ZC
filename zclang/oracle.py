@@ -427,8 +427,8 @@ def run_lean_report(path: Path, *, level: str = "full") -> str:
         prog,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     data = _analyze_lean(path, prog, level=level)
@@ -454,8 +454,8 @@ def _compile_context(path: Path) -> Tuple[Program, Any, Any, Any, str, Dict[str,
         prog,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     prog = monomorphize_program(prog)
@@ -776,8 +776,8 @@ def cmd_lean(argv: Sequence[str], *, prog: str = "zc") -> int:
             parsed,
             filename=str(path),
             include_dirs=(),
-            stdlib_dir=str(repo_root / "stdlib"),
-            csrc_dir=str(repo_root / "csrc"),
+            stdlib_dir=repo_root / "stdlib",
+            csrc_dir=repo_root / "csrc",
             target=target_info,
         )
         data = _analyze_lean(path, parsed, level=ns.level)
@@ -811,8 +811,8 @@ def cmd_arxiv(argv: Sequence[str], *, prog: str = "zc") -> int:
             parsed,
             filename=str(path),
             include_dirs=(),
-            stdlib_dir=str(repo_root / "stdlib"),
-            csrc_dir=str(repo_root / "csrc"),
+            stdlib_dir=repo_root / "stdlib",
+            csrc_dir=repo_root / "csrc",
             target=target_info,
         )
         facts = [
@@ -859,8 +859,8 @@ def _collect_trust_axioms(path: Path) -> Dict[str, Any]:
         parsed,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     raw_blocks: List[Dict[str, Any]] = []
@@ -902,8 +902,8 @@ def _load_parsed_for_contracts(path: Path) -> Tuple[str, Program]:
         parsed,
         filename=str(path),
         include_dirs=(),
-        stdlib_dir=str(repo_root / "stdlib"),
-        csrc_dir=str(repo_root / "csrc"),
+        stdlib_dir=repo_root / "stdlib",
+        csrc_dir=repo_root / "csrc",
         target=target_info,
     )
     return source, parsed
