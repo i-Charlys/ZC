@@ -11,6 +11,9 @@ The signature of a rule says what it does:
   fn change(input: const u8[], out: u8[]) -> i64 rewrite whole lines
   fn byte(c: u8) -> u8                           change each byte: same size,
                                                  so only what is read is computed
+Nothing is prepared while a file is written: a question does its work when asked.
+ZCFS_AHEAD=1 prepares answers in the background instead.
+
 Every rule is `#[caps()]` and `#[deterministic]`: the compiler then checks that
 its answer depends on its arguments only, so it may be reused.
 """
@@ -183,7 +186,9 @@ def main(argv):
         f.write(boot)
         f.flush()
         os.fsync(f.fileno())
-    command = [str(daemon), str(store), identity, os.environ.get("ZCFS_CACHE_MB", "4096")]
+    # ZCFS_AHEAD=1: prepare answers while files are written, instead of when asked.
+    ahead = "1" if os.environ.get("ZCFS_AHEAD") == "1" else "0"
+    command = [str(daemon), str(store), identity, os.environ.get("ZCFS_CACHE_MB", "4096"), ahead]
     status = serve(command, mountpoint)
     if status == 0:
         os.sync()

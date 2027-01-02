@@ -30,6 +30,7 @@ extern "C" {
     fn write(fd: i32, buf: const *void, n: u64) -> i64
     fn ftruncate(fd: i32, size: i64) -> i32
     fn lseek(fd: i32, off: i64, whence: i32) -> i64
+    fn memfd_create(name: cstr, flags: u32) -> i32
     fn statvfs(path: const *void, out: *void) -> i32
     fn close(fd: i32) -> i32
     fn unlink(path: cstr) -> i32
@@ -153,6 +154,7 @@ const G_MARK_FREE := 408u64
 const G_FILE_READ := 424u64 // bytes of inputs read
 const G_WALK := 432u64 // 2 x u64: a walk over JSON groups
 const G_NEEDLES := 416u64 // needles ever named
+const G_AHEAD := 448u64 // 1: prepare on write (ZCFS_AHEAD=1); 0: work when asked
 const G_OWNERS := 256u64 // 16 x u64
 const G_POWERS := 512u64 // r^0 .. r^32
 
@@ -957,6 +959,8 @@ fn work_ahead(m: u8[], i: u64, from: u64, count: u64, worth: u64) {
 // The disk that holds the cache is more than 80 % full, as `df` counts it:
 // columns, which are kept beside the bytes and not instead of them, are no longer
 // made.
+fn preparing(m: u8[]) -> bool { g64(m, G + G_AHEAD) != 0u64 }
+
 fn nearly_full(m: u8[]) -> bool {
     p := path_cache_dir(m, 7u64)
     st: u8[256] := [..0]
@@ -1797,13 +1801,14 @@ fn says(m: u8[], from: u64, end: u64, want: u64, len: u64) -> bool {
     decode(m, from, end, J_KEY) == len and memcmp(as_ptr(m[J_KEY..J_KEY + len]), as_ptr(m[want..want + len]), len) == 0
 }
 
-// The same answers as from the columns, by one pass over the bytes of the file. The
-// window slides from record to record, so only a record longer than it is refused.
+// The records of the file from offset `from`, up to the first one that starts at
+// `limit` or later: their sum and count into acc[0..2], where it stopped into
+// acc[2]. Rows are written to `fd`. The window of `room` bytes slides from record
+// to record, so only a record longer than it is refused (27).
 fn scan_records(m: u8[], input: i32, fd: i32, kind: u64, name: u64, name_len: u64,
-    want_tag: u8, want_int: u64, want_len: u64) -> u32 {
-    room := PART - IO
+    want_tag: u8, want_int: u64, want_len: u64, from: u64, limit: u64, room: u64, acc: u64[]) -> u32 {
     have := 0u64
-    off := 0u64 // where in the file the window starts
+    off := from // where in the file the window starts
     p := IO
     ended := false
     total := 0u64
@@ -1815,6 +1820,7 @@ fn scan_records(m: u8[], input: i32, fd: i32, kind: u64, name: u64, name_len: u6
             p += 1u64
             next
         }
+        if p < end and off + (p - IO) >= limit => stop
         after := NONE // past the record at p, if it ends in the window
         value := NONE // the wanted field in it, and where that ends
         value_to := 0u64
@@ -1851,7 +1857,7 @@ fn scan_records(m: u8[], input: i32, fd: i32, kind: u64, name: u64, name_len: u6
                 return 84u32
             }
             if p == IO and have == room => return 27u32 // shortcut: a record of 96 MiB
-            _ := memmove(as_ptr(m[IO..PART]), as_ptr(m[p..PART]), end - p)
+            _ := memmove(as_ptr(m[IO..IO + room]), as_ptr(m[p..IO + have]), end - p)
             off += p - IO
             have = end - p
             p = IO
@@ -1885,8 +1891,104 @@ fn scan_records(m: u8[], input: i32, fd: i32, kind: u64, name: u64, name_len: u6
         }
         p = after
     }
-    if kind != 3u64 => write_total(m, fd, kind, total, found)
+    acc[0] = total
+    acc[1] = found
+    acc[2] = off + (p - IO)
     0u32
+}
+
+// The first offset at or after `at` that looks like the start of a record: a new
+// line, the same margin as the first record, "{". NONE if there is none near.
+fn record_near(m: u8[], input: i32, at: u64, margin: u64) -> u64 {
+    got := read_full(m, input, IO, 1048576u64, at)
+    for p in IO..IO + got {
+        if m[p] != '\n' => next
+        q := p + 1u64 + margin
+        if q >= IO + got => stop
+        if m[q] != '{' => next
+        same := true
+        for k in 0u64..margin {
+            if m[p + 1u64 + k] != m[J_WANT + 1024u64 + k] => same = false
+        }
+        if same => return at + (q - IO)
+    }
+    NONE
+}
+
+// The same answers as from the columns, by passes over the bytes of the file. A
+// sum or a count is shared between processes, each starting where a record seems
+// to: their results are only added when each one stopped exactly where the next
+// had started, as one pass would have. Else, or for rows, one pass.
+// shortcut: rows on one thread, until someone asks many of them on large files
+fn scan_answer(m: u8[], input: i32, fd: i32, kind: u64, name: u64, name_len: u64,
+    want_tag: u8, want_int: u64, want_len: u64, size: u64) -> u32 {
+    one := [0u64; 3]
+    starts := [0u64; 5]
+    got := read_full(m, input, IO, 4096u64, 0u64)
+    first := NONE
+    for p in IO..IO + got {
+        if m[p] == '{' {
+            first = p - IO
+            stop
+        }
+    }
+    shares := if kind == 3u64 or size < 8388608u64 or first == NONE or first > 1024u64 { 1u64 } else { WORKERS }
+    margin := 0u64
+    if shares > 1u64 {
+        for k in 0u64..first {
+            c := m[IO + first - 1u64 - k]
+            if c != ' ' and c != '\t' => stop
+            m[J_WANT + 1024u64 + k] = ' '
+            margin += 1u64
+        }
+        for k in 0u64..margin { m[J_WANT + 1024u64 + k] = m[IO + first - margin + k] }
+        for w in 1u64..shares {
+            starts[w] = record_near(m, input, size / shares * w, margin)
+            if starts[w] == NONE or starts[w] <= starts[w - 1u64] => shares = 1u64
+        }
+    }
+    if shares > 1u64 {
+        starts[shares] = NONE
+        results := memfd_create(c"zcfs-scan", 0u32) // 32 bytes a process
+        if results < 0 => return errno()
+        pids := [0i32; 4]
+        for w in 0u64..shares {
+            pid := fork()
+            if pid == 0 {
+                e := scan_records(m, input, fd, kind, name, name_len, want_tag, want_int, want_len,
+                    starts[w], starts[w + 1u64], 8388608u64, one)
+                result := [0u64; 4]
+                result[0] = u64(e)
+                for k in 0u64..3u64 { result[k + 1u64] = one[k] }
+                _ := pwrite(results, as_ptr(result), 32u64, i64(w * 32u64))
+                _exit(0)
+            }
+            pids[w] = pid
+        }
+        total := 0u64
+        found := 0u64
+        agree := true
+        status := [0i32; 1]
+        for w in 0u64..shares {
+            if pids[w] > 0 {
+                _ := waitpid(pids[w], as_ptr(status), 0)
+            }
+            result := [0u64; 4]
+            ok := pids[w] > 0 and pread(results, as_ptr(result), 32u64, i64(w * 32u64)) == 32
+            if not ok or result[0] != 0u64 or (w + 1u64 < shares and result[3] != starts[w + 1u64]) => agree = false
+            total = total +% result[1]
+            found += result[2]
+        }
+        _ := close(results)
+        if agree {
+            a64(m, G + G_FILE_READ, size)
+            write_total(m, fd, kind, total, found)
+            return 0u32
+        }
+    }
+    e := scan_records(m, input, fd, kind, name, name_len, want_tag, want_int, want_len, 0u64, NONE, PART - IO, one)
+    if e == 0u32 and kind != 3u64 => write_total(m, fd, kind, one[0], one[1])
+    e
 }
 
 // The question at NEEDLE[0..n]: 1 sum, 2 count, 3 rows; 0 none.
@@ -1901,9 +2003,9 @@ fn question(m: u8[], n: u64) -> u64 {
 }
 
 // Answer question k (its text at NEEDLE, n bytes) on input i into `fd`.
-fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32) -> u32 {
+fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32, from_bytes: bool) -> u32 {
     a := input_at(i)
-    if g64(m, a + I_JSON) == 0u64 and g64(m, a + I_SIZE) != 0u64 => return 84u32
+    if not from_bytes and g64(m, a + I_JSON) == 0u64 and g64(m, a + I_SIZE) != 0u64 => return 84u32
     kind := question(m, n)
     if kind == 0u64 => return 2u32
     name := byte_from(m, NEEDLE, NEEDLE + n, ':') + 1u64
@@ -1936,8 +2038,14 @@ fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32) -> u32 {
     p := path_in(m, 1u64, a + I_NAME, g64(m, a + I_NAMELEN))
     input := open_at(m, p, 0, 0u32)
     if input < 0 => return errno()
-    if nearly_full(m) {
-        e := scan_records(m, input, fd, kind, name, name_len, want_tag, want_int, want_len)
+    if from_bytes or nearly_full(m) {
+        st: u8[256] := [..0]
+        if not stat_fd(input, st) {
+            _ := close(input)
+            return errno()
+        }
+        size := read_u64_le(st, 40)
+        e := scan_answer(m, input, fd, kind, name, name_len, want_tag, want_int, want_len, size)
         _ := close(input)
         return e
     }
@@ -1966,7 +2074,7 @@ fn json_answer(m: u8[], k: u64, i: u64, n: u64, fd: i32) -> u32 {
                 if e == 27u32 or e == 84u32 {
                     _ := ftruncate(fd, 0i64)
                     _ := lseek(fd, 0i64, 0)
-                    e = scan_records(m, input, fd, kind, name, name_len, want_tag, want_int, want_len)
+                    e = scan_answer(m, input, fd, kind, name, name_len, want_tag, want_int, want_len, g64(m, a + I_SIZE))
                 }
                 _ := close(input)
                 return e
@@ -2252,14 +2360,18 @@ fn scan_block(m: u8[], fd: i32, len: u64, n: u64, off: u64, w: u64) -> u64 {
 fn search(m: u8[], k: u64, i: u64) -> u32 {
     before := g64(m, G + G_FILE_READ)
     reap(m, 0u64) // what is still being prepared is waited for, not done twice
-    err := refresh(m, i)
+    // Without preparation a question on records is a pass over the file as it is
+    // now: nothing is cut, hashed or kept for it.
+    from_bytes := g64(m, needle_at(k) + 272u64) == 1u64 and not preparing(m)
+    err := if from_bytes { 0u32 } else { refresh(m, i) }
     if err != 0u32 => return err
     n := needle_text(m, k)
     if n == 0u64 => return 2u32
     a := input_at(i)
     rec := found_at(k, i)
     generation := g64(m, needle_at(k) + 264u64)
-    version := g64(m, a + I_VERSION)
+    // An answer from the bytes holds as long as the file itself does not change.
+    version := if from_bytes { state_of(m, i) | 0x8000000000000000u64 } else { g64(m, a + I_VERSION) }
     st: u8[256] := [..0]
     final := path_found(m, 2u64, k, i)
     if g64(m, rec) == version and g64(m, rec + 16u64) == generation and stat_path(m, final, st) => return 0u32
@@ -2280,7 +2392,7 @@ fn search(m: u8[], k: u64, i: u64) -> u32 {
     written := 0u64
     if g64(m, needle_at(k) + 272u64) == 1u64 {
         _ := close(input)
-        e := json_answer(m, k, i, n, fd)
+        e := json_answer(m, k, i, n, fd, from_bytes)
         _ := close(fd)
         if e != 0u32 {
             _ := remove_at(m, final)
@@ -2790,14 +2902,14 @@ fn serve(m: u8[], fuse: i32, n: u64) {
         lo := g64(m, a + I_DIRTY_LO)
         seen := if g64(m, a + I_KNOWN) == 1u64 { g64(m, a + I_SIZE) } else { 0u64 }
         reply(m, fuse, unique, 0u32, 8u64)
-        if lo >= seen and g64(m, a + I_DIRTY_HI) >= lo + EARLY => ahead(m, i, false)
+        if preparing(m) and lo >= seen and g64(m, a + I_DIRTY_HI) >= lo + EARLY => ahead(m, i, false)
     } else if op == 18u32 { // RELEASE
         if is_input {
             _ := close(i32(g64(m, body)))
         }
         reply(m, fuse, unique, 0u32, 0u64)
-        // written: get the answers ready
-        if is_input and g64(m, input_at(i) + I_DIRTY_LO) != NONE => ahead(m, i, true)
+        // written: get the answers ready, if asked to
+        if preparing(m) and is_input and g64(m, input_at(i) + I_DIRTY_LO) != NONE => ahead(m, i, true)
     } else if op == 27u32 { // OPENDIR
         zero(m, out, 16u64)
         reply(m, fuse, unique, 0u32, 16u64)
@@ -2911,7 +3023,7 @@ fn report(m: u8[]) {
 // zcfsd STORE IDENTITY FD CACHE_MB, where FD is the mounted /dev/fuse (zcfs.py).
 fn run(m: u8[]) -> i32 {
     arg: u8[4096] := [..0]
-    if args_count() != 5 => return 2
+    if args_count() != 6 => return 2
     n := switch arg_copy(1, arg) {
         Ok(k) => u64(k)
         Err(_) => 0u64
@@ -2932,6 +3044,11 @@ fn run(m: u8[]) -> i32 {
     limit := 0u64
     for j in 0u64..min(mb, 12u64) { limit = limit * 10u64 + u64(arg[j] -% '0') }
     s64(m, G + G_CACHE_LIMIT, limit << 20u64)
+    on := switch arg_copy(5, arg) {
+        Ok(x) => u64(x)
+        Err(_) => 0u64
+    }
+    s64(m, G + G_AHEAD, if on == 1u64 and arg[0] == '1' { 1u64 } else { 0u64 })
     bound_cache(m)
     r := secret(m)
     power := 1u64

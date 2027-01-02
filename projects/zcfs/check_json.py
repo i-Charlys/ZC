@@ -196,3 +196,7 @@ finally:
     subprocess.run(["fusermount3", "-u", "-z", mnt])
     daemon.wait()
     shutil.rmtree(work, ignore_errors=True)
+
+# The same checks with answers prepared as files are written.
+if "ZCFS_AHEAD" not in os.environ:
+    subprocess.run([sys.executable, *sys.argv], env={**os.environ, "ZCFS_AHEAD": "1"}, check=True)

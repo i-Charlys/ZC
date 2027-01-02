@@ -128,3 +128,7 @@ print("all views and searches match a full pass: 120 changes")
 subprocess.run(["fusermount3", "-u", mnt], check=True)
 daemon.wait()
 print(open(store + "/last-run.txt").read().strip())
+
+# The same checks with answers prepared as files are written.
+if "ZCFS_AHEAD" not in os.environ:
+    subprocess.run([sys.executable, *sys.argv], env={**os.environ, "ZCFS_AHEAD": "1"}, check=True)
