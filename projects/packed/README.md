@@ -51,6 +51,30 @@ block begins, decodes without the 32 KiB that came before and fills those holes 
 afterwards. Part of the gain over `gzip` is a better decoder (zlib alone, one core:
 1.78 s to decompress only), the rest is the cores.
 
+## From the disk: `disk.c`
+
+```sh
+cc -O3 -march=native -pthread disk.c -o disk -lzstd -llz4 && ./disk FILE_OF_LINES
+```
+
+The compressed bytes go from the disk to memory, and each thread unfolds one
+frame into a buffer it reuses and counts in it. 2 GiB of generated lines, 1 MiB
+frames, 16 threads, 4 cores, **virtual disk** (about 4.3 GB/s), medians of 5:
+
+| kept as | ratio | from the disk | unfolds, one core |
+|---|---:|---:|---:|
+| itself | 1 | 533 ms | |
+| lz4 | 3.7 | 314 ms | 4.1 GB/s |
+| zstd -3 | 6.7 | 416 ms | 2.3 GB/s |
+| zstd -1 | 6.7 | 442 ms | 2.1 GB/s |
+
+The time is close to the larger of two: the compressed bytes at the disk's speed,
+or the bytes at the speed all the cores unfold and count them. So a compressed
+file wins while the disk is slower than the cores: here, about 8 GB/s with lz4
+and 5.5 GB/s with zstd on 4 cores, and twice that on 8. Above, the plain file
+wins. These lines compress well; real data often less. It applies to files
+already compressed in pieces: nothing here asks to compress one first.
+
 ## What is in the way
 
 - A `.zst` written by the `zstd` command is a single frame: nothing above splits it.
