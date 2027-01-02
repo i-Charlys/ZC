@@ -24,12 +24,17 @@ for file in "$@"; do
 	cp "$linux/$file.orig" "$linux/$file"
 
 	make -C "$linux" "$base.i" >/dev/null
-	PYTHONPATH="$zc_root" python3 -m zclang.c_lift_native64 "$linux/$base.i" -o "$zc" --format zc
+	PYTHONPATH="$zc_root" python3 -m zclang.c_lift_native64 "$linux/$base.i" -o "$zc" --format zc --funsigned-char
 	"$zc_root/bin/zc" --emit-lib --emit-c "$dir/$gen" "$zc"
 
 	cp "$zc_root/projects/zc_linux_sort/zclang_rt.h" "$dir/"
 	{
 		echo '// SPDX-License-Identifier: GPL-2.0'
+		# The boot decompressors #include files from lib/ and build their own
+		# variant of them: they get the C, the translation is for the kernel.
+		echo '#if __INCLUDE_LEVEL__ > 0'
+		echo "#include \"$(basename "$file").orig\""
+		echo '#else'
 		echo '#include <linux/export.h>'
 		! grep -q '^NOKPROBE_SYMBOL' "$linux/$file.orig" || echo '#include <linux/kprobes.h>'
 		# ZC has one 64-bit type where C has "long" and "long long", so the
@@ -52,6 +57,7 @@ for file in "$@"; do
 			*) ! echo "$exported" | grep -qx "$symbol" || echo "$line" ;;
 			esac
 		done | awk -F'[(,)]' '!/^EXPORT/ || !seen[$2]++'  # #if branches repeat them
+		echo '#endif'
 	} > "$linux/$file"
 	echo "ZC source: $zc"
 	echo "installed: $linux/$file (original in $file.orig)"

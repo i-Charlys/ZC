@@ -1777,7 +1777,10 @@ class Parser:
             fn_kw = self._expect(TokenKind.KW_FN, "expected `fn` inside `extern \"C\"` block")
             fn_name = self._expect_ident_like("expected extern function name")
             self._expect(TokenKind.LPAREN)
-            params = self._parse_param_list()
+            params = self._parse_param_list(allow_variadic=True)
+            is_variadic = self._at(TokenKind.ELLIPSIS)
+            if is_variadic:
+                self._advance()
             self._expect(TokenKind.RPAREN)
             ret_type: Optional[TypeExpr] = None
             if self._at(TokenKind.ARROW):
@@ -1790,6 +1793,7 @@ class Parser:
                     params=params,
                     return_type=ret_type,
                     span=fn_kw.span.merge(end_span),
+                    is_variadic=is_variadic,
                 )
             )
         end_tok = self._expect(TokenKind.RBRACE)
@@ -1981,10 +1985,14 @@ class Parser:
             ensures=tuple(ensures_list),
         )
 
-    def _parse_param_list(self, *, impl_target: Optional[str] = None) -> Tuple[Param, ...]:
+    def _parse_param_list(
+        self, *, impl_target: Optional[str] = None, allow_variadic: bool = False
+    ) -> Tuple[Param, ...]:
         params: List[Param] = []
         idx = 0
         while not self._at(TokenKind.RPAREN):
+            if allow_variadic and params and self._at(TokenKind.ELLIPSIS):
+                break  # C needs a named parameter before `...`
             params.append(self._parse_param(impl_target=impl_target, is_first=(idx == 0)))
             idx += 1
             if self._at(TokenKind.COMMA):

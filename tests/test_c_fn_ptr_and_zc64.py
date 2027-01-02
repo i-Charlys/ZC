@@ -3,16 +3,19 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
+from zclang import c_lift_layout  # noqa: E402
 from zclang.c_lift import CLiftError, lift_c_unit  # noqa: E402
 from zclang.c_lift_parser import parse_c_source  # noqa: E402
 from zclang.c_lift_zc64 import ZC64Error, translate_unit  # noqa: E402
@@ -256,6 +259,651 @@ class TestCFunctionPointers(unittest.TestCase):
         self.assertIn("E2005", res.stdout + res.stderr)
 
 
+SWITCH_C = r"""
+enum kind { K_A, K_B, K_C = 7, K_D };
+static int helper(int *n) { return (*n)++; }
+int plain(int x)
+{
+	switch (x) {
+	case 1: return 10;
+	case 2:
+	case 3: return 20;
+	case -4: return 30;
+	default: return 40;
+	}
+}
+int breaks(int x)
+{
+	int r = 1;
+	switch (x & 7) {
+	case 0: r = 5; break;
+	case 1: { r = 6; r *= 3; break; }
+	case 2: break;
+	case 3:
+		if (x > 20)
+			r = 100;
+		break;
+	}
+	return r;
+}
+int empty_arm_keeps_default_away(int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1: break;
+	default: r = 9; break;
+	case 2: r = 2; break;
+	}
+	return r;
+}
+int falls(int x)
+{
+	int r = 0;
+	switch (x % 6) {
+	case 0: r += 1;
+	case 1: r += 2;
+	case 2: r += 4; break;
+	case 3: r += 8;
+		__attribute__((__fallthrough__));
+	default: r += 16;
+	case 4: r += 32;
+	}
+	return r;
+}
+int early_break(int x)
+{
+	int r = 0;
+	switch (x) {
+	case 1:
+		if (x) { r = 3; break; }
+		r = 4;
+		break;
+	case 2: r = 5;
+	case 3:
+		for (r = 0; r < 10; r++)
+			if (r == x)
+				break;
+		break;
+	default:
+		r = -1;
+	}
+	return r * 2;
+}
+int loop_continue(int n)
+{
+	int i, r = 0;
+	for (i = 0; i < n; i++) {
+		switch (i % 5) {
+		case 0: continue;
+		case 1: r += 1; break;
+		case 2: r += 2;
+		case 3: if (r & 1) continue; r += 100; break;
+		default: r ^= 5;
+		}
+		r = r * 3 + 1;
+	}
+	return r;
+}
+int loop_continue_chain(int n)
+{
+	int r = 0;
+	while (n-- > 0) {
+		switch (n & 3) {
+		case 0: continue;
+		case 1: r += n; break;
+		default: r -= 1; break;
+		}
+		r += 2;
+	}
+	do {
+		switch (r & 3) {
+		case 3: r += 1; continue;
+		default: r += 2;
+		}
+	} while (r & 3);
+	return r;
+}
+int nested(int a, int b)
+{
+	int r = 0;
+	switch (a & 3) {
+	case 0:
+		switch (b & 3) {
+		case 0: r = 1; break;
+		case 1: r = 2;
+		case 2: r += 3; break;
+		default: return -7;
+		}
+		r += 100;
+		break;
+	case 1:
+		switch (b) { case 5: r = 5; break; default: r = 6; }
+	case 2:
+		r += 200;
+	}
+	return r;
+}
+int side_effect(int x)
+{
+	int n = x, r = 0;
+	switch (helper(&n) & 3) {
+	case 0: r = 1; break;
+	case 1: r = 2; break;
+	default: r = 3;
+	}
+	return r * 100 + n;
+}
+int types(unsigned char c, long v, unsigned int u)
+{
+	int r = 0;
+	switch (c) {
+	case 'a' ... 'f': r = 1; break;
+	case 200: r = 2; break;
+	case 0 ... 9: r = 3; break;
+	}
+	switch (v) {
+	case -1L: r += 10; break;
+	case 0x100000000L: r += 20; break;
+	case 100 ... 100000: r += 30; break;
+	}
+	switch (u) {
+	case 0xffffffffu: r += 100; break;
+	case -2: r += 200; break;
+	case 3u: r += 300; break;
+	}
+	return r;
+}
+int enums(enum kind k)
+{
+	switch (k) {
+	case K_A: return 1;
+	case K_B: return 2;
+	case K_C: return 3;
+	case K_D: return 4;
+	}
+	return 0;
+}
+static void store(int *p, int x)
+{
+	switch (x) {
+	case 0: *p += 1;
+	case 1: *p += 2; return;
+	case 2: return;
+	}
+	*p += 50;
+}
+int through_pointer(int x) { int v = 0; store(&v, x); return v; }
+int preamble(int x)
+{
+	switch (x) {
+		int t;
+	case 1: t = 4; return t;
+	default: return 2;
+	}
+}
+int only_default(int x) { switch (x) { default: x += 1; } return x; }
+int nothing(int x) { switch (x) { case 1: break; } return x; }
+int last_statement(int x)
+{
+	switch (x) {
+	case 0: return 1;
+	case 1:
+	default:
+		return x;
+	}
+}
+"""
+
+SWITCH_MAIN_C = r"""
+#include <stdio.h>
+int plain(int), breaks(int), empty_arm_keeps_default_away(int), falls(int), early_break(int);
+int loop_continue(int), loop_continue_chain(int), nested(int, int), side_effect(int);
+int types(unsigned char, long, unsigned int), enums(int), through_pointer(int), preamble(int);
+int only_default(int), nothing(int), last_statement(int);
+int main(void)
+{
+	long vs[] = { -2, -1, 0, 1, 100, 500, 100000, 100001, 0x100000000L };
+	unsigned us[] = { 0, 3, 0xffffffffu, 0xfffffffeu, 7 };
+	for (int x = -6; x < 40; x++) {
+		printf("%d: %d %d %d %d %d %d %d %d", x, plain(x), breaks(x), empty_arm_keeps_default_away(x),
+		       falls(x), early_break(x), loop_continue(x), loop_continue_chain(x), side_effect(x));
+		printf(" %d %d %d %d %d %d", enums(x), through_pointer(x), preamble(x), only_default(x), nothing(x), last_statement(x));
+		for (int b = 0; b < 8; b++)
+			printf(" %d", nested(x, b));
+		printf("\n");
+	}
+	for (int c = 0; c < 256; c++)
+		printf("%d ", types(c, vs[c % 9], us[c % 5]));
+	return 0;
+}
+"""
+
+BUILTIN_C = r"""
+typedef unsigned long size_t;
+unsigned int swap32(unsigned int x) { return __builtin_bswap32(x) + __builtin_bswap16((unsigned short)x); }
+unsigned long swap64(unsigned long x) { return __builtin_bswap64(x); }
+void copy(void *d, const void *s, size_t n) { __builtin_memcpy(d, s, n); }
+void fill(char *d) { __builtin_memset(d, 'x', 3); __builtin_memmove(d + 1, d, 2); }
+int cmp(const void *a, const void *b) { return __builtin_memcmp(a, b, 4); }
+size_t mul(size_t a, size_t b) { size_t r; if (__builtin_mul_overflow(a, b, &r)) return 1; return r; }
+int addi(int a, int b) { int r; return __builtin_add_overflow(a, b, &r) ? -1 : r; }
+unsigned int subu(unsigned int a, unsigned short b) { unsigned int r = 0; if (__builtin_sub_overflow(a, b, &r)) r = 7; return r; }
+int checked(int x) { if (x > 3) return x; __builtin_unreachable(); }
+int ladder(int x) { if (x > 0) return 1; else if (x < 0) return 2; else return 3; }
+"""
+
+BUILTIN_MAIN_C = r"""
+#include <stdio.h>
+#include <string.h>
+unsigned int swap32(unsigned int); unsigned long swap64(unsigned long);
+void copy(void *, const void *, unsigned long); void fill(char *); int cmp(const void *, const void *);
+unsigned long mul(unsigned long, unsigned long); int addi(int, int); unsigned int subu(unsigned int, unsigned short);
+int checked(int), ladder(int);
+int main(void)
+{
+	unsigned long v[] = { 0, 1, 2, 3, 100, 70000, 0x7fffffff, 0x80000000, 0xffffffff, 1UL << 40, ~0UL };
+	for (int i = 0; i < 11; i++)
+		for (int j = 0; j < 11; j++)
+			printf("%lu %d %u ", mul(v[i], v[j]), addi(v[i], v[j]), subu(v[i], v[j]));
+	char b[8] = "abcdefg";
+	copy(b + 4, "zz", 2); fill(b);
+	printf("%u %lu %s %d %d %d\n", swap32(0x11223344), swap64(0x1122334455667788UL), b, cmp(b, "xxxd") > 0, checked(9), ladder(-1));
+	return 0;
+}
+"""
+
+VALUES_C = r"""
+typedef unsigned long size_t;
+size_t strlen(const char *);
+static int twice(int x) { return x * 2; }
+static int apply(int (*f)(int), int x) { return f(x); }
+struct cb { int (*f)(int); };
+extern void ext_cb(int (*f)(int, int), int);
+static int sum(int a, int b) { return a + b; }
+int pick(int c, int x)
+{
+	int (*f)(int) = c ? twice : &twice;
+	return apply(f, x) + apply(&twice, 1) + (f == twice);
+}
+int call_apply(int x) { int (*g)(int (*)(int), int) = apply; return g(twice, x); }
+void install(struct cb *cb) { cb->f = twice; ext_cb(sum, 3); }
+const char *name(int i) { if (i == 1) return "one\t\"q\" \\ " "\x1" "2" "\0" "7"; if (i == 2) return "é \001" "3"; return __func__; }
+int letter(int i) { return "abcdef"[i]; }
+int noise(int x)
+{
+	int a, b;
+	(void)(&a == &b);
+	1;
+	sizeof(x);
+	({ int t = x + 1; (void)t; 1; });
+	return x;
+}
+"""
+
+VALUES_MAIN_C = r"""
+#include <stdio.h>
+#include <string.h>
+struct cb { int (*f)(int); };
+int pick(int, int), call_apply(int), letter(int), noise(int);
+void install(struct cb *);
+const char *name(int);
+static int (*kept)(int, int); static int keptn;
+void ext_cb(int (*f)(int, int), int n) { kept = f; keptn = n; }
+int main(void)
+{
+	struct cb c;
+	install(&c);
+	printf("%d %d %d %d %d %d\n", pick(0, 5), pick(1, 7), call_apply(9), c.f(4), kept(keptn, 2), noise(3));
+	for (int i = 0; i < 3; i++) {
+		const char *s = name(i);
+		for (int j = 0; j < (i == 1 ? 15 : 20); j++) {
+			printf("%02x ", (unsigned char)s[j]);
+			if (!s[j] && i != 1) break;
+		}
+		printf("\n");
+	}
+	for (int i = 0; i < 6; i++)
+		printf("%c", letter(i));
+	return 0;
+}
+"""
+
+STRUCT_VALUE_C = r"""
+struct pair { long a, b; int c[4]; };
+struct pair make(long a) { struct pair p = { 0 }; p.a = a; p.b = a + 1; return p; }
+long bump(struct pair p, long n) { p.a += n; p.c[1] = 3; return p.a + p.b + p.c[1]; }
+static long zero(struct pair p) { struct pair *q = &p; q->b = 0; return p.a + p.b; }
+long run(long x)
+{
+	struct pair s = make(x);
+	long r = bump(s, 10) + zero(s);
+	return r * 100 + s.a + s.b;
+}
+struct inner { int v[3]; }; struct outer { struct inner in; const int *p; };
+int through_const(const struct outer *o) { const int *a = o->in.v; const int * const *pp = &o->p; return a[1] + **pp; }
+"""
+
+STRUCT_VALUE_MAIN_C = r"""
+#include <stdio.h>
+struct pair { long a, b; int c[4]; };
+struct pair make(long); long bump(struct pair, long); long run(long);
+struct inner { int v[3]; }; struct outer { struct inner in; const int *p; };
+int through_const(const struct outer *);
+int main(void) { int n = 7; struct outer o = { { { 1, 2, 3 } }, &n }; printf("%d ", through_const(&o)); struct pair s = make(4); printf("%ld %ld %ld %ld\n", bump(s, 1), s.a, run(2), run(-5)); return 0; }
+"""
+
+GOTO_C = r"""
+int cleanup(int x)
+{
+	int r = 0;
+	if (x < 0)
+		goto out;
+	r += 1;
+	if (x == 1)
+		goto err_two;
+	r += 2;
+	if (x == 2)
+		goto err_one;
+	r += 4;
+	goto out;
+err_one:
+	r += 100;
+err_two:
+	r += 1000;
+out:
+	return r;
+}
+int retry(int n)
+{
+	int tries = 0, total = 0;
+again:
+	tries++;
+	total += n;
+	if (total < 20 && tries < 10)
+		goto again;
+	return total * 100 + tries;
+}
+int in_loop(int n)
+{
+	int i, r = 0;
+	for (i = 0; i < n; i++) {
+		int a = i * 2;
+		if (i == 2)
+			goto skip;
+		if (i == 7)
+			break;
+		if (i == 5)
+			continue;
+		r += a;
+skip:
+		r += 1;
+	}
+	return r;
+}
+int from_switch(int x)
+{
+	int r = 0;
+	switch (x & 3) {
+	case 0:
+		goto done;
+	case 1:
+		r = 5;
+		break;
+	default:
+		r = 7;
+	}
+	r *= 2;
+done:
+	return r + 1;
+}
+int late_decl(int x)
+{
+	if (x > 3)
+		goto tail;
+	x += 10;
+	int doubled = x * 2;
+	int unset;
+	unset = 1;
+	x += doubled;
+tail:
+	if (x < 100) {
+		doubled = x + 1;
+		unset = 2;
+	} else {
+		doubled = 0;
+		unset = 0;
+	}
+	return doubled + unset;
+}
+int labelled_loop(int n)
+{
+	int r = 0, i = 0;
+	while (i < n) {
+		i++;
+		for (;;) {
+			r++;
+			if (r % 7 == 0)
+				goto next;
+			if (r > 3 * i)
+				break;
+		}
+		r += 10;
+next:
+		;
+	}
+	return r;
+}
+int tail_retry(int n)
+{
+more:
+	if (n < 50) {
+		n += 7;
+		goto more;
+	}
+	return n;
+}
+void unused_label(int *p)
+{
+	*p += 1;
+out: __attribute__((__unused__))
+	*p += 2;
+}
+"""
+
+GOTO_MAIN_C = r"""
+#include <stdio.h>
+int cleanup(int), retry(int), in_loop(int), from_switch(int), late_decl(int), labelled_loop(int), tail_retry(int);
+void unused_label(int *);
+int main(void)
+{
+	for (int x = -3; x < 30; x++) {
+		int v = x;
+		unused_label(&v);
+		printf("%d %d %d %d %d %d %d %d\n", cleanup(x), retry(x), in_loop(x), from_switch(x), late_decl(x), labelled_loop(x),
+		       tail_retry(x), v);
+	}
+	return 0;
+}
+"""
+
+POINTER_C = r"""
+typedef unsigned long size_t;
+struct wide { long a[3]; char c; };
+static int table[64];
+static struct wide wides[16];
+long ints(int i, int j) { return &table[i] - &table[j]; }
+long structs(int i, int j) { return &wides[i] - &wides[j]; }
+long bytes(const char *a, const char *b) { return a - b; }
+long voids(void *a, void *b) { return a - b; }
+long ptrs(int **a, int **b) { return a - b; }
+int commuted(int i) { int *p = i + table; return (int)(p - table); }
+size_t length(const char *s) { const char *p = s; while (*p) p++; return p - s; }
+"""
+
+POINTER_MAIN_C = r"""
+#include <stdio.h>
+#include <stddef.h>
+long ints(int, int), structs(int, int), bytes(const char *, const char *), voids(void *, void *), ptrs(int **, int **);
+int commuted(int); size_t length(const char *);
+int main(void)
+{
+	char buf[32]; int *v[8];
+	for (int i = 0; i < 12; i += 3)
+		for (int j = 0; j < 12; j += 5)
+			printf("%ld %ld %ld %ld %ld %d ", ints(i, j), structs(i, j), bytes(buf + i, buf + j), voids(buf + i, buf + j), ptrs(v + i % 8, v + j % 8), commuted(i));
+	printf("%zu\n", length("hello"));
+	return 0;
+}
+"""
+
+VOLATILE_C = r"""
+struct node { struct node *next; int v; };
+static struct node c = { 0, 3 }, b = { &c, 2 }, a = { &b, 1 };
+static int *cursor;
+int walk(void)
+{
+	struct node *n = &a;
+	int sum = 0;
+	while (n) {
+		sum = sum * 10 + *(const volatile typeof(n->v) *)&(n->v);
+		n = *(const volatile typeof(n->next) *)&(n->next);
+	}
+	return sum;
+}
+void set_cursor(int *p)
+{
+	*(volatile typeof(cursor) *)&(cursor) = p;
+	**(const volatile typeof(cursor) *)&(cursor) += 5;
+}
+struct node *peek(struct node **from) { return *(const volatile typeof(*from) *)&(*from); }
+void store(struct node **to, struct node *n) { *(volatile typeof(*to) *)&(*to) = n; }
+"""
+
+VOLATILE_MAIN_C = r"""
+#include <stdio.h>
+struct node { struct node *next; int v; };
+int walk(void); void set_cursor(int *); struct node *peek(struct node **); void store(struct node **, struct node *);
+int main(void)
+{
+	int x = 1; struct node n = { 0, 9 }, *slot = 0;
+	set_cursor(&x); set_cursor(&x); store(&slot, &n);
+	printf("%d %d %d\n", walk(), x, peek(&slot)->v);
+	return 0;
+}
+"""
+
+OFFSETOF_C = r"""
+struct inner { char c; long v[3]; };
+struct outer { int a; struct inner in; struct outer *next; };
+int get_a(struct inner *i) { return ((struct outer *)((char *)(i) - __builtin_offsetof(struct outer, in)))->a; }
+unsigned long where_at(void) { return __builtin_offsetof(struct outer, in.v) * 1000 + __builtin_offsetof(struct outer, next); }
+"""
+
+OFFSETOF_MAIN_C = r"""
+#include <stdio.h>
+struct inner { char c; long v[3]; };
+struct outer { int a; struct inner in; struct outer *next; };
+int get_a(struct inner *i); unsigned long where_at(void);
+int main(void) { struct outer o = { 42 }; printf("%d %lu\n", get_a(&o.in), where_at()); return 0; }
+"""
+
+STATIC_LOCAL_C = r"""
+struct state { long a, b; };
+struct empty { };
+int counter(void) { static int n = 5; return ++n; }
+int twice(void) { int r = 0; { static int k; k += 2; r += k; } { static int k = 100; k += 3; r += k; } return r; }
+long zeroed_out(long x) { static struct state s; s.a += x; s.b += s.a; return s.b; }
+int lookup(int i) { static const unsigned int t[4] = { 3, 5, 7, 11 }; return t[i & 3]; }
+int letter_at(int i) { static const char word[] = "abc"; return word[i]; }
+int once(void) { static _Bool __attribute__((__section__(".data..once"))) done; if (done) return 0; done = 1; return 1; }
+int keys(void) { static struct empty a_key; static struct empty b_key = {}; return &a_key != &b_key; }
+int a_b(void) { static int a, b = 4; a++; b += a; return a * 100 + b; }
+"""
+
+STATIC_LOCAL_MAIN_C = r"""
+#include <stdio.h>
+int counter(void), twice(void), lookup(int), letter_at(int), once(void), keys(void), a_b(void); long zeroed_out(long);
+int main(void)
+{
+	for (int i = 0; i < 6; i++)
+		printf("%d %d %ld %d %d %d %d %d\n", counter(), twice(), zeroed_out(i), lookup(i), letter_at(i % 3), once(), keys(), a_b());
+	return 0;
+}
+"""
+
+VARIADIC_C = r"""
+extern int record(const char *fmt, ...);
+void report(unsigned long big, unsigned char small, short neg, _Bool flag, const char *name)
+{
+	record("%lu %d %d %d %s|", big, small, neg, flag, name);
+	record("none|");
+	record("%c %d %u %ld %s\n", 'x', -1, 4000000000u, 1L << 40, "lit");
+}
+"""
+
+VARIADIC_MAIN_C = r"""
+#include <stdarg.h>
+#include <stdio.h>
+int record(const char *fmt, ...) { va_list ap; va_start(ap, fmt); vprintf(fmt, ap); va_end(ap); return 0; }
+void report(unsigned long, unsigned char, short, _Bool, const char *);
+int main(void)
+{
+	report(1UL << 40, 200, -3, 1, "abc");
+	report(0, 0, 32767, 0, "");
+	return 0;
+}
+"""
+
+BITS_C = r"""
+int bits(unsigned int a, unsigned long b)
+{
+	return __builtin_clz(a | 1) + 64 * __builtin_ctzl(b | 8) + 4096 * __builtin_popcountll(b)
+		+ 262144 * __builtin_ffs(a) + (int)sizeof(struct { _Static_assert(1, "x"); });
+}
+"""
+
+BITS_MAIN_C = r"""
+#include <stdio.h>
+int bits(unsigned int, unsigned long);
+int main(void)
+{
+	for (unsigned long i = 0; i < 70; i += 7)
+		printf("%d\n", bits((unsigned)(i * 2654435761u), i * 0x9e3779b97f4a7c15ul));
+	return 0;
+}
+"""
+
+AUTO_TYPE_C = r"""
+int pick(int a, const unsigned char *p)
+{
+	__auto_type x = a + 1;
+	__auto_type q = p + 1;
+	__auto_type c = *q;
+	__auto_type same = (c == 200);
+	__auto_type big = 1UL << 40;
+	c += 100;
+	same -= 3;
+	return x + c + same + (int)(big >> 38);
+}
+unsigned int load(const unsigned char *p)
+{
+	const struct { typeof(*(const unsigned int *)p) x; } __attribute__((packed)) *w = (typeof(w))(p + 1);
+	return w->x;
+}
+"""
+
+AUTO_TYPE_MAIN_C = r"""
+#include <stdio.h>
+int pick(int, const unsigned char *); unsigned int load(const unsigned char *);
+int main(void)
+{
+	unsigned char b[12] = { 7, 200, 3, 4, 250, 6, 7, 8, 9, 10, 11, 12 };
+	for (int i = 0; i < 6; i++)
+		printf("%d %u\n", pick(i, b + i), load(b + i));
+	return 0;
+}
+"""
+
 class TestNative64Zc(unittest.TestCase):
     def test_every_defined_function_is_emitted(self) -> None:
         zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
@@ -263,6 +911,7 @@ class TestNative64Zc(unittest.TestCase):
             self.assertIn(f"fn {name}(", zc)
 
     @unittest.skipUnless(CC, "no C compiler")
+    @unittest.skipIf(sys.platform == "darwin", "reads ELF section names, which Mach-O does not have")
     def test_exported_symbol_keeps_its_section(self) -> None:
         src = '__attribute__((section(".text.fast"))) unsigned long id(unsigned long x) { return x; }\n'
         with tempfile.TemporaryDirectory() as d:
@@ -517,6 +1166,26 @@ class TestNative64Zc(unittest.TestCase):
                                           timeout=60, check=True).stdout)
         self.assertEqual(out[0], out[1])
 
+    @unittest.skipUnless(shutil.which("clang") and os.name == "posix", "needs clang")
+    def test_layout_is_read_from_clang_for_either_cpu(self) -> None:
+        # clang comments its directives, and arm64 spells the widths differently.
+        src = (
+            "struct v { int a; short h; long b; const char *p; void *q; };\n"
+            'static int arr[3]; struct v v = { 7, 2, 0x1122334455667788L, "x#//", &arr[2] };\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            for arch in ("x86_64", "aarch64"):
+                cc = Path(d) / arch
+                cc.write_text(f'#!/bin/sh\nexec clang --target={arch}-linux-gnu "$@"\n')
+                cc.chmod(0o755)
+                with mock.patch.dict(os.environ, CC=str(cc)):
+                    self.assertEqual(c_lift_layout.ask(src, ["sizeof(struct v)"]), [32])
+                    asm = c_lift_layout.compile_data(src, ["v"])
+                obj = c_lift_layout.read_object(asm, "v")
+                self.assertEqual(bytes(obj.data[:16]), bytes.fromhex("07000000020000008877665544332211"))
+                self.assertEqual(obj.addresses[24], ("arr", 8))
+                self.assertEqual(c_lift_layout.string_at(asm, obj.addresses[16][0]), b"x#//")
+
     @unittest.skipUnless(CC, "no C compiler")
     def test_local_arrays_struct_copies_and_members(self) -> None:
         src = ARRAYS_C
@@ -539,11 +1208,14 @@ class TestNative64Zc(unittest.TestCase):
         self.assertEqual(out[0], out[1])
 
     def test_global_structs_and_addresses_in_data(self) -> None:
+        source = GLOBALS_C
+        if sys.platform == "darwin":  # an ELF section name means nothing to Mach-O
+            source = source.replace('section(".data.kept"), ', "")
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
-            res = _compile_zc(translate_unit(parse_c_source(GLOBALS_C), source=GLOBALS_C), work)
+            res = _compile_zc(translate_unit(parse_c_source(source), source=source), work)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            (work / "orig.c").write_text(GLOBALS_C, encoding="utf-8")
+            (work / "orig.c").write_text(source, encoding="utf-8")
             (work / "main.c").write_text(GLOBALS_MAIN_C, encoding="utf-8")
             out = []
             for lib in ("orig.c", "m.c"):
@@ -566,7 +1238,7 @@ class TestNative64Zc(unittest.TestCase):
 
     def test_unsupported_construct_fails_loudly(self) -> None:
         with self.assertRaises(ZC64Error):
-            translate_unit(parse_c_source("int f(int x) { goto out; out: return x; }"))
+            translate_unit(parse_c_source("int f(int x) { int a[2][2]; return a[x][x]; }"))
 
     def test_flat_lifter_refuses_to_drop_an_external_higher_order_function(self) -> None:
         src = "void each(void *base, void (*fn)(void *)) { fn(base); }\n"
@@ -575,14 +1247,17 @@ class TestNative64Zc(unittest.TestCase):
 
     @unittest.skipUnless(CC, "no C compiler")
     def test_translation_behaves_like_the_original(self) -> None:
-        zc = translate_unit(parse_c_source(LIB_C), source=LIB_C)
+        self._same_output(
+            LIB_C, LIB_C.replace("typedef unsigned long size_t;", "#include <stddef.h>"), MAIN_C)
+
+    def _same_output(self, source: str, original: str, main: str) -> None:
+        zc = translate_unit(parse_c_source(source), source=source)
         with tempfile.TemporaryDirectory() as d:
             work = Path(d)
             res = _compile_zc(zc, work)
             self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
-            (work / "orig.c").write_text(LIB_C.replace(
-                "typedef unsigned long size_t;", "#include <stddef.h>"), encoding="utf-8")
-            (work / "main.c").write_text(MAIN_C, encoding="utf-8")
+            (work / "orig.c").write_text(original, encoding="utf-8")
+            (work / "main.c").write_text(main, encoding="utf-8")
             out = []
             for lib in ("orig.c", "m.c"):
                 exe = work / lib.replace(".c", "")
@@ -595,6 +1270,176 @@ class TestNative64Zc(unittest.TestCase):
                 out.append(subprocess.run([str(exe)], capture_output=True, text=True,
                                           timeout=60, check=True).stdout)
         self.assertEqual(out[0], out[1])
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_switch_behaves_like_the_original(self) -> None:
+        self._same_output(SWITCH_C, SWITCH_C, SWITCH_MAIN_C)
+
+    def test_switch_without_fallthrough_is_an_if_chain(self) -> None:
+        source = "int f(int x) { switch (x) { case 1: return 2; case 3: break; default: return 4; } return 5; }\n"
+        zc = translate_unit(parse_c_source(source), source=source)
+        self.assertIn("} else if x == 3i32 {", zc)
+        self.assertNotIn("for _ in", zc)
+
+    def test_switch_forms_without_a_translation_are_refused(self) -> None:
+        sources = (
+            "int f(int x) { switch (x) { case 0: if (x) { case 1: return 2; } return 3; } return 4; }",
+            "int f(int x) { switch (x) { x = 2; case 0: return x; } return 4; }",
+            "int v; int f(int x) { switch (x) { case 0: ; int v = 1; return v; case 1: return v; } return 4; }",
+        )
+        for source in sources:
+            with self.assertRaises(ZC64Error, msg=source):
+                translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    @unittest.skipIf(sys.platform == "darwin", "native64 is the Linux ABI, where uint64_t is `unsigned long`")
+    def test_gcc_builtins_behave_like_the_original(self) -> None:
+        self._same_output(BUILTIN_C, BUILTIN_C.replace(
+            "typedef unsigned long size_t;", "#include <stddef.h>"), BUILTIN_MAIN_C)
+
+    def test_overflow_builtin_on_mixed_types_is_refused(self) -> None:
+        source = "int f(long a, int b) { int r; __builtin_add_overflow(a, b, &r); return r; }\n"
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_strings_and_function_values_behave_like_the_original(self) -> None:
+        self._same_output(VALUES_C, VALUES_C.replace(
+            "typedef unsigned long size_t;", "#include <stddef.h>"), VALUES_MAIN_C)
+
+    def test_string_that_is_not_utf8_is_refused(self) -> None:
+        source = 'const char *f(void) { return "\\xff"; }\n'
+        with self.assertRaises(ZC64Error):
+            translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_function_named_by_addr_of_stays_callable_from_c(self) -> None:
+        source = (
+            "fn one(x: i32) -> i32 { x +% 1i32 }\n"
+            "pub extern \"C\" static tbl: u64[1] := [addr_of(one)]\n"
+            'pub extern "C" fn addr() -> u64 { raw { addr_of(one) } }\n'
+        )
+        main = (
+            "#include <stdint.h>\n"
+            "extern const struct { uint64_t data[1]; } tbl; uint64_t addr(void);\n"
+            "int main(void) { int (*f)(int) = (int (*)(int))addr();\n"
+            "  return !(f(41) == 42 && ((int (*)(int))tbl.data[0])(1) == 2); }\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(source, work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            (work / "main.c").write_text(main, encoding="utf-8")
+            subprocess.run(
+                [CC, "-std=gnu11", "-O2", f"-I{REPO_ROOT / 'csrc'}", "-o", str(work / "t"),
+                 str(work / "main.c"), str(work / "m.c")],
+                capture_output=True, text=True, timeout=120, check=True,
+            )
+            subprocess.run([str(work / "t")], timeout=60, check=True)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_struct_parameters_stay_copies_and_const_members_stay_const(self) -> None:
+        self._same_output(STRUCT_VALUE_C, STRUCT_VALUE_C, STRUCT_VALUE_MAIN_C)
+
+    def test_plain_char_follows_the_unsigned_char_option(self) -> None:
+        source = "typedef char name_t; int f(name_t *p, signed char *q) { return *p + *q; }\n"
+        signed = translate_unit(parse_c_source(source), source=source)
+        self.assertIn("fn f(p: *i8, q: *i8)", signed)
+        unsigned = translate_unit(parse_c_source(source, unsigned_char=True), source=source)
+        self.assertIn("fn f(p: *u8, q: *i8)", unsigned)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_goto_behaves_like_the_original(self) -> None:
+        self._same_output(GOTO_C, GOTO_C, GOTO_MAIN_C)
+
+    def test_goto_without_a_loop_shape_is_refused(self) -> None:
+        sources = (
+            "int f(int n) { if (n == 0) goto check; top: n++; check: if (n < 5) goto top; return n; }",
+            "int f(int n) { if (n) goto in; if (n > 2) { in: n++; } return n; }",
+            "int f(int n) { in: ; void *p = &&in; if (n--) goto *p; return n; }",
+        )
+        for source in sources:
+            with self.assertRaises(ZC64Error, msg=source):
+                translate_unit(parse_c_source(source), source=source)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_pointer_subtraction_behaves_like_the_original(self) -> None:
+        self._same_output(POINTER_C, POINTER_C.replace(
+            "typedef unsigned long size_t;", "#include <stddef.h>"), POINTER_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_volatile_pointer_objects_behave_like_the_original(self) -> None:
+        self._same_output(VOLATILE_C, VOLATILE_C, VOLATILE_MAIN_C)
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(translate_unit(parse_c_source(VOLATILE_C), source=VOLATILE_C), work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            generated = (work / "m.c").read_text(encoding="utf-8")
+        # the qualifier belongs to the pointer that is read, not to what it points at
+        self.assertIn("ZcStruct_node * const volatile *)", generated)
+        self.assertIn("int32_t * volatile *)", generated)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_offsetof_behaves_like_the_original(self) -> None:
+        self._same_output(OFFSETOF_C, OFFSETOF_C, OFFSETOF_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_static_locals_behave_like_the_original(self) -> None:
+        self._same_output(STATIC_LOCAL_C, STATIC_LOCAL_C, STATIC_LOCAL_MAIN_C)
+        zc = translate_unit(parse_c_source(STATIC_LOCAL_C), source=STATIC_LOCAL_C)
+        self.assertIn('#[link_section(section = ".data..once")]\nstatic mut once__done: bool', zc)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_variadic_calls_pass_the_promoted_types(self) -> None:
+        self._same_output(VARIADIC_C, VARIADIC_C, VARIADIC_MAIN_C)
+        zc = translate_unit(parse_c_source(VARIADIC_C), source=VARIADIC_C)
+        self.assertIn("fn record(a0: const *i8, ...) -> i32", zc)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_auto_type_and_unaligned_loads(self) -> None:
+        self._same_output(AUTO_TYPE_C, AUTO_TYPE_C, AUTO_TYPE_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_bit_builtins_and_empty_structs(self) -> None:
+        self._same_output(BITS_C, BITS_C, BITS_MAIN_C)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_variadic_extern_in_zc(self) -> None:
+        source = (
+            'extern "C" {\n    fn printf(fmt: cstr, ...) -> i32\n}\n'
+            "fn main() {\n    small: u8 := 200u8\n"
+            '    raw { _ := printf("%d %s %d %ld\\n", small, "abc", 7, 1i64 << 40) }\n}\n'
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            (work / "m.zc").write_text(source, encoding="utf-8")
+            res = _zc([str(work / "m.zc"), "--run"])
+            self.assertEqual(res.stdout, "200 abc 7 1099511627776\n", res.stderr)
+            bad = source.replace("small: u8 := 200u8", "small := S { a: 1u64 }").replace("fn main", "struct S { a: u64 }\nfn main")
+            (work / "bad.zc").write_text(bad, encoding="utf-8")
+            res = _zc([str(work / "bad.zc"), "--check-only"])
+            self.assertIn("cannot be passed to the variadic function", res.stdout + res.stderr)
+            unmarked = source.replace("raw { ", "").replace(" }\n}\n", "\n}\n")
+            (work / "unmarked.zc").write_text(unmarked, encoding="utf-8")
+            res = _zc([str(work / "unmarked.zc"), "--check-only"])
+            self.assertIn("only allowed inside a `raw", res.stdout + res.stderr)
+
+    @unittest.skipUnless(CC, "no C compiler")
+    def test_else_if_chain_that_returns_everywhere_compiles(self) -> None:
+        source = (
+            'pub extern "C" fn f(x: i32) -> i32 {\n'
+            "    if x == 1i32 { return 10i32 } else if x == 2i32 { return 20i32 } else { return 40i32 }\n"
+            "}\n"
+        )
+        with tempfile.TemporaryDirectory() as d:
+            work = Path(d)
+            res = _compile_zc(source, work)
+            self.assertEqual(res.returncode, 0, res.stdout + res.stderr)
+            build = subprocess.run(
+                [CC, "-std=gnu11", "-c", f"-I{REPO_ROOT / 'csrc'}", "-o", str(work / "m.o"), str(work / "m.c")],
+                capture_output=True, text=True, timeout=120,
+            )
+        self.assertEqual(build.returncode, 0, build.stderr)
 
     def test_lifted_c_loop_of_unknown_length_does_not_stop_short(self) -> None:
         zc = str(Path(__file__).resolve().parents[1] / "bin" / "zc")

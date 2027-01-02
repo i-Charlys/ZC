@@ -22,6 +22,9 @@
  * the test is always false, warns about iterations that never run, and `-Werror` rejects a
  * program that would have stopped on its own check. */
 #  pragma GCC diagnostic ignored "-Waggressive-loop-optimizations"
+/* The same for a vectorized copy of a checked access: GCC 15 for AVX2 machines reports a
+ * 32 byte write past an array on a path that the index check has already stopped. */
+#  pragma GCC diagnostic ignored "-Wstringop-overflow"
 #endif
 
 #if !defined(_WIN32)
@@ -1662,6 +1665,49 @@ typedef struct {
     int64_t hi;
     bool    ok;
 } ZcRtIdxRange;
+
+/* The steps `for k in start..end { if s[p..] == pat { break } p++ }` takes, or
+ * -1 when the search could leave `s` and the loop itself must say where.
+ * Inlined so that `m` is a constant: a short pattern is then one comparison per
+ * position, cheaper than a call to `memchr` for a hit that is a few bytes away. */
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((always_inline))
+#endif
+static inline int64_t zc_rt_find_bytes(const uint8_t *s, uint64_t len, int64_t p, int64_t start, int64_t end,
+                                       const uint8_t *pat, uint64_t m) {
+    if (start >= end)
+        return 0;
+    uint64_t n = (uint64_t)end - (uint64_t)start;
+    if (n > len || (uint64_t)p > len - n || m - 1u > len - n - (uint64_t)p)
+        return -1;
+    const uint8_t *base = s + p;
+    if (m == 1u) {
+        const uint8_t *hit = (const uint8_t *)memchr(base, pat[0], (size_t)n);
+        return hit == NULL ? (int64_t)n : (int64_t)(hit - base);
+    }
+    /* The first bytes in one load, and a counted loop that clang unrolls:
+     * with `memcmp` on the whole pattern it does neither. */
+    size_t head = m < 4u ? (size_t)m : 4u;
+    uint32_t want = 0;
+    memcpy(&want, pat, head);
+    uint64_t k = 0;
+    for (; k < n; k++) {
+        uint32_t got = 0;
+        memcpy(&got, base + k, head);
+        if (got == want && memcmp(base + k + head, pat + head, (size_t)m - head) == 0)
+            break;
+    }
+    return (int64_t)k;
+}
+
+static inline uint64_t zc_rt_max_u64(uint64_t a, uint64_t b) { return a > b ? a : b; }
+
+/* A recursion that follows indices stored in a slice nests at most once per element:
+ * going deeper means an index came back, and the calls would repeat for ever. */
+static inline uint64_t zc_rt_walk_step(uint64_t left) {
+    if (left == 0u) zc_rt_trap("recursion comes back to an index it is visiting", 0u, 0u);
+    return left - 1u;
+}
 
 static inline ZcRtIdxRange zc_rt_irange_const(int64_t v) {
     ZcRtIdxRange r = { v, v, true };

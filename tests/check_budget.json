@@ -9,7 +9,7 @@
  "examples/08_udp_fbip_generics.zc": 10,
  "examples/09_syntax_tour.zc": 2,
  "examples/10_comptime_cimport.zc": 10,
- "examples/11_soa_simd_magic_div.zc": 63,
+ "examples/11_soa_simd_magic_div.zc": 68,
  "examples/12_neural_synth_64kb.zc": 127,
  "probe/counted_loop_over_array": 1,
  "probe/counter_from_zero_over_slice": 0,

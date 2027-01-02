@@ -413,6 +413,7 @@ cimport "zcrudp_fec_ge.h"                    // direct C header import (0 ns FFI
 
 extern "C" {
     fn puts(s: cstr) -> i32
+    fn printf(fmt: cstr, ...) -> i32        // C variadic: call it inside `raw`; the format is not checked
 }
 
 fn peek(p: const *u8) -> u8 {
@@ -490,9 +491,11 @@ fn sum_to(n: i64) -> i64
 - `requires`, `ensures`, `invariant`, `decreases`, `result` are contextual (not reserved keywords).
 - A `while` must be shown to end. In order of preference:
   - no clause, when the counter's updates or a measure read off the condition (`hi - lo`, `x`) settle it statically (a counter that doubles counts too, once it is proved positive). An unsigned counter that is not obviously safe is checked at run time: it must keep moving in one direction (`loop counter progress failed`);
+  - no clause either for Euclid's shape: a statement of the loop body sets `b` to a remainder by `b` (`t := a % b ... b = t`), nothing else writes `b`, and no `next` can skip it;
   - a condition that assigns a variable (`while (v := ch.try_recv())`) is accepted to drain a stream, with warning `W5001`; `#[may_not_end]` above the loop says this is intended;
   - `decreases(e)`: proved, or else checked at each iteration (`loop decreases failed`);
   - `decreases(_)`: no measure. Allowed when the loop changes only integer and `bool` variables, makes no call and has no inner `while`; it traps (`loop repeats a state`) exactly when it would never end, with no bound on how long that takes to notice. Memory the loop reads must not be written by another thread.
+- A function may call itself on an index it reads from a slice (a tree or a list stored by index) with no depth parameter, when it changes nothing but its own integers and booleans, passes every other argument unchanged, reads `S[p]` before each self-call and has no `#[memo]`. It then ends only if it never comes back to an index it is visiting, so it is at most `S.len` calls deep or stops there (`recursion comes back to an index it is visiting`). As with any linear recursion, a very deep one can exhaust the stack, and it is refused under a stack or RAM budget.
 - The solver knows integer constants, the range of a `for` variable whose bounds do not change in the body, what a callee's `ensures` says about its result, and unsigned `%`, `&`, `>>`, `/` by a constant and `min`. Constant bounds from `ensures` also remove array bounds checks at the caller.
 - **`ghost` statements (0 B runtime cost):** `ghost x := ...` and `ghost { ... }` are type-checked normally but completely erased from emitted C11 code.
 
@@ -709,18 +712,25 @@ results do not change.
 
 ### Columns that only pay for the bytes they use
 
-Write `i64`. When ZC can see every use of a table, its `i64` columns are stored in
+Write `i64`, `i32` or `u32`. When ZC can see every use of a table, those columns are stored in
 blocks (`csrc/zc_col.h`): each block keeps `base + delta` on 0, 1, 2, 4 or 8 bytes and
 widens by itself. Nothing changes in the program, only its memory and speed.
 
 * It happens for a table of at least 65536 rows that is only spawned into, counted and
   walked by `for`: no handle is consumed, no `diff`, `snapshot` or `fork`, no view,
-  invariant, `par`, `#[task]`, `zc_reload` or `run_until_idle`, and no loop over it that
-  would run once per distinct situation. In any doubt the column stays a plain array.
-* A loop takes 512 rows at a time. A body with a call, a loop, `break` or `return` goes
-  row by row instead.
-* Whole-column work on small values gets faster; a few large values widen only their
-  block, many of them spread out cost more than a plain array.
+  invariant, `par`, `#[task]`, `zc_reload` or `run_until_idle`. It applies in phases too:
+  a loop over a block column runs by blocks, not per distinct situation. In any doubt the
+  column stays a plain array.
+* Blocks are chosen only if every loop over the table that reads or writes the column is
+  one they run faster: sums whose terms read one column (`s += e.x`, `s -= e.x * 3`,
+  `s += e.hp as i64`, `if e.k > 0 { s += e.x }`, one accumulator per sum) and `e.x += k`
+  or `e.x -= k`, checked or wrapping, for a constant or a local of the column's type.
+  Any other body (a cap, `e.x += e.v`, a product of two columns, a call) keeps plain
+  arrays, because walking rows through blocks was measured up to 2.8 times slower.
+* Overflow is still checked: once for 512 rows when the block's range allows it,
+  else row by row, so the program stops on the same row.
+* One case is still slower: a filtered sum over values spread beyond 2^32 inside a
+  block (8% to 30% in our measurements).
 * `--dump-columns` says what was chosen and why. `--no-block-columns` turns it off, as
   do `--tiny`, `--ram-budget`, `--target`, CompCert and Windows. `zc build` keeps plain
   arrays for now.

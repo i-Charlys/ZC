@@ -1,0 +1,64 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+import "std/string"
+import "std/sort"
+
+struct Str {
+    at: i64
+    len: i64
+}
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, repeat: i64) -> i32 ! i32 {
+    text_p := arena_carve_ptr(arena, u64(n * 20), 64u64)?
+    src_p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Str)), 64u64)?
+    work_p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Str)), 64u64)?
+    tmp_p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Str)), 64u64)?
+    text: u8[] := raw { raw_slice(text_p, n * 20) }
+    src: Str[] := raw { raw_slice(src_p, n) }
+    work: Str[] := raw { raw_slice(work_p, n) }
+    tmp: Str[] := raw { raw_slice(tmp_p, n) }
+    size := 0
+    for i in 0..n {
+        len := i64(5u64 + next(&rng) % 16u64)
+        src[i] = Str { at: size, len: len }
+        for _j in 0..len {
+            text[size] = 'a' + u8(next(&rng) % 26u64)
+            size += 1
+        }
+    }
+    h := 0u64
+    t := now_ns()
+    for k in 0..64 {
+        if k >= repeat { break }
+        for i in 0..n { work[i] = src[i] }
+        sort_by(work, |a: Str, b: Str| -> bool { str_less(text[a.at..a.at + a.len], text[b.at..b.at + b.len]) })
+        h = 0u64
+        for i in 0..n {
+            s := work[i]
+            h = h *% 1099511628211u64 +% u64(s.len) * 1000u64 +% u64(text[s.at]) * 7u64 +% u64(text[s.at + s.len - 1])
+        }
+    }
+    report(name, msname, t, i64(h))
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 30u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"chaines_petit", c"chaines_petit_ms", 100000, 10)?
+    _b := one(arena, &rng, c"chaines_grand", c"chaines_grand_ms", 3000000, 1)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

@@ -11,7 +11,13 @@ from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Optional, Seq
 
 from zclang.aara_verifier import AaraCertificateReport
 from zclang.apa_recursion import analyze_fn_apa, emit_apa_c11_helpers
+from zclang.byte_search import match_byte_search
 from zclang.contract_verifier import _extract_lvalue_base_names, _walk_nodes, proofs_without_unchecked_clauses
+from zclang.block_checks import ENTRY_BOUND, BlockPlan, EntryProof, plan_block_checks, prove_at_entry
+from zclang.simd_clones import PREAMBLE as SIMD_PREAMBLE, clone_definitions, loop_length_param, may_evaluate_twice
+from zclang.narrow_dot import PREAMBLE as DOT_PREAMBLE, block_lines as narrow_dot_lines, element_address, range_declaration
+from zclang.recursion_unroll import PREAMBLE as UNROLL_PREAMBLE, unrolled_definitions, worth_unrolling
+from zclang.refill_loops import PREAMBLE as REFILL_PREAMBLE, plan_refill_loop
 from zclang.ast import (
     ArrayFillExpr,
     ArrayInitEntry,
@@ -85,6 +91,7 @@ from zclang.ast import (
     WildcardPat,
 )
 from zclang.block_columns import MAX_LOOP_COLS, choose as choose_block_columns, loop_runs_by_block
+from zclang.block_loops import Accumulate, Shortcut, shortcut as block_shortcut
 from zclang.column_plan import (
     one_thread_per_column,
     plan_loop as plan_columns,
@@ -200,7 +207,11 @@ _FARKAS_MOD = _load_farkas_module()
 
 def _c_string_literal(s: str) -> str:
     out = ['"']
+    escaped = False  # a `\x` escape runs on into any hex digit that follows it
     for ch in s:
+        if escaped and ch in "0123456789abcdefABCDEF":
+            out.append('""')
+        escaped = ch not in "\n\r\t" and not 32 <= ord(ch) < 127
         if ch == "\\":
             out.append("\\\\")
         elif ch == '"':
@@ -219,6 +230,17 @@ def _c_string_literal(s: str) -> str:
                 out.append(f"\\x{byte:02x}")
     out.append('"')
     return "".join(out)
+
+
+def _volatile_object(c_type: str, const: str) -> str:
+    """The type of a `volatile` object of type `c_type`.
+
+    On a pointer the qualifier goes after the `*`: in front of it, it would
+    qualify what the pointer points at, and the access itself would be plain.
+    """
+    if c_type.rstrip().endswith("*"):
+        return f"{c_type} {const}volatile"
+    return f"{const}volatile {c_type}"
 
 
 def _next_pow2(n: int) -> int:
@@ -745,6 +767,7 @@ class _LoopFrame:
     cont_label: str
     brk_used: bool = False
     cont_used: bool = False
+    brk_by_goto: bool = False  # the body sits in an extra C loop
 
 
 @dataclass
@@ -870,8 +893,8 @@ class _C11Codegen:
         self._situation_sink = situation_sink
         # Filled once the phases are analysed: (table, state, column) -> C name of its ZcCol.
         self._block_cols: Dict[Tuple[str, str, str], str] = {}
-        # Inside a block loop: (row, column) -> C expression of the row's value.
-        self._block_rows: Dict[Tuple[str, str], str] = {}
+        # Inside a block loop: (row, column) -> C expressions that read and write the row's value.
+        self._block_rows: Dict[Tuple[str, str], Tuple[str, str]] = {}
         self._situation_seen: List[object] = []
         self._threaded_table_loops = situations and table_loops_may_run_in_parallel(prog.items)
         self.uses_lazy_rows = False
@@ -1004,7 +1027,12 @@ class _C11Codegen:
         self._parallel_defs: List[str] = []
         self._par_loop_defs: List[str] = []
         self._span_rules: Dict[str, List[str]] = {}
+        self._refill_id = 0
+        self._refill_preamble_done = False
         self._fn_protos: List[str] = []
+        self._uses_simd_clones = False
+        self._uses_narrow_dot = False
+        self._uses_unrolled_recursion = False
         self._fn_defs: List[str] = []
 
         # Per-function / per-closure generation state
@@ -1035,10 +1063,14 @@ class _C11Codegen:
         # Index arithmetic that a hoisted loop's interval test has shown to fit,
         # set only while the body guarded by that test is emitted
         self._irange_safe_ops: Set[int] = set()
+        # The index walk being emitted (`zclang/index_walk.py`): its self-calls count down
+        self._cur_walk_fn: Optional[str] = None
         self._guard_state: _GuardState = _GuardState()
         self._mutated_c_names_stack: List[Set[str]] = []
         self._fn_mutated_var_names: Set[str] = set()
         self._loop_frames: List[_LoopFrame] = []
+        self._unchecked_i64 = False  # emitting a copy proven unable to overflow
+        self._entry_proven: Set[int] = set()  # operations the same holds for
         self._block_frames: List[_BlockFrame] = []
         self._cur_memo_ctx: Optional[Dict[str, Any]] = None
         self._cur_tce_ctx: Optional[Dict[str, Any]] = None
@@ -1208,6 +1240,8 @@ class _C11Codegen:
                 _walk_e(fn_name, e.body, True)
             elif isinstance(e, CallExpr):
                 ct = self.tc.call_targets.get(id(e))
+                if self._is_addr_of(ct):
+                    return  # C calls through that address: it makes no function first-class
                 if ct is not None and ct.kind in ("run_phases", "run_until_idle"):
                     plan = (
                         self._phase_report.schedule_by_call.get(id(e))
@@ -1453,6 +1487,8 @@ class _C11Codegen:
                 return False
             if isinstance(e, CallExpr):
                 ct = self.tc.call_targets.get(id(e))
+                if self._is_addr_of(ct):
+                    return False
                 if ct is not None:
                     if ct.kind in ("closure", "local"):
                         return True
@@ -3492,6 +3528,10 @@ class _C11Codegen:
             return f"ZC_TAG_{_mangle_ident(ic.enum_name)}_{_mangle_ident(ic.ctor_name)}"
         return None
 
+    @staticmethod
+    def _is_addr_of(target: Any) -> bool:
+        return target is not None and target.kind == "builtin" and target.name == "addr_of"
+
     def _addr_of_c(self, expr: Any) -> str:
         target = expr.args[0]
         if not isinstance(target, IdentExpr):
@@ -3505,6 +3545,13 @@ class _C11Codegen:
         else:
             finfo = self.tc.fns[target.name]
             if finfo.extern_abi != "C":
+                if target.name in self._fns_needing_env:
+                    # Its first parameter is the hidden runtime environment: C cannot call it.
+                    raise ZcError.single(
+                        code="E2001",
+                        message=f"`addr_of({target.name})`: the function needs the ZC runtime, so make it `extern \"C\"`",
+                        span=expr.span,
+                    )
                 symbol = f"&zc_fn_{_mangle_ident(target.name)}"
             else:
                 symbol = f"&{target.name}"
@@ -3731,6 +3778,8 @@ class _C11Codegen:
                     f"{self._c_type(p.ty)} zv_{_mangle_ident(p.name)}"
                     for p in ext.params
                 )
+                if ext.is_variadic:
+                    p_str += ", ..."
             extern_protos.append(f"extern {ret_c} {ext.name}({p_str});")
 
         for item in self.prog.items:
@@ -3999,6 +4048,12 @@ class _C11Codegen:
         if self._zc20_timed_phases:
             lines.extend(self._emit_phase_timer_c())
             lines.append("")
+        if self._uses_simd_clones:
+            lines.extend(SIMD_PREAMBLE)
+        if self._uses_narrow_dot:
+            lines.extend(DOT_PREAMBLE)
+        if self._uses_unrolled_recursion:
+            lines.extend(UNROLL_PREAMBLE)
         if self._fn_protos:
             lines.extend(self._fn_protos)
             lines.append("")
@@ -5298,6 +5353,26 @@ class _C11Codegen:
         )
         sig = f"ZC_MAYBE_UNUSED static {sec_kw}{noinline_kw}{inline_kw}{ret_c} zc_fn_{_mangle_ident(fdef.name)}({param_list_str})"
         self._fn_protos.append(sig + ";")
+        # An index walk is entered through `sig`, which grants one level per slice element.
+        walk_cert = self.aara.functions.get(fdef.name)
+        walk_slices = walk_cert.walk_slices if walk_cert is not None else ()
+        self._cur_walk_fn = fdef.name if walk_slices else None
+        walk_entry = None
+        if walk_slices:
+            lens = []
+            for name in walk_slices:
+                vb_w = next(vb for vb in param_vbs if vb.zc_name == name)
+                ty_w = vb_w.ty
+                lens.append(f"UINT64_C({ty_w.size})" if isinstance(ty_w, FixedArrayTy) else f"(uint64_t){vb_w.c_name}.len")
+            fuel = lens[0]
+            for other in lens[1:]:
+                fuel = f"zc_rt_max_u64({fuel}, {other})"
+            passed = (["zc_env"] if fn_needs_env else []) + [vb.c_name for vb in param_vbs]
+            walk_name = f"zc_fn_{_mangle_ident(fdef.name)}__walk"
+            call_c = f"{walk_name}({', '.join(passed + [fuel])});"
+            walk_entry = f"{sig} {{\n    {'' if is_unit_or_void(finfo.return_type) else 'return '}{call_c}\n}}"
+            sig = f"ZC_MAYBE_UNUSED static {ret_c} {walk_name}({', '.join(c_params + ['uint64_t zc_walk_left'])})"
+            self._fn_protos.append(sig + ";")
 
         self._push_scope()
         if fn_needs_env:
@@ -5476,8 +5551,11 @@ class _C11Codegen:
         # Unipotent O(1), 2-adic & F_p Chebyshev, Standard/Tropical M^n, Carleman, Riccati PGL_2, Rank-1 Monoid
         has_loop_checks = self._has_loop_checks(fdef.body)
         apa_plan = None
+        if walk_entry is not None:
+            tce_ctx = None  # a loop in place of the calls would skip their count
         if (
-            memo_info is None
+            walk_entry is None
+            and memo_info is None
             and not has_loop_checks
             and not needs_reg
             and not fdef.ensures
@@ -5573,8 +5651,60 @@ class _C11Codegen:
             combined_c = "\n".join(memo_file_decls + [miss_def_c, wrap_def_c])
             self._fn_defs.append(f"{fn_line_dir}\n{combined_c}" if fn_line_dir else combined_c)
         else:
-            fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            # A walk over an indexed tree counts its calls from its entry: no copies of it.
+            trip = None if walk_entry is not None else self._simd_clone_trip(fdef, param_vbs, use_inline)
+            name_c = f"zc_fn_{_mangle_ident(fdef.name)}"
+            if (
+                walk_entry is None
+                and self._cur_is_recursive
+                and not self.lib_mode
+                and self.backend == "c11"
+                and fdef.extern_abi is None
+                and fdef.name not in self._first_class_fns
+                and not needs_reg
+                and worth_unrolling(fdef.body, name_c, self._stmts)
+            ):
+                self._uses_unrolled_recursion = True
+                fn_def_c = unrolled_definitions(sig, ret_c, name_c, c_params, self._stmts)
+            elif trip is not None:
+                self._uses_simd_clones = True
+                fn_def_c = clone_definitions(
+                    ret_c, f"zc_fn_{_mangle_ident(fdef.name)}", c_params, self._stmts, trip
+                )
+            else:
+                fn_def_c = sig + " {\n" + "\n".join(self._stmts) + "\n}"
+            if walk_entry is not None:
+                # A call back into the entry would start the count again.
+                assert f"zc_fn_{_mangle_ident(fdef.name)}(" not in "\n".join(self._stmts), fdef.name
+                fn_def_c += "\n" + walk_entry
             self._fn_defs.append(f"{fn_line_dir}\n{fn_def_c}" if fn_line_dir else fn_def_c)
+        self._cur_walk_fn = None
+
+    def _simd_clone_trip(
+        self, fdef: FnDef, param_vbs: List["_VarBinding"], use_inline: bool
+    ) -> Optional[str]:
+        """C length of the loop that earns `fdef` an AVX2 copy, or None."""
+        if (
+            self.lib_mode
+            or self.backend != "c11"
+            or self._cur_is_recursive
+            or fdef.name == "main"
+            or fdef.extern_abi is not None
+            or fdef.name in self._first_class_fns
+        ):
+            return None
+        found = loop_length_param(fdef)
+        if found is None:
+            return None
+        name, is_len = found
+        for vb in param_vbs:
+            if vb.zc_name != name:
+                continue
+            if is_len and isinstance(vb.ty, SliceTy) and vb.slice_c_type is not None:
+                return f"{vb.c_name}.len"
+            if not is_len and isinstance(vb.ty, PrimTy) and not vb.is_pointer_param:
+                return vb.c_name
+        return None
 
     @staticmethod
     def _get_fn_memo_attr(fdef: FnDef) -> Optional[Tuple[str, int]]:
@@ -6452,16 +6582,19 @@ class _C11Codegen:
         for st in block.stmts:
             if isinstance(st, ReturnStmt):
                 return True
-        if block.tail_expr is not None:
-            if isinstance(block.tail_expr, Block):
-                return _C11Codegen._block_definitely_returns(block.tail_expr)
-            if isinstance(block.tail_expr, (RegionExpr, RawBlockExpr)):
-                return _C11Codegen._block_definitely_returns(block.tail_expr.body)
-            if isinstance(block.tail_expr, IfExpr) and block.tail_expr.else_branch is not None:
-                if isinstance(block.tail_expr.else_branch, Block):
-                    return _C11Codegen._block_definitely_returns(
-                        block.tail_expr.then_block
-                    ) and _C11Codegen._block_definitely_returns(block.tail_expr.else_branch)
+        return block.tail_expr is not None and _C11Codegen._expr_definitely_returns(block.tail_expr)
+
+    @staticmethod
+    def _expr_definitely_returns(expr: Expr) -> bool:
+        if isinstance(expr, Block):
+            return _C11Codegen._block_definitely_returns(expr)
+        if isinstance(expr, (RegionExpr, RawBlockExpr)):
+            return _C11Codegen._block_definitely_returns(expr.body)
+        if isinstance(expr, IfExpr) and expr.else_branch is not None:
+            # `else if` puts another `if` where the last branch has a block.
+            return _C11Codegen._block_definitely_returns(
+                expr.then_block
+            ) and _C11Codegen._expr_definitely_returns(expr.else_branch)
         return False
 
     def _block_exits_beyond(self, block: Block, internal_blocks: Set[int]) -> bool:
@@ -6931,7 +7064,8 @@ class _C11Codegen:
             return
 
         if isinstance(stmt, ForStmt):
-            self._emit_for_stmt(stmt)
+            if not self._try_emit_byte_search(stmt):
+                self._emit_for_stmt(stmt)
             return
 
         if isinstance(stmt, ParForStmt):
@@ -6952,6 +7086,10 @@ class _C11Codegen:
                 return
             if self._loop_frames:
                 self._emit_cleanups_down_to(self._loop_frames[-1].cleanup_depth)
+                if self._loop_frames[-1].brk_by_goto:
+                    self._loop_frames[-1].brk_used = True
+                    self._emit_line(f"goto {self._loop_frames[-1].brk_label};")
+                    return
             self._emit_line("break;")
             return
 
@@ -7153,6 +7291,25 @@ class _C11Codegen:
 
             if isinstance(stmt.init, ChanNewExpr) and isinstance(ty, ChanTy):
                 self._emit_chan_let(stmt.bind, ty, stmt.init, dec, mult)
+                return
+
+            ct = self.tc.call_targets.get(id(stmt.init))
+            if (
+                ct is not None and ct.kind == "builtin" and ct.name == "zeroed"
+                and isinstance(ty, StructTy)
+                and c_size_estimate(ty, self.tc.enums, self.tc.structs) >= _STATIC_BUF_THRESHOLD
+            ):
+                # Clear the variable itself: a temporary would hold a large struct twice.
+                c_name = self._fresh_c_var(stmt.bind.name)
+                storage = "static " if self._can_use_static_storage() else ""
+                self._emit_line(f"{storage}{self._c_val_type(ty)} {c_name};")
+                self._emit_line(f"memset(&{c_name}, 0, sizeof({c_name}));")
+                self._bind_var(
+                    _VarBinding(
+                        zc_name=stmt.bind.name, c_name=c_name, ty=ty, mult=mult,
+                        storage=dec, is_mut=stmt.bind.is_mut,
+                    )
+                )
                 return
 
             is_any = False
@@ -12623,6 +12780,44 @@ class _C11Codegen:
         _walk_e(body, set(), outer_ranges)
         return soa_acc, disq_soa
 
+    def _try_emit_byte_search(self, stmt: ForStmt) -> bool:
+        """A search for bytes that stays inside its slice is a `memchr` (see
+        `zclang.byte_search`); the loop as written is kept for the other cases."""
+        search = match_byte_search(stmt)
+        if search is None or self.tc.type_of(stmt.start) != I64_TY:
+            return False
+        data = self._lookup_var(search.slice_name)
+        pos = self._lookup_var(search.pos_name)
+        if (
+            data is None
+            or pos is None
+            or data.is_pointer_param
+            or pos.is_pointer_param
+            or pos.ty != I64_TY
+            or not isinstance(data.ty, SliceTy)
+            or data.ty.elem != U8_TY
+        ):
+            return False
+        pattern = self._fresh_tmp("pat")
+        found = self._fresh_tmp("found")
+        bytes_c = ", ".join(str(b) for b in search.pattern)
+        self._emit_line(f"static const uint8_t {pattern}[] = {{{bytes_c}}};")
+        self._emit_line(
+            f"int64_t {found} = zc_rt_find_bytes({data.c_name}.data, (uint64_t){data.c_name}.len, "
+            f"{pos.c_name}, {self._emit_expr(stmt.start)}, {self._emit_expr(stmt.end)}, "
+            f"{pattern}, {len(search.pattern)}u);"
+        )
+        self._emit_line(f"if (ZC_RT_LIKELY({found} >= 0)) {{")
+        self._indent += 1
+        self._emit_line(f"{pos.c_name} += {found};")
+        self._indent -= 1
+        self._emit_line("} else {")
+        self._indent += 1
+        self._emit_for_stmt(stmt)
+        self._indent -= 1
+        self._emit_line("}")
+        return True
+
     def _emit_for_stmt(self, stmt: ForStmt) -> None:
         idx_ty = self.tc.type_of(stmt.start)
         eff_idx_ty = idx_ty if is_int_type(idx_ty) else I64_TY
@@ -12634,6 +12829,64 @@ class _C11Codegen:
         self._emit_line(f"{idx_c_ty} {start_tmp} = {s_val};")
         self._emit_line(f"{idx_c_ty} {end_tmp} = {e_val};")
 
+        proof = self._prove_at_entry(stmt, eff_idx_ty)
+        if proof is None:
+            self._emit_for_from(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
+            return
+        bounded = [start_tmp, end_tmp]
+        for name in proof.names:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            bounded.append(vb.c_name)
+        conds = " && ".join(
+            f"((uint64_t){v} + UINT64_C({ENTRY_BOUND}) <= UINT64_C({2 * ENTRY_BOUND}))" for v in bounded
+        )
+        saved_gs = self._guard_state
+        saved_proven = self._entry_proven
+        for small in (True, False):
+            if small:
+                self._emit_line(f"if (__builtin_expect({conds}, 1)) {{")
+            else:
+                self._emit_line("} else {")
+            self._indent += 1
+            self._guard_state = saved_gs.copy()
+            self._entry_proven = saved_proven | set(proof.proven) if small else saved_proven
+            self._emit_for_from(stmt, eff_idx_ty, idx_c_ty, start_tmp, end_tmp)
+            self._indent -= 1
+        self._entry_proven = saved_proven
+        self._emit_line("}")
+
+    def _prove_at_entry(self, stmt: ForStmt, var_ty: Type) -> Optional[EntryProof]:
+        """Which checked operations of this loop cannot overflow when what it reads is
+        small at entry; None when there is no such version to emit."""
+        if var_ty != I64_TY:
+            return None
+
+        def _local(name: str) -> Optional[str]:
+            vb = self._lookup_var(name)
+            if vb is None or vb.is_pointer_param or not isinstance(vb.ty, PrimTy):
+                return None
+            return vb.ty.name
+
+        def _type_name(e: Expr) -> Optional[str]:
+            ty = self.tc.expr_types.get(id(e))
+            if isinstance(ty, (FixedArrayTy, VarArrayTy, SliceTy)):
+                return "array"
+            return ty.name if isinstance(ty, PrimTy) else None
+
+        proof = prove_at_entry(stmt, _local, _type_name)
+        if proof is None:
+            return None
+        # ranges already known give the ordinary proofs all they need
+        if self._const_int_expr(stmt.start) is not None and self._const_int_expr(stmt.end) is not None:
+            bounds = [self._guard_state.var_bounds.get(self._lookup_var(n).c_name) for n in proof.names]
+            if all(b is not None and b[0] is not None and b[1] is not None for b in bounds):
+                return None
+        return proof
+
+    def _emit_for_from(
+        self, stmt: ForStmt, eff_idx_ty: Type, idx_c_ty: str, start_tmp: str, end_tmp: str
+    ) -> None:
         const_lo = self._const_int_expr(stmt.start)
         const_hi = self._const_int_expr(stmt.end)
 
@@ -12686,13 +12939,18 @@ class _C11Codegen:
                     continue
                 if self._soa_struct_of(vb.ty) is not None:
                     continue
-                if arr_name in self._hoisted_arrays and self._hoisted_arrays[arr_name].var_c_name == vb.c_name:
+                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
+                outer = self._hoisted_arrays.get(arr_name)
+                if outer is not None and outer.var_c_name != vb.c_name:
+                    outer = None
+                # A pointer an outer loop holds may still have indexes that only
+                # this loop can bound; a second one is safe when neither writes.
+                if outer is not None and (needs_write or outer.is_writable):
                     continue
                 if isinstance(vb.ty, VarArrayTy):
                     sc_cls = vb.storage.storage_class if vb.storage else StorageClass.LIFO
                     if has_pack_reloc_risk and (vb.is_any_array or sc_cls == StorageClass.PACKED_COMPACT):
                         continue
-                needs_write = any(is_w for _, _, is_w, _, _, _, _ in acc_list)
                 is_call_used = arr_name in call_used
                 candidates.append((arr_name, vb, needs_write, is_call_used, acc_list))
 
@@ -12979,6 +13237,11 @@ class _C11Codegen:
             if dyn_bound_checks:
                 needs_runtime_guard = True
 
+            outer = self._hoisted_arrays.get(arr_name)
+            if outer is not None and outer.var_c_name == vb.c_name:
+                if not dyn_bound_checks and unchecked_ids <= outer.unchecked_node_ids:
+                    continue  # nothing this loop can add
+                unchecked_ids |= outer.unchecked_node_ids
             cand_plans.append(
                 {
                     "arr_name": arr_name,
@@ -13607,6 +13870,12 @@ class _C11Codegen:
                 self._indent -= 1
             self._emit_line("}")
         else:
+            # Both run iterations without the checks of `invariant` and `decreases`.
+            grouped = None if checked else self._emit_refill_call(stmt, eff_var_ty, start_tmp, end_tmp)
+            if grouped is not None:
+                self._emit_line(f"if (!{grouped}) {{")
+                self._indent += 1
+            plan = None if checked else self._plan_block_checks(stmt, eff_var_ty, c_var)
             if invs:
                 # The test comes after the check: the invariant also holds for the
                 # value that ends the loop, and a `break` skips it.
@@ -13617,6 +13886,8 @@ class _C11Codegen:
                 _body()
                 self._indent -= 1
                 self._emit_line("}")
+            elif plan is not None:
+                self._emit_for_with_block_checks(stmt, plan, frame, idx_c_ty, c_var, start_tmp, end_tmp)
             elif checked or not self._try_emit_pairwise_i64_reduction(
                 stmt, eff_var_ty, idx_c_ty, c_var, start_tmp, end_tmp
             ):
@@ -13634,6 +13905,9 @@ class _C11Codegen:
                 self._emit_line("}")
         if frame.brk_used:
             self._emit_line(f"{frame.brk_label}: ;")
+        if not stmt.inclusive and grouped is not None:
+            self._indent -= 1
+            self._emit_line("}")
         self._pop_scope(emit_cleanup=True)
         self._loop_var_ranges = saved_ranges
         self._guard_state = saved_gs
@@ -13709,6 +13983,105 @@ class _C11Codegen:
             return [], []
         renderer = Renderer(_c_array, _c_scalar, self._c_val_type, lambda _a, f: _mangle_ident(f), self._fresh_tmp)
         return renderer.render(plan, c_var)
+
+    def _emit_refill_call(self, stmt: ForStmt, var_ty: Type, start_tmp: str, end_tmp: str) -> Optional[str]:
+        """Try the version of the loop that runs several items side by side; return the
+        C flag that says it did all the work, or None when the loop has no such version."""
+        if var_ty != I64_TY:
+            return None
+
+        def _local(name: str) -> Optional[str]:
+            vb = self._lookup_var(name)
+            if vb is None or vb.ty != I64_TY or vb.is_pointer_param or name == stmt.var:
+                return None
+            return vb.c_name
+
+        self._refill_id += 1
+        fn_name = f"zc_refill_{self._refill_id}"
+        loop = plan_refill_loop(stmt, fn_name, _local, lambda e: self.tc.expr_types.get(id(e)))
+        if loop is None:
+            return None
+        if not self._refill_preamble_done:
+            self._refill_preamble_done = True
+            self._par_loop_defs.append(REFILL_PREAMBLE)
+        self._par_loop_defs.append(loop.function)
+        args = [start_tmp, end_tmp]
+        args += [_local(n) for n in loop.invariants]
+        args += [f"&{_local(n)}" for n in loop.accumulators]
+        done = self._fresh_tmp("grouped")
+        self._emit_line(f"int {done} = 0;")
+        self._emit_line("#ifdef ZC_REFILL_OK")
+        self._emit_line(f"if (ZC_REFILL_OK) {done} = {fn_name}({', '.join(args)});")
+        self._emit_line("#endif")
+        return done
+
+    def _plan_block_checks(self, stmt: ForStmt, var_ty: Type, c_var: str) -> Optional[BlockPlan]:
+        if var_ty != I64_TY:
+            return None
+
+        def _is_plain_i64_local(name: str) -> bool:
+            vb = self._lookup_var(name)
+            return vb is not None and vb.ty == I64_TY and not vb.is_pointer_param
+
+        def _is_scalar(e: Expr) -> bool:
+            return self.tc.type_of(e) in (I64_TY, BOOL_TY)
+
+        return plan_block_checks(stmt, _is_plain_i64_local, _is_scalar)
+
+    def _emit_for_with_block_checks(
+        self,
+        stmt: ForStmt,
+        plan: BlockPlan,
+        frame: _LoopFrame,
+        idx_c_ty: str,
+        c_var: str,
+        start_tmp: str,
+        end_tmp: str,
+    ) -> None:
+        """Run `plan.rounds` iterations at a time: without overflow tests when every
+        variable is small enough for none to overflow, and as usual otherwise."""
+        conds: List[str] = []
+        for name, bound in plan.bounds:
+            vb = self._lookup_var(name)
+            assert vb is not None
+            v = c_var if name == stmt.var else vb.c_name
+            conds.append(f"((uint64_t){v} + UINT64_C({bound}) <= UINT64_C({2 * bound}))")
+        left = self._fresh_tmp("rounds")
+        j = self._fresh_tmp("round")
+        frame.brk_by_goto = True
+        self._emit_line(f"for ({idx_c_ty} {c_var} = {start_tmp}; {c_var} < {end_tmp}; ) {{")
+        self._indent += 1
+        self._emit_line(f"uint64_t {left} = (uint64_t){end_tmp} - (uint64_t){c_var};")
+        self._emit_line(f"if ({left} > {plan.rounds}u) {left} = {plan.rounds}u;")
+        saved_gs = self._guard_state
+        saved_unchecked = self._unchecked_i64
+        for unchecked in (True, False):
+            if unchecked:
+                self._emit_line(f"if (__builtin_expect({' && '.join(conds) or '1'}, 1)) {{")
+            else:
+                self._emit_line("} else {")
+            self._indent += 1
+            self._emit_line(f"for (uint64_t {j} = 0; {j} < {left}; ++{j}, ++{c_var}) {{")
+            self._indent += 1
+            self._guard_state = saved_gs.copy()
+            self._unchecked_i64 = unchecked or saved_unchecked
+            frame.cont_label = self._fresh_tmp("lcont")
+            frame.cont_used = False
+            self._loop_frames.append(frame)
+            try:
+                self._emit_block_expr(stmt.body, expect_unit=True)
+            finally:
+                self._loop_frames.pop()
+                self._unchecked_i64 = saved_unchecked
+            if frame.cont_used:
+                self._emit_line(f"{frame.cont_label}: ;")
+            self._indent -= 1
+            self._emit_line("}")
+            self._indent -= 1
+        self._guard_state = saved_gs
+        self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
 
     def _lanes_are_independent(self, stmt: ForStmt) -> bool:
         """True when iteration `i` only touches element `i` of local arrays and only reads
@@ -13969,6 +14342,7 @@ class _C11Codegen:
         mags = [self._fresh_tmp(f"mag{k}") for k in range(len(factors))]
         vals = [self._fresh_tmp(f"val{k}") for k in range(len(factors))]
         self._emit_line(f"{idx_c_ty} {c_var} = {start_tmp};")
+        before_while = len(self._stmts)
         self._emit_line(f"while ({c_var} < {end_tmp}) {{")
         self._indent += 1
         self._emit_line(f"{idx_c_ty} {blk} = {c_var};")
@@ -13979,10 +14353,14 @@ class _C11Codegen:
         self._emit_line(f"uint64_t {total} = UINT64_C(0);")
         for m in mags:
             self._emit_line(f"uint64_t {m} = UINT64_C(0);")
+        before_for = len(self._stmts)
+        block_indent = "    " * self._indent
         self._emit_line(f"for (; {c_var} < {stop}; ++{c_var}) {{")
         self._indent += 1
+        loads: List[str] = []
         for f, v, m in zip(factors, vals, mags):
-            self._emit_line(f"int64_t {v} = (int64_t)({self._emit_expr(f)});")
+            loads.append(self._emit_expr(f))
+            self._emit_line(f"int64_t {v} = (int64_t)({loads[-1]});")
             self._emit_line(f"{m} |= (uint64_t){v} ^ ((uint64_t){v} + (uint64_t){v});")
         term = " * ".join(f"(uint64_t){v}" for v in vals)
         self._emit_line(f"{total} += {term};")
@@ -13990,6 +14368,16 @@ class _C11Codegen:
         self._emit_line("}")
         second = mags[1] if len(mags) > 1 else "UINT64_C(0)"
         comb = "-" if is_sub else "+"
+        addresses = [element_address(e, c_var) for e in loads]
+        if len(addresses) == 2 and all(addresses):
+            # a product of two array elements: try the block with the vector kernel first
+            self._uses_narrow_dot = True
+            ranges = self._fresh_tmp("range")
+            indent = "    " * (self._indent - 1)
+            self._stmts[before_for:before_for] = narrow_dot_lines(
+                addresses, ranges, acc, comb, total, c_var, stop, block_indent
+            )
+            self._stmts.insert(before_while, range_declaration(ranges, indent))
         self._emit_line(
             f"if (ZC_RT_LIKELY(zc_rt_i64_sum_fits({acc}, {mags[0]}, {second}, (uint64_t)({stop} - {blk})))) {{"
         )
@@ -14383,6 +14771,8 @@ class _C11Codegen:
                         else:
                             base = f"((uint64_t){pl} {op} (uint64_t){pr})"
                         return self._normalize_int_c(base, res_ty)
+                    if self._unchecked_i64 and width == 64 and op in ("+", "-", "*"):
+                        no_ovf_proved = True
                     if op in ("+", "-", "*", "/", "%") and not no_ovf_proved:
                         op_fn = {"+": "add", "-": "sub", "*": "mul", "/": "div", "%": "rem"}[op]
                         if width == 64:
@@ -14926,7 +15316,11 @@ class _C11Codegen:
                     lhs_lval,
                     rhs_val,
                     lhs_ty,
-                    no_ovf_proved=step_fits or (lhs_ty == I64_TY and id(stmt) in self._bounded_counter_steps),
+                    no_ovf_proved=step_fits
+                    or (
+                        lhs_ty == I64_TY
+                        and (id(stmt) in self._bounded_counter_steps or id(stmt) in self._entry_proven)
+                    ),
                 )
             )
             self._emit_line(f"{lhs_lval} = {expr_c};")
@@ -15732,6 +16126,7 @@ class _C11Codegen:
                 rhs,
                 res_ty,
                 no_ovf_proved=id(expr) in self._irange_safe_ops
+                or id(expr) in self._entry_proven
                 or self._is_proved_no_signed_overflow(expr.op, expr.left, expr.right, res_ty),
             )
 
@@ -15893,7 +16288,7 @@ class _C11Codegen:
                 if isinstance(expr.target, IdentExpr):
                     held = self._block_rows.get((expr.target.name, expr.field))
                     if held is not None:
-                        return held
+                        return held[0]
                     ptr = self._direct_cols.get((expr.target.name, expr.field))
                     if ptr is not None:
                         return f"zc_tbl_{tm}_load_col_{cid}({ptr}, ({rv_val}).dense_idx)"
@@ -17539,7 +17934,11 @@ class _C11Codegen:
                 else:
                     emit_args.append(self._emit_expr(a))
             ret_ty = self.tc.type_of(expr)
-            call_str = f"zc_fn_{_mangle_ident(ct.name)}(" + ", ".join(emit_args) + ")"
+            callee_c = f"zc_fn_{_mangle_ident(ct.name)}"
+            if ct.name == self._cur_walk_fn:
+                callee_c += "__walk"
+                emit_args.append("zc_rt_walk_step(zc_walk_left)")
+            call_str = f"{callee_c}(" + ", ".join(emit_args) + ")"
             if is_unit_or_void(ret_ty):
                 self._emit_line(call_str + ";")
                 for cm in post_call_commits:
@@ -18454,14 +18853,14 @@ class _C11Codegen:
             res_ty = self.tc.type_of(expr)
             res_c = self._c_val_type(res_ty)
             out = self._fresh_tmp("vread")
-            self._emit_line(f"{res_c} {out} = *(const volatile {res_c} *)({p_val});")
+            self._emit_line(f"{res_c} {out} = *({_volatile_object(res_c, "const ")} *)({p_val});")
             return out
 
         if bname == "volatile_write":
             p_val = self._emit_expr(expr.args[0])
             v_val = self._emit_expr(expr.args[1])
             val_c = self._c_val_type(self.tc.type_of(expr.args[1]))
-            self._emit_line(f"*(volatile {val_c} *)({p_val}) = {v_val};")
+            self._emit_line(f"*({_volatile_object(val_c, '')} *)({p_val}) = {v_val};")
             return "0u"
 
         if bname in ("asm", "asm_volatile"):
@@ -20808,10 +21207,10 @@ class _C11Codegen:
                         }
                     )
 
-        def _emit_red_body_loop() -> None:
+        def _emit_red_body_range(lo_c: str, hi_c: str, combine: Callable[[str, str], str]) -> None:
             iter_c = self._fresh_c_var("zc_iter")
             var_c = self._fresh_c_var(expr.var)
-            self._emit_line(f"for (int64_t {iter_c} = zc_lo; {iter_c} < zc_hi; ++{iter_c}) {{")
+            self._emit_line(f"for (int64_t {iter_c} = {lo_c}; {iter_c} < {hi_c}; ++{iter_c}) {{")
             self._indent += 1
             self._push_scope()
             self._emit_line(f"{idx_c_ty} {var_c} = ({idx_c_ty}){iter_c};")
@@ -20834,9 +21233,43 @@ class _C11Codegen:
             self._loop_var_ranges = saved_lr
             val_tmp = self._fresh_tmp("rval")
             self._emit_line(f"{c_ty} {val_tmp} = ({c_ty})({body_val});")
-            self._emit_line(combine_fn(acc_c, val_tmp))
+            self._emit_line(combine(acc_c, val_tmp))
             self._contracted_temp_scalars = saved_ct
             self._pop_scope(emit_cleanup=True)
+            self._indent -= 1
+            self._emit_line("}")
+
+        # A checked i64 sum cannot use vector registers. When the body may run twice, sum a
+        # block without tests: it cannot overflow if the total so far is within 2**62 and
+        # every term within 2**52. Otherwise redo the block with a test on each addition.
+        block_sum = (
+            expr.op == "+" and res_ty.name == "i64" and prelude is None and may_evaluate_twice(expr.body)
+        )
+
+        def _emit_red_body_loop() -> None:
+            if not block_sum:
+                _emit_red_body_range("zc_lo", "zc_hi", combine_fn)
+                return
+            blk, end, wsum, mag = (self._fresh_tmp(n) for n in ("blk", "blk_end", "wsum", "mag"))
+            self._emit_line(f"for (int64_t {blk} = zc_lo, {end}; {blk} < zc_hi; {blk} = {end}) {{")
+            self._indent += 1
+            self._emit_line(f"{end} = zc_hi - {blk} > 1024 ? {blk} + 1024 : zc_hi;")
+            self._emit_line(f"uint64_t {wsum} = 0u, {mag} = 0u;")
+            _emit_red_body_range(
+                blk,
+                end,
+                lambda _a, v: f"{wsum} += (uint64_t){v}; {mag} |= (uint64_t){v} + (UINT64_C(1) << 52);",
+            )
+            self._emit_line(
+                f"if (ZC_RT_LIKELY({mag} < (UINT64_C(1) << 53) && "
+                f"(uint64_t){acc_c} + (UINT64_C(1) << 62) < (UINT64_C(1) << 63))) {{"
+            )
+            self._emit_line(f"    {acc_c} = (int64_t)((uint64_t){acc_c} + {wsum});")
+            self._emit_line("} else {")
+            self._indent += 1
+            _emit_red_body_range(blk, end, combine_fn)
+            self._indent -= 1
+            self._emit_line("}")
             self._indent -= 1
             self._emit_line("}")
 
@@ -22290,11 +22723,15 @@ class _C11Codegen:
             tm = _mangle_ident(t)
             slots.append(f"    {{ &zc_tbl_{tm}, zc_tbl_{tm}_snap_bufs[0], sizeof(zc_tbl_{tm}_snap_bufs[0]) }},")
         views = [_mangle_ident(v) for v in sorted(self.tc.incremental_views)]
+        # The next program is searched for these bytes. They are reached through a volatile
+        # pointer: a compiler that knows them turns the comparison into immediates, and
+        # then the binary holds no such string.
         out = ['#include "zc_reload_impl.h"', "",
                f'static const char zc_reload_marker[] = "ZCRELOAD1:{signature}";',
+               "static const char *volatile zc_reload_marker_at = zc_reload_marker;",
                "static const zc_reload_slot zc_reload_slots[] = {", *slots, "};",
                "int32_t zc_reload(const char *path) {",
-               f"    return zc_reload_exec(path, zc_reload_marker, sizeof(zc_reload_marker), zc_reload_slots, {len(names)}u);",
+               f"    return zc_reload_exec(path, zc_reload_marker_at, sizeof(zc_reload_marker), zc_reload_slots, {len(names)}u);",
                "}",
                "bool zc_reloaded(void) {",
                f"    if (zc_reload_load(zc_reload_slots, {len(names)}u) == 0) {{ return false; }}",
@@ -22364,7 +22801,7 @@ class _C11Codegen:
             self._table_patch_bytes[tname] = poff
 
     def _emit_block_col_accessors(
-        self, defs: List[str], tm: str, cid: int, blocks: List[Tuple[int, str]]
+        self, defs: List[str], tm: str, cid: int, c_ty: str, blocks: List[Tuple[int, str]]
     ) -> None:
         """Same getter and setter names as a plain column, over one ZcCol per state."""
         for _sid, sym in blocks:
@@ -22372,16 +22809,16 @@ class _C11Codegen:
         names = ("", "raw_") if self.uses_zc20_phases else ("",)
         for raw in names:
             defs.append(
-                f"static inline ZC_MAYBE_UNUSED int64_t zc_tbl_{tm}_{raw}get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
+                f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_{raw}get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
             )
             defs.append("    int64_t v = 0;")
             defs.append("    (void)tbl;")
             for sid, sym in blocks:
                 defs.append(f"    if (st == {sid}u) {{ (void)zc_col_get(&{sym}, di, &v); }}")
-            defs.append("    return v;")
+            defs.append(f"    return ({c_ty})v;")
             defs.append("}")
             defs.append(
-                f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_{raw}set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, int64_t v) {{"
+                f"static inline ZC_MAYBE_UNUSED void zc_tbl_{tm}_{raw}set_col_{cid}(ZcStateTable *tbl, uint32_t st, uint32_t di, {c_ty} v) {{"
             )
             defs.append("    (void)tbl;")
             for sid, sym in blocks:
@@ -22576,7 +23013,7 @@ class _C11Codegen:
                     and (tname, st.name, col.name) in self._block_cols
                 ]
                 if blocks:
-                    self._emit_block_col_accessors(defs, tm, cid, blocks)
+                    self._emit_block_col_accessors(defs, tm, cid, c_ty, blocks)
                     continue
                 defs.append(
                     f"static inline ZC_MAYBE_UNUSED {c_ty} zc_tbl_{tm}_get_col_{cid}(const ZcStateTable *tbl, uint32_t st, uint32_t di) {{"
@@ -22665,9 +23102,15 @@ class _C11Codegen:
             defs.append(f"static ZC_MAYBE_UNUSED void zc_tbl_{tm}_init(void) {{")
             defs.append(f"    if (zc_tbl_{tm}_ready) {{ return; }}")
             defs.append(f"    zc_tbl_{tm}_init_instance(&zc_tbl_{tm}, zc_tbl_{tm}_arena, sizeof(zc_tbl_{tm}_arena));")
-            for (bt, _bs, _bc), sym in self._block_cols.items():
-                if bt == tname:
-                    defs.append(f"    zc_rt_assert(zc_col_open(&{sym}, UINT64_C({tinfo.capacity})) == ZC_COL_OK, \"column reserve\");")
+            for (bt, bs, bc), sym in self._block_cols.items():
+                if bt != tname:
+                    continue
+                defs.append(f"    zc_rt_assert(zc_col_open(&{sym}, UINT64_C({tinfo.capacity})) == ZC_COL_OK, \"column reserve\");")
+                limits = {"int32_t": "INT32_MIN, INT32_MAX", "uint32_t": "0, UINT32_MAX"}.get(
+                    self._c_val_type(tinfo.state_map[bs].col_map[bc].ty)
+                )
+                if limits:
+                    defs.append(f"    zc_col_limit(&{sym}, {limits});")
             defs.append(f"    zc_tbl_{tm}_ready = true;")
             defs.append("}")
 
@@ -23758,21 +24201,30 @@ class _C11Codegen:
             and start is None and stop is None and situations is None and sit is None
             and loop_runs_by_block(stmt)
         )
-        held: List[Tuple[str, str, str, bool]] = []  # column, ZcCol, buffer, written
+        held: List[Tuple[str, str, str, str, bool]] = []  # column, ZcCol, buffer, rows, written
         if by_block:
             first = self._fresh_tmp("zb")
             many = self._fresh_tmp("zn")
+            short = block_shortcut(
+                stmt, used, self.tc.type_of, lambda n: self._lookup_var(n) is not None
+            )
+            # First row past the last block whose base moved: the chunks before it are done.
+            done = self._fresh_tmp("done") if short is not None and short.shifts else ""
+            if done:
+                self._emit_line(f"uint64_t {done} = 0u;")
             self._emit_line(f"for (uint32_t {first} = 0u; {first} < {cnt_tmp}; {first} += ZC_COL_CHUNK) {{")
             self._indent += 1
             self._emit_line(
                 f"uint32_t {many} = {cnt_tmp} - {first} < ZC_COL_CHUNK ? {cnt_tmp} - {first} : ZC_COL_CHUNK;"
             )
+            if short is not None:
+                self._emit_block_shortcut(short, fe.table_name, fe.state_name, first, many, done)
             for col, written in used.items():
                 sym = self._block_cols[(fe.table_name, fe.state_name, col)]
-                buf = self._fresh_tmp("zv")
+                buf, rows = self._fresh_tmp("zbuf"), self._fresh_tmp("zv")
                 self._emit_line(f"int64_t {buf}[ZC_COL_CHUNK];")
-                self._emit_line(f"zc_col_load(&{sym}, {first}, {many}, {buf});")
-                held.append((col, sym, buf, written))
+                self._emit_line(f"int64_t *const {rows} = zc_col_rows(&{sym}, {first}, {many}, {buf});")
+                held.append((col, sym, buf, rows, written))
             self._emit_line(
                 f"for (uint32_t {di_tmp} = {first}; {di_tmp} < {first} + {many}; ++{di_tmp}) {{"
             )
@@ -23831,8 +24283,10 @@ class _C11Codegen:
         )
         saved_writes = self._situation_writes
         outer_held = dict(self._block_rows)
-        for col, _sym, buf, _written in held:
-            self._block_rows[(stmt.var, col)] = f"{buf}[{di_tmp} - {first}]"
+        for col, _sym, _buf, rows, _written in held:
+            slot = f"{rows}[{di_tmp} - {first}]"
+            col_c = self._c_val_type(sinfo.col_map[col].ty)
+            self._block_rows[(stmt.var, col)] = (slot if col_c == "int64_t" else f"(({col_c}){slot})", slot)
         if sit is not None:
             self._emit_situation_lookup(sit, fe, sinfo, row_c, di_tmp, stop)
         for sub_st in stmt.body.stmts:
@@ -23849,17 +24303,216 @@ class _C11Codegen:
         self._indent -= 1
         self._emit_line("}")
         if by_block:
-            for _col, sym, buf, written in held:
+            for _col, sym, buf, rows, written in held:
                 if written:
-                    self._emit_line(
-                        f"zc_rt_assert(zc_col_save(&{sym}, {first}, {many}, {buf}) == ZC_COL_OK, \"column store\");"
-                    )
+                    self._emit_block_save(sym, first, many, buf, rows)
             self._indent -= 1
             self._emit_line("}")
         if stop is not None:
             self._emit_line(f"{stop} = {di_tmp};")
         if sit is not None:
             self._emit_line(f"if ({sit['on']}) {{ ZC_SIT_DONE({sit['busy']}); }}")
+
+    def _emit_block_save(self, sym: str, first: str, many: str, buf: str, rows: str) -> None:
+        """Write back rows from `zc_col_rows`; those of the block itself already are."""
+        self._emit_line(
+            f"if ({rows} == {buf}) {{ "
+            f"zc_rt_assert(zc_col_save(&{sym}, {first}, {many}, {buf}) == ZC_COL_OK, \"column store\"); }}"
+        )
+
+    def _emit_block_shortcut(
+        self, short: "Shortcut", table: str, state: str, first: str, many: str, done: str
+    ) -> None:
+        """Settle the chunk from `first` by its block's window when `short` allows it.
+
+        Each way out is a `continue`; falling through runs the loop as written.
+        """
+
+        def _col(name: str) -> str:
+            return f"&{self._block_cols[(table, state, name)]}"
+
+        def _value(e: Expr) -> str:
+            return f"(int64_t)({self._emit_expr(e)})"
+
+        self._emit_line("{")
+        self._indent += 1
+        rng = how = ""
+        cond = short.condition
+        if cond is not None:
+            rng, how = self._fresh_tmp("zr"), self._fresh_tmp("how")
+            op = {"==": "EQ", "!=": "NE", "<": "LT", "<=": "LE", ">": "GT", ">=": "GE"}[cond.op]
+            self._emit_line(f"const ZcColRange {rng} = zc_col_range(ZC_COL_{op}, {_value(cond.value)});")
+            self._emit_line(f"const int {how} = zc_col_match_range({_col(cond.column)}, {first}, {rng});")
+            self._emit_line(f"if ({how} == 0) {{ continue; }}")
+        if short.shifts:
+            self._emit_block_shifts(short, _col, _value, first, done)
+        elif cond is None:
+            self._emit_block_sums(short.sums, _col, _value, first, many, None)
+        elif not any(f.column for a in short.sums for f in a.factors):
+            # only constants are added: counting the rows picked is enough
+            self._emit_block_sums(short.sums, _col, _value, first, many, (cond.column, rng))
+        else:
+            self._emit_line(f"if ({how} == 1) {{")
+            self._indent += 1
+            self._emit_block_sums(short.sums, _col, _value, first, many, None)
+            self._indent -= 1
+            # wide values are faster walked: the loop as written, below
+            picked = sorted({cond.column} | {f.column for a in short.sums for f in a.factors if f.column})
+            narrow = " && ".join(f"zc_col_narrow({_col(name)}, {first})" for name in picked)
+            self._emit_line(f"}} else if ({narrow}) {{")
+            self._indent += 1
+            self._emit_block_sums(short.sums, _col, _value, first, many, (cond.column, rng))
+            self._indent -= 1
+            self._emit_line("}")
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _emit_block_shifts(
+        self,
+        short: "Shortcut",
+        col: Callable[[str], str],
+        value: Callable[[Expr], str],
+        first: str,
+        done: str,
+    ) -> None:
+        """`e.x += k`: a whole block at its first chunk, every column or none.
+
+        `first` still goes chunk by chunk over a block already done: moving it
+        here makes GCC emit a slower loop for the blocks that are not.
+        """
+        self._emit_line(f"if ({first} < {done}) {{ continue; }}")
+        checked: List[Tuple[str, str]] = []
+        wrapping: List[Tuple[str, str]] = []
+        tests = [f"({first} & (ZC_COL_BLOCK - 1u)) == 0u"]
+        for sh in short.shifts:
+            step = self._fresh_tmp("step")
+            self._emit_line(f"int64_t {step} = {value(sh.value)};")
+            if sh.minus:
+                # -INT64_MIN does not exist: a checked `-=` then walks the rows.
+                # Wrapping, it is its own opposite.
+                if not sh.wrap:
+                    tests.append(f"{step} != INT64_MIN")
+                self._emit_line(f"{step} = (int64_t)(0u - (uint64_t){step});")
+            (wrapping if sh.wrap else checked).append((col(sh.column), step))
+        self._emit_line(f"if ({' && '.join(tests)}) {{")
+        self._indent += 1
+        # A checked step that may overflow leaves every column as it was for the
+        # loop that traps on the right row.
+        hows: List[str] = []
+        for sym, step in checked:
+            how = self._fresh_tmp("how")
+            self._emit_line(f"const int {how} = zc_col_try_add({sym}, {first}, {step});")
+            self._emit_line(f"if ({how}) {{")
+            self._indent += 1
+            hows.append(how)
+        for (sym, step), how in zip(checked, hows):
+            self._emit_line(f"zc_col_add_commit({sym}, {first}, {step}, {how});")
+        for sym, step in wrapping:
+            self._emit_line(f"zc_rt_assert(zc_col_wrap_add({sym}, {first}, {step}), \"column store\");")
+        self._emit_line(f"{done} = (uint64_t){first} + ZC_COL_BLOCK;")
+        self._emit_line("continue;")
+        for (sym, step), how in reversed(list(zip(checked, hows))):
+            self._indent -= 1
+            self._emit_line("}")
+            self._emit_line(f"zc_col_add_undo({sym}, {first}, {step}, {how});")
+        self._indent -= 1
+        self._emit_line("}")
+
+    def _emit_block_sums(
+        self,
+        sums: Tuple["Accumulate", ...],
+        col: Callable[[str], str],
+        value: Callable[[Expr], str],
+        first: str,
+        many: str,
+        keep: Optional[Tuple[str, str]],
+    ) -> None:
+        """Add a chunk to each accumulator behind one overflow test for all its rows.
+
+        `keep` is the (column, range) that picks the rows when only some take part.
+        """
+        # A wrapping sum never traps; a checked product in it still can.
+        checked = [not a.wrap_add or (len(a.factors) == 2 and not a.wrap_mul) for a in sums]
+        whole: Dict[str, Tuple[str, str]] = {}  # column -> (sum of its rows, its bits)
+        counted = ""
+
+        def _one(name: str) -> Tuple[str, str]:
+            if name not in whole:
+                total, mag = self._fresh_tmp("all"), self._fresh_tmp("mag")
+                bounded = any(t for a, t in zip(sums, checked) if any(f.column == name for f in a.factors))
+                if keep is not None:
+                    hits = self._fresh_tmp("hits")
+                    self._emit_line(f"uint64_t {hits}, {mag};")
+                    self._emit_line(
+                        f"const uint64_t {total} = zc_col_sum_where({col(keep[0])}, {keep[1]}, {col(name)}, "
+                        f"{first}, {many}, &{hits}, &{mag});"
+                    )
+                    self._emit_line(f"(void){mag};")
+                elif bounded:
+                    self._emit_line(f"uint64_t {mag};")
+                    self._emit_line(
+                        f"const uint64_t {total} = zc_col_sum_bits({col(name)}, {first}, {many}, &{mag});"
+                    )
+                else:
+                    self._emit_line(f"const uint64_t {total} = zc_col_sum_chunk({col(name)}, {first}, {many});")
+                whole[name] = (total, mag)
+            return whole[name]
+
+        totals: List[str] = []
+        mags: List[List[str]] = []
+        for a, test in zip(sums, checked):
+            total = self._fresh_tmp("sum")
+            totals.append(total)
+            parts: List[str] = []
+            own: List[str] = []
+            for f in a.factors:
+                if f.column:
+                    continue
+                k = self._fresh_tmp("k")
+                self._emit_line(f"const uint64_t {k} = (uint64_t){value(f.expr)};")
+                parts.append(k)
+                if test:
+                    mag = self._fresh_tmp("mag")
+                    self._emit_line(f"const uint64_t {mag} = {k} ^ ({k} + {k});")
+                    own.append(mag)
+            column = next((f.column for f in a.factors if f.column), None)
+            if column is not None:
+                part, mag = _one(column)
+                parts.append(part)
+                own.append(mag)
+            elif keep is None:
+                parts.append(f"(uint64_t){many}")
+            else:
+                if not counted:
+                    counted = self._fresh_tmp("hits")
+                    self._emit_line(
+                        f"const uint64_t {counted} = "
+                        f"zc_col_count_range({col(keep[0])}, {first}, {many}, {keep[1]});"
+                    )
+                parts.append(counted)
+            self._emit_line(f"const uint64_t {total} = {' * '.join(parts)};")
+            mags.append(own)
+
+        tests: List[str] = []
+        applies: List[str] = []
+        for a, total, own, test in zip(sums, totals, mags, checked):
+            acc_vb = self._lookup_var(a.acc)
+            assert acc_vb is not None
+            acc = acc_vb.c_name
+            if test:
+                second = own[1] if len(own) > 1 else "UINT64_C(0)"
+                base = "INT64_C(0)" if a.wrap_add else acc
+                tests.append(f"zc_rt_i64_sum_fits({base}, {own[0]}, {second}, (uint64_t){many})")
+            applies.append(f"{acc} = (int64_t)((uint64_t){acc} {'-' if a.minus else '+'} {total});")
+        if tests:
+            self._emit_line(f"if (ZC_RT_LIKELY({' && '.join(tests)})) {{")
+            self._indent += 1
+        for line in applies:
+            self._emit_line(line)
+        self._emit_line("continue;")
+        if tests:
+            self._indent -= 1
+            self._emit_line("}")
 
     def _block_cols_used(self, stmt: ForEachStmt, fe: Any) -> Dict[str, bool]:
         """Block columns of the loop row that the body touches -> whether it writes them."""
@@ -23899,7 +24552,8 @@ class _C11Codegen:
         self, stmt: ForEachStmt, fe: Any, tinfo: Any, sinfo: Any
     ) -> Tuple[Optional[Any], bool, bool]:
         """`(plan, cache, lazy)`: how a `for e in Table.State` loop may avoid per-row work."""
-        if self._situations is None:
+        # A loop over a block column runs by blocks: it is not planned twice.
+        if self._situations is None or self._block_cols_used(stmt, fe):
             return None, False, False
         plan, why = self._situations.plan(stmt, lambda n: self._lookup_var(n) is not None)
         cache = lazy = False
@@ -23947,7 +24601,7 @@ class _C11Codegen:
         return plan, cache, lazy
 
     def _choose_block_columns(self, situations: bool, sink: Optional[List[Dict[str, Any]]]) -> None:
-        """Pick the `i64` columns stored in blocks (see `block_columns.py`)."""
+        """Pick the integer columns stored in blocks (see `block_columns.py`)."""
 
         def situation_of(loop: ForEachStmt) -> Optional[int]:
             plan, _why = self._purity.plan(loop, lambda n: n not in self.tc.consts)
@@ -24168,7 +24822,7 @@ class _C11Codegen:
             old_tmp = self._fresh_tmp("oldv")
             loaded = self._direct_cols.get((row_name, target.field))
             if (row_name, target.field) in self._block_rows:
-                old_val = self._block_rows[(row_name, target.field)]
+                old_val = self._block_rows[(row_name, target.field)][0]
             elif loaded is not None:
                 old_val = f"zc_tbl_{tm}_load_col_{cid}({loaded}, {rv_tmp}.dense_idx)"
             else:
@@ -24188,7 +24842,7 @@ class _C11Codegen:
             self._emit_line(f"zc_tbl_{tm}_notify_{sm}({rv_tmp}.tbl, {rv_tmp}.dense_idx, {slot_tmp}, -1);")
         store = self._direct_stores.get((row_name, target.field))
         if (row_name, target.field) in self._block_rows:
-            self._emit_line(f"{self._block_rows[(row_name, target.field)]} = {new_tmp};")
+            self._emit_line(f"{self._block_rows[(row_name, target.field)][1]} = {new_tmp};")
         elif store is not None:
             ptr, each = store
             self._emit_line(f"zc_tbl_{tm}_store_col_{cid}({ptr}, {rv_tmp}.dense_idx, {new_tmp});")

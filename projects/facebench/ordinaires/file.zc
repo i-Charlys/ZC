@@ -1,0 +1,70 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, t: u64, v: i64) {
+    print_i64(msname, i64(elapsed_ms(t)))
+    print_i64(name, v)
+}
+
+fn heap_push(h: i64[], n: &i64, x: i64) {
+    i := n
+    n += 1
+    // `while i > 0` with `i = (i - 1) / 2` is refused (E5001): a heap has < 63 levels
+    for _level in 0..63 {
+        if i <= 0 { break }
+        p := (i - 1) / 2
+        if h[p] <= x { break }
+        h[i] = h[p]
+        i = p
+    }
+    h[i] = x
+}
+
+fn heap_pop(h: i64[], n: &i64) -> i64 {
+    top := h[0]
+    n -= 1
+    x := h[n]
+    i := 0
+    for _level in 0..63 {
+        c := 2 * i + 1
+        if c >= n { break }
+        if c + 1 < n && h[c + 1] < h[c] { c += 1 }
+        if x <= h[c] { break }
+        h[i] = h[c]
+        i = c
+    }
+    h[i] = x
+    top
+}
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, size: i64, ops: i64) -> i32 ! i32 {
+    p := arena_carve_ptr(arena, u64((size + 1) * 8), 64u64)?
+    heap: i64[] := raw { raw_slice(p, size + 1) }
+    n := 0
+    for _i in 0..size { heap_push(heap, &n, i64(next(&rng) % 1000000u64)) }
+    answer := 0
+    t := now_ns()
+    for _i in 0..ops {
+        x := heap_pop(heap, &n)
+        answer += x
+        heap_push(heap, &n, x + 1 + i64(next(&rng) % 100000u64))
+    }
+    report(name, msname, t, answer)
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 26u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"file_petit", c"file_petit_ms", 1000, 10000000)?
+    _b := one(arena, &rng, c"file_grand", c"file_grand_ms", 1000000, 10000000)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }

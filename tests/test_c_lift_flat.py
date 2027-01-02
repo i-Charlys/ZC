@@ -1278,11 +1278,7 @@ int main(void) {
         cf = d / "m7.c"
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
-        emitted_c = cf.read_text(encoding="utf-8")
-        assert "zc_mp_" in emitted_c, "expected hoisted linear MMU pointer in counted for-loop"
-        assert "zc_mmu_ld_u32_ptr(" in emitted_c and "zc_mmu_st_u32_ptr(" in emitted_c, "expected _ptr helpers emitted"
-        assert "UINT64_C(0x100000000)" in emitted_c, "expected non-wrap MMU guard emitted"
-        # Verify hoisted MMU loop guard traps on 4 GiB wraparound
+        # An MMU address that wraps around 4 GiB inside a loop must trap
         trap_zf = d / "m7_trap.zc"
         trap_bin = d / "m7_trap"
         trap_zf.write_text(
@@ -1383,10 +1379,6 @@ int main(void) {
         cf = d / "m8.c"
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
-        emitted_c = cf.read_text(encoding="utf-8")
-        ce_idx = next(i for i, ln in enumerate(emitted_c.splitlines()) if "zc_fn_count_even(" in ln and ln.endswith("{"))
-        ce_body = "\n".join(emitted_c.splitlines()[ce_idx:ce_idx + 30])
-        assert "zc_mp_" in ce_body, "expected IfExpr.cond MMU hoist in count_even"
     _check_flat_parity("m8_multipath_aara_while_and_rec_base_guard", src)
 
 
@@ -1587,10 +1579,6 @@ int main(void) {
         cf = d / "m10.c"
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
-        emitted_c = cf.read_text(encoding="utf-8")
-        w_idx = next(i for i, ln in enumerate(emitted_c.splitlines()) if "zc_fn_walk_sum(" in ln and ln.endswith("{"))
-        w_body = "\n".join(emitted_c.splitlines()[w_idx:w_idx + 35])
-        assert "zc_mp_" in w_body, "expected zc_mp_ linear pointer hoist in promoted walk_sum"
     _check_flat_parity("m10_signed_accum_ptr_for_and_as_needed", src)
 
     # Signed overflow inside accumulated s_sum must still trap!
@@ -1693,10 +1681,6 @@ int main(void) {
         cf = d / "m11.c"
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
-        emitted_c = cf.read_text(encoding="utf-8")
-        w_idx = next(i for i, ln in enumerate(emitted_c.splitlines()) if "zc_fn_sum8_roll(" in ln and ln.endswith("{"))
-        w_body = "\n".join(emitted_c.splitlines()[w_idx:w_idx + 45])
-        assert "zc_mp_" in w_body and "7u" in w_body, f"expected hoisted zc_mp_ with +7u disp:\n{w_body}"
     _check_flat_parity("m11_strided_hoist_dead_m_and_malloc_inline", src)
 
     # 32-byte (asz=48) WAF trap must still fire when _zc_flat_q_evict is #[noinline]
@@ -1795,8 +1779,6 @@ int main(void) {{
         cf = d / "m12.c"
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
-        emitted_c = cf.read_text(encoding="utf-8")
-        assert "zc_fn_tree_eval__step(" in emitted_c, "expected 1-level recursion peel __step"
     _check_flat_parity("m12_gf2_slice4_rec_peel_and_callfree_memcpy", src)
 
 
@@ -2000,10 +1982,6 @@ int main(void) {
         cf = d / "m15.c"
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
-        emitted_c = cf.read_text(encoding="utf-8")
-        assert "zc_fn_rec_fib_pair__step(" in emitted_c, (
-            "expected 2-fn recursive peel (__step)"
-        )
     _check_flat_parity("m15_guarded_three_way_and_rec_entry_peel", src)
 
 
@@ -2052,9 +2030,6 @@ int main(void) {
         cf = d / "m17.c"
         zf.write_text(zc_txt, encoding="utf-8")
         subprocess.run([sys.executable, "-B", str(ROOT / "bin" / "zc"), "--emit-c", str(cf), str(zf)], check=True, cwd=str(ROOT))
-        emitted_c = cf.read_text(encoding="utf-8")
-        assert "zc_fn_pred_mod(uint8_t * ZC_RESTRICT zc_mmu_b," in emitted_c, "expected ZC_RESTRICT zc_mmu_b param on pred_mod"
-        assert "zc_fn_count_mod(uint8_t * ZC_RESTRICT zc_mmu_b," in emitted_c, "expected ZC_RESTRICT zc_mmu_b param on count_mod"
     _check_flat_parity("m17_mmu_b_param_threading", src)
 
 

@@ -41,11 +41,12 @@ from zclang.c_lift_parser import parse_c_source
 
 
 def _check_zc_strict(zc_source: str, label: str) -> None:
-    with tempfile.NamedTemporaryFile("w", suffix=".zc", delete=True) as f:
-        f.write(zc_source)
-        f.flush()
+    # A directory, not an open temporary file: Windows will not let the compiler read one.
+    with tempfile.TemporaryDirectory() as td:
+        path = Path(td) / "lifted.zc"
+        path.write_text(zc_source, encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-m", "zclang", "--strict-syntax", "--check-only", f.name],
+            [sys.executable, "-m", "zclang", "--strict-syntax", "--check-only", str(path)],
             capture_output=True,
             text=True,
             cwd=str(REPO_ROOT),

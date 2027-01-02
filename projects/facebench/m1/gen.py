@@ -46,7 +46,10 @@ static void run(void (*f)(long, long, uint32_t), int dynamic, int t, uint32_t k)
         for (long p = 0; p < N / PACKET; p++) f(p * PACKET, (p + 1) * PACKET, k);
     }} else {{
 #pragma omp parallel for schedule(static, 1) num_threads(t)
-        for (int p = 0; p < t; p++) f((long)N / t * p, p == t - 1 ? N : (long)N / t * (p + 1), k);
+        for (int p = 0; p < t; p++) {{
+            long part = (long)N / {LANES} / t * {LANES}; /* a multiple of the lane width */
+            f(part * p, p == t - 1 ? N : part * (p + 1), k);
+        }}
     }}
 }}
 static int64_t now(void) {{ struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec * 1000000000LL + t.tv_nsec; }}
@@ -92,8 +95,9 @@ fn lanes(out: &mut [u32], a: &[u32], b: &[u32], k: u32) {{
 }}
 type F = fn(&mut [u32], &[u32], &[u32], u32);
 fn run(f: F, dynamic: bool, t: usize, out: &mut [u32], a: &[u32], b: &[u32], k: u32) {{
-    // one packet per thread when static, many small ones taken on demand when dynamic
-    let size = if dynamic {{ PACKET }} else {{ (N + t - 1) / t }};
+    // one packet per thread when static, many small ones taken on demand when dynamic;
+    // a multiple of the lane width either way
+    let size = if dynamic {{ PACKET }} else {{ ((N + t - 1) / t).next_multiple_of({LANES}) }};
     let parts: Vec<Mutex<&mut [u32]>> = out.chunks_mut(size).map(Mutex::new).collect();
     let next = AtomicUsize::new(0);
     std::thread::scope(|s| {{
@@ -167,7 +171,7 @@ func lanes(lo, hi int, k uint32) {{
 }}
 
 func run(f func(int, int, uint32), dynamic bool, t int, k uint32) {{
-\tsize := (N + t - 1) / t
+\tsize := ((N+t-1)/t + {LANES} - 1) / {LANES} * {LANES} // a multiple of the lane width
 \tif dynamic {{
 \t\tsize = PACKET
 \t}}

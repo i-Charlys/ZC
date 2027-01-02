@@ -1574,6 +1574,7 @@ class CLiftUnit:
     unions: Tuple[CUnionDecl, ...] = ()
     globals: Tuple[CGlobalVar, ...] = ()
     functions: Tuple[CFuncDecl, ...] = ()
+    plain_char_unsigned: bool = False  # `-funsigned-char`, as the Linux kernel builds
 
     def get_func(self, name: str) -> Optional[CFuncDecl]:
         for fn in self.functions:
