@@ -1,0 +1,22 @@
+// columns.zc with `hp += 2`, which ZC checks for overflow (the default).
+//   zc columns_checked.zc -o columns_checked && ./columns_checked
+import "std/io"
+
+table U [cap 1100000] { state A { age: u32, hp: i32 } }
+
+phase Age reads(U.A.age, U.A.hp) writes(U.A.age, U.A.hp) {
+    for e in U.A {
+        e.age += 1u32
+        e.hp += 2
+        if e.hp > 100000000 { e.hp = 100000000 }
+    }
+}
+
+fn main() -> i64 {
+    for i in 0..1000000 { _ := U.spawn_A(u32(i), i as i32) }
+    for _t in 0..2000 { run_phases(Age) }
+    s: i64 := 0
+    for e in U.A { s = s +% e.age as i64 +% e.hp as i64 }
+    print_i64("s", s)
+    0
+}

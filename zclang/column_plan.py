@@ -27,6 +27,7 @@ from typing import Any, Callable, Dict, Iterator, Optional, Set, Tuple
 
 from zclang.ast import (
     AssignStmt,
+    BreakStmt,
     CallExpr,
     CastExpr,
     CImportDecl,
@@ -36,15 +37,19 @@ from zclang.ast import (
     ExternBlock,
     ForEachStmt,
     FieldExpr,
+    ForStmt,
     IdentExpr,
     IndexExpr,
     LinkDecl,
+    LitExpr,
     ParallelExpr,
     ParForStmt,
     ParReduceExpr,
     PhaseDef,
     Program,
     RawBlockExpr,
+    UnaryExpr,
+    WhileStmt,
 )
 from zclang.typesys import FixedArrayTy, PrimTy, RowViewTy, is_unsigned_int_type
 
@@ -81,6 +86,80 @@ def sole_writer_is_setter(prog: Program) -> bool:
     if prog.cimport_headers or prog.csource_files or prog.link_libs:
         return False
     return not any(isinstance(n, _UNTRACKED_WRITERS) for n in _walk(prog.items))
+
+
+def one_thread_per_column(prog: Program) -> bool:
+    """No `par` construct and no C of the program's own: nothing changes a column under a loop.
+
+    An `extern` declaration is allowed, as `std/io` has one: ZC hands it no
+    column, and C that raced a table loop would be a data race already.
+    """
+    if prog.cimport_headers or prog.csource_files or prog.link_libs:
+        return False
+    others = (RawBlockExpr, ParForStmt, ParReduceExpr, ParallelExpr)
+    return not any(isinstance(n, others) for n in _walk(prog.items))
+
+
+@dataclass(frozen=True)
+class SumInLoop:
+    """`row.col += operand` (or `-=`), whose overflow can be tested before the loop."""
+
+    stmt: AssignStmt
+    col: str
+    op: str
+    kind: str  # "lit", "col" or "var": what `operand` is
+    operand: Any  # the integer, the column name or the variable name
+    names_assigned: bool = False  # the body also assigns to some plain name
+
+
+def sums_to_test(stmt: ForEachStmt, is_pure: Callable[[str], bool]) -> Tuple[SumInLoop, ...]:
+    """The sums of a loop body whose operands are already known when the loop starts.
+
+    Each row runs such a statement at most once, no write of its column comes
+    before it, and its other operand is not written by the loop. Testing the
+    overflow on the values the rows hold at loop entry is then exact.
+    """
+    assigns = []
+    local: Set[str] = set()
+    for node in _walk(stmt.body):
+        # A `break` would leave only the packet of rows it is in.
+        if isinstance(node, (WhileStmt, ForStmt, ForEachStmt, BreakStmt)):
+            return ()
+        if isinstance(node, CallExpr):
+            if not (isinstance(node.callee, IdentExpr) and is_pure(node.callee.name)):
+                return ()
+        elif isinstance(node, _OPAQUE_IN_LOOP):
+            return ()
+        if not isinstance(node, IdentExpr):
+            local.update(n for n in (getattr(node, "name", None), getattr(node, "var", None)) if isinstance(n, str))
+        if isinstance(node, AssignStmt):
+            # A write through an index or a reference might reach a column.
+            if not isinstance(node.target, (IdentExpr, FieldExpr)):
+                return ()
+            assigns.append(node)
+    written = {node.target.field for node in assigns if isinstance(node.target, FieldExpr)}
+    before: Set[str] = set()  # columns an earlier statement of the body writes
+    names = any(isinstance(node.target, IdentExpr) for node in assigns)
+    sums = []
+    for node in assigns:
+        target = node.target
+        if not isinstance(target, FieldExpr):
+            continue
+        first = target.field not in before
+        before.add(target.field)
+        if not first or node.op not in ("+", "-") or not _is_row(target.target, stmt.var):
+            continue
+        value = node.value
+        minus = 1
+        if isinstance(value, UnaryExpr) and value.op == "-" and isinstance(value.operand, LitExpr):
+            value, minus = value.operand, -1
+        if isinstance(value, LitExpr) and value.kind == "int":
+            sums.append(SumInLoop(node, target.field, node.op, "lit", minus * int(value.value)))
+        elif isinstance(value, FieldExpr) and _is_row(value.target, stmt.var) and value.field not in written:
+            sums.append(SumInLoop(node, target.field, node.op, "col", value.field))
+        elif isinstance(value, IdentExpr) and value.name != stmt.var and value.name not in local:
+            sums.append(SumInLoop(node, target.field, node.op, "var", value.name, names))
+    return tuple(sums)
 
 
 def takes_diffs(prog: Program) -> bool:

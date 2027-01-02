@@ -1,7 +1,14 @@
 /* The part of the ZC runtime that translated kernel files need (built with -nostdinc). */
 #ifndef ZCLANG_RT_H
 #define ZCLANG_RT_H
-#include <linux/string.h>
+
+#include <linux/types.h>
+
+/* What the generated code copies with. <linux/string.h> would also declare the
+ * functions a file may define itself, with "char" where ZC has its own 8-bit types. */
+void *memcpy(void *, const void *, unsigned long);
+void *memmove(void *, const void *, unsigned long);
+void *memset(void *, int, unsigned long);
 
 /* ZC has one 64-bit integer. The C functions it declares by itself spell
  * theirs "long" (size_t), which is the same ABI but not the same C type. */
@@ -44,6 +51,19 @@ ZC_RT_DIVREM(zc_rt_u32_div_chk, unsigned int, /, "unsigned division by zero")
 ZC_RT_DIVREM(zc_rt_u32_rem_chk, unsigned int, %, "unsigned remainder by zero")
 ZC_RT_DIVREM(zc_rt_u64_div_chk, unsigned long long, /, "unsigned division by zero")
 ZC_RT_DIVREM(zc_rt_u64_rem_chk, unsigned long long, %, "unsigned remainder by zero")
+
+/* The smallest value over -1 does not fit, and x86 faults on it. */
+#define ZC_RT_SIGNED_DIVREM(name, type, min, op, msg)				\
+static inline type name(type a, type b)						\
+{										\
+	if (ZC_RT_UNLIKELY(b == 0 || (b == -1 && a == (min))))			\
+		zc_rt_trap(msg, 0, 0);						\
+	return a op b;								\
+}
+ZC_RT_SIGNED_DIVREM(zc_rt_i32_div_chk, int, (-2147483647 - 1), /, "signed division")
+ZC_RT_SIGNED_DIVREM(zc_rt_i32_rem_chk, int, (-2147483647 - 1), %, "signed remainder")
+ZC_RT_SIGNED_DIVREM(zc_rt_i64_div_chk, long long, (-9223372036854775807LL - 1), /, "signed division")
+ZC_RT_SIGNED_DIVREM(zc_rt_i64_rem_chk, long long, (-9223372036854775807LL - 1), %, "signed remainder")
 
 static inline unsigned int zc_rt_shamt(unsigned long long s, unsigned int width)
 {

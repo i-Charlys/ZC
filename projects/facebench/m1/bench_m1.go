@@ -311,7 +311,7 @@ func lanes(lo, hi int, k uint32) {
 }
 
 func run(f func(int, int, uint32), dynamic bool, t int, k uint32) {
-	size := (N + t - 1) / t
+	size := ((N+t-1)/t + 128 - 1) / 128 * 128 // a multiple of the lane width
 	if dynamic {
 		size = PACKET
 	}

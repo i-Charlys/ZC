@@ -1612,3 +1612,134 @@ pub fn sort_u64(a: u64[]) {
         }
     }
 }
+
+// =========================================================================
+// Any element type, any order: `sort_by(v, |a: T, b: T| -> bool { ... })`
+// =========================================================================
+
+// Quicksort with a median pivot, insertion sort for short runs, and heapsort
+// once the recursion budget is spent.
+fn sort_by_insert<T>(v: T[], lo: i64, hi: i64, less: fn(T, T) -> bool) {
+    for i in lo + 1..hi {
+        x := v[i]
+        j := i
+        for _s in 0..i - lo {
+            if !less(x, v[j - 1]) { stop }
+            v[j] = v[j - 1]
+            j -= 1
+        }
+        v[j] = x
+    }
+}
+
+fn sort_by_sift<T>(v: T[], lo: i64, root: i64, count: i64, less: fn(T, T) -> bool) {
+    r := root
+    for _level in 0..63 {
+        c := 2 * r + 1
+        if c >= count { stop }
+        if c + 1 < count && less(v[lo + c], v[lo + c + 1]) { c += 1 }
+        if !less(v[lo + r], v[lo + c]) { stop }
+        t := v[lo + r]
+        v[lo + r] = v[lo + c]
+        v[lo + c] = t
+        r = c
+    }
+}
+
+fn sort_by_heap<T>(v: T[], lo: i64, hi: i64, less: fn(T, T) -> bool) {
+    n := hi - lo
+    for k in 0..n / 2 { sort_by_sift(v, lo, n / 2 - 1 - k, n, less) }
+    for k in 1..n {
+        t := v[lo]
+        v[lo] = v[lo + n - k]
+        v[lo + n - k] = t
+        sort_by_sift(v, lo, 0, n - k, less)
+    }
+}
+
+fn sort_by_med3<T>(v: T[], a: i64, b: i64, c: i64, less: fn(T, T) -> bool) -> i64 {
+    ab := less(v[a], v[b])
+    bc := less(v[b], v[c])
+    if ab == bc { return b }
+    if less(v[a], v[c]) == ab { c } else { a }
+}
+
+// Sorts `v` so that no element is `less` than the one before it. Not stable.
+// `less(a, b)` must mean "a goes strictly before b": a comparator that is not
+// such an order gives a wrong order, never an out-of-bounds access.
+pub fn sort_by<T>(v: T[], less: fn(T, T) -> bool) {
+    n := v.len
+    run := 1
+    for i in 1..n {
+        if less(v[i], v[i - 1]) { stop }
+        run += 1
+    }
+    if run >= n { return }
+    lo_s := [0; 64]
+    hi_s := [0; 64]
+    depth_s := [0; 64]
+    sp := 0
+    lo := 0
+    hi := n
+    depth := 0
+    for _bit in 0..63 {
+        if (n >> _bit) == 0 { stop }
+        depth += 2
+    }
+    // every step either splits a run or drops one, so 2n + 1 steps are enough
+    for _step in 0..2 * n + 1 {
+        len := hi - lo
+        if len <= 20 || depth == 0 {
+            if len <= 20 { sort_by_insert(v, lo, hi, less) } else { sort_by_heap(v, lo, hi, less) }
+            if sp == 0 { stop }
+            sp -= 1
+            lo = lo_s[sp]
+            hi = hi_s[sp]
+            depth = depth_s[sp]
+            next
+        }
+        mid := lo + len / 2
+        p := mid
+        if len > 128 {
+            d := len / 8
+            x := sort_by_med3(v, lo, lo + d, lo + 2 * d, less)
+            y := sort_by_med3(v, mid - d, mid, mid + d, less)
+            z := sort_by_med3(v, hi - 1 - 2 * d, hi - 1 - d, hi - 1, less)
+            p = sort_by_med3(v, x, y, z, less)
+        } else {
+            p = sort_by_med3(v, lo, mid, hi - 1, less)
+        }
+        pivot := v[p]
+        v[p] = v[lo]
+        v[lo] = pivot
+        // a pivot equal to the element left of the run: gather the equal ones, done
+        equal := lo > 0 && !less(v[lo - 1], pivot)
+        store := lo + 1
+        for i in lo + 1..hi {
+            x := v[i]
+            v[i] = v[store]
+            v[store] = x
+            left := if equal { !less(pivot, x) } else { less(x, pivot) }
+            store += i64(left)
+        }
+        at := store - 1
+        v[lo] = v[at]
+        v[at] = pivot
+        depth -= 1
+        if equal {
+            lo = at + 1
+        } else if at - lo < hi - at - 1 {
+            lo_s[sp] = at + 1
+            hi_s[sp] = hi
+            depth_s[sp] = depth
+            sp += 1
+            hi = at
+        } else {
+            lo_s[sp] = lo
+            hi_s[sp] = at
+            depth_s[sp] = depth
+            sp += 1
+            lo = at + 1
+        }
+    }
+}

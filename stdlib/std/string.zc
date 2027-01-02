@@ -34,6 +34,19 @@ pub fn str_eq(a: const u8[], b: const u8[]) -> bool {
     true
 }
 
+extern "C" {
+    fn zc_rt_bytes_cmp(a: const *u8, na: u64, b: const *u8, nb: u64) -> i32
+}
+
+// Lexicographic byte order: negative, zero or positive, as `memcmp` then length.
+pub fn str_cmp(a: const u8[], b: const u8[]) -> i32 {
+    zc_rt_bytes_cmp(as_ptr(a), u64(a.len), as_ptr(b), u64(b.len))
+}
+
+pub fn str_less(a: const u8[], b: const u8[]) -> bool {
+    str_cmp(a, b) < 0i32
+}
+
 pub fn str_starts_with(s: const u8[], prefix: const u8[]) -> bool {
     if s.len < prefix.len {
         return false

@@ -1,28 +1,30 @@
-"""Table loops that can answer for a whole chunk of a block column (`csrc/zc_col.h`).
+"""The table loops a block column (`csrc/zc_col.h`) runs faster than a plain array.
 
-A block column knows a window its values lie in. For a few loop bodies that window
-settles a chunk without its rows:
+A block column knows a window its values lie in. Two kinds of loop body let that
+window settle a chunk without handing its rows out:
 
-  * `acc += e.x`, `acc -= e.x * e.y`, ...: one overflow test for the chunk, then a
-    loop with no test, the same test `zc_rt_i64_sum_fits` array sums use;
-  * `if e.x > k { ... }`: a chunk where no row matches is skipped, whatever the body;
-    when the body only accumulates, matching rows are counted or summed without tests;
-  * `e.x += k`: a block where every row is touched and nothing can overflow only gets
-    a new base.
+  * sums whose terms read one column, `acc += e.x`, `acc -= e.x * k` (or
+    `e.x as i64` on an `i32`/`u32` column), possibly under `if e.y > k`: one overflow test for the chunk (`zc_rt_i64_sum_fits`, as
+    array sums use), then a kernel over the block's deltas;
+  * `e.x += k` alone on `i64`, `i32` or `u32` columns, checked or wrapping (as
+    unsigned always is): a block gets a new base, or its deltas are added to in
+    one pass.
 
-A chunk that a shortcut cannot settle runs the loop as written, so it traps on the
-same row. Anything this module does not recognise gets that loop too.
+Every other body reads and writes rows, and was measured slower on blocks than on
+a plain array, so `block_columns.choose` keeps those columns plain. A chunk a
+shortcut cannot settle runs the loop as written, so it traps on the same row.
 """
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Callable, Container, List, Optional, Set, Tuple
+from typing import Any, Callable, Container, List, Optional, Tuple
 
 from zclang.ast import (
     AssignStmt,
     BinExpr,
     Block,
+    CastExpr,
     ExprStmt,
     FieldExpr,
     ForEachStmt,
@@ -31,7 +33,10 @@ from zclang.ast import (
     LitExpr,
     UnaryExpr,
 )
-from zclang.typesys import I64_TY
+from zclang.typesys import I32_TY, I64_TY, U32_TY
+
+# The column types a block can hold.
+BLOCK_TYPES = (I64_TY, I32_TY, U32_TY)
 
 _MIRROR = {"<": ">", "<=": ">=", ">": "<", ">=": "<=", "==": "==", "!=": "!="}
 
@@ -50,7 +55,7 @@ class Accumulate:
     minus: bool
     wrap_add: bool
     wrap_mul: bool
-    factors: Tuple[Factor, ...]  # one, or two multiplied
+    factors: Tuple[Factor, ...]  # one, or two multiplied; at most one is a column
 
 
 @dataclass(frozen=True)
@@ -58,6 +63,7 @@ class Shift:
     column: str
     minus: bool
     value: Any  # loop-invariant expression
+    wrap: bool
 
 
 @dataclass(frozen=True)
@@ -69,9 +75,9 @@ class Condition:
 
 @dataclass(frozen=True)
 class Shortcut:
-    condition: Optional[Condition]
+    condition: Optional[Condition]  # only with sums
     sums: Tuple[Accumulate, ...] = ()
-    shifts: Tuple[Shift, ...] = ()
+    shifts: Tuple[Shift, ...] = ()  # distinct columns
 
 
 def shortcut(
@@ -80,7 +86,7 @@ def shortcut(
     type_of: Callable[[Any], Any],
     is_local: Callable[[str], bool],
 ) -> Optional[Shortcut]:
-    """What a chunk of this loop may be settled by, or None.
+    """How each chunk of this loop may be settled, or None.
 
     `columns` are the block columns of the row; `is_local` says a name is bound
     outside the loop. The caller has checked `block_columns.loop_runs_by_block`.
@@ -96,43 +102,42 @@ def shortcut(
             return None
         body = _statements(branch.then_block)
 
-    # Names the body assigns: none of them may be read as a factor.
-    assigned: Set[str] = {s.target.name for s in body if isinstance(s, AssignStmt) and isinstance(s.target, IdentExpr)}
-
-    # `if e.x > s { s += 1 }`: the comparison moves inside the chunk, only skipping holds.
+    # Names the body assigns: none of them may be read as a factor or compared.
+    assigned = {s.target.name for s in body if isinstance(s, AssignStmt) and isinstance(s.target, IdentExpr)}
     if condition is not None and isinstance(condition.value, IdentExpr) and condition.value.name in assigned:
-        return Shortcut(condition)
+        return None
 
     def column_of(e: Any) -> Optional[str]:
         return _column(e, stmt.var, columns)
 
-    def invariant(e: Any) -> bool:
-        return _invariant(e, stmt.var, assigned, type_of, is_local)
+    def invariant(e: Any, ty: Any) -> bool:
+        return _invariant(e, stmt.var, assigned, type_of, is_local, ty)
 
     def factor(e: Any) -> Optional[Factor]:
-        column = column_of(e)
+        # `e.x`, or `e.x as i64` on a narrower column: the block hands out i64 either way.
+        inner = e.expr if isinstance(e, CastExpr) else e
+        column = column_of(inner)
         if column is not None:
-            return Factor(column=column)
-        return Factor(expr=e) if invariant(e) else None
+            return Factor(column=column) if type_of(e) == I64_TY and type_of(inner) in BLOCK_TYPES else None
+        return Factor(expr=e) if invariant(e, I64_TY) else None
 
     sums: List[Accumulate] = []
     shifts: List[Shift] = []
     for st in body:
         if not isinstance(st, AssignStmt):
-            break
+            return None
         column = column_of(st.target)
-        is_acc = (
+        if column is None and not (
             isinstance(st.target, IdentExpr)
             and st.target.name != stmt.var
             and is_local(st.target.name)
             and type_of(st.target) == I64_TY
-        )
-        if column is None and not is_acc:
-            break
+        ):
+            return None
         op, value = st.op, st.value
         if op is None:
             if not (isinstance(value, BinExpr) and value.op in ("+", "-", "+%", "-%")):
-                break
+                return None
 
             def same(e: Any) -> bool:
                 return column_of(e) == column if column is not None else _is_name(e, st.target.name)
@@ -143,14 +148,19 @@ def shortcut(
             elif op in ("+", "+%") and same(value.right):
                 value = value.left
             else:
-                break
+                return None
         if op not in ("+", "-", "+%", "-%"):
-            break
+            return None
+        # Unsigned `+` and `-` wrap in ZC: only signed ones can trap.
         minus, wrap = op.startswith("-"), op.endswith("%")
         if column is not None:
-            if not invariant(value) or any(s.column == column for s in shifts):
-                break
-            shifts.append(Shift(column, minus, value))
+            # A row a condition leaves alone would have to be looked at: not a shift.
+            ty = type_of(st.target)
+            if condition is not None or not invariant(value, ty):
+                return None
+            if any(s.column == column for s in shifts):
+                return None
+            shifts.append(Shift(column, minus, value, wrap or ty == U32_TY))
             continue
         wrap_mul = False
         parts = [value]
@@ -159,17 +169,14 @@ def shortcut(
             parts = [value.left, value.right]
         factors = [factor(p) for p in parts]
         if any(f is None for f in factors) or type_of(value) != I64_TY:
-            break
-        if any(s.acc == st.target.name for s in sums):
-            break
+            return None
+        # Two columns multiplied are read row by row: slower than plain on wide values.
+        if sum(1 for f in factors if f.column) > 1 or any(s.acc == st.target.name for s in sums):
+            return None
         sums.append(Accumulate(st.target.name, minus, wrap, wrap_mul, tuple(factors)))
-    else:
-        if sums and not shifts:
-            return Shortcut(condition, sums=tuple(sums))
-        if shifts and not sums:
-            return Shortcut(condition, shifts=tuple(shifts))
-    # The body does something else: a chunk where nothing matches is still skipped.
-    return Shortcut(condition) if condition is not None else None
+    if bool(sums) == bool(shifts):
+        return None
+    return Shortcut(condition, tuple(sums), tuple(shifts))
 
 
 def _statements(block: Block) -> List[Any]:
@@ -190,19 +197,24 @@ def _column(e: Any, var: str, columns: Container[str]) -> Optional[str]:
 
 
 def _invariant(
-    e: Any, var: str, assigned: Set[str], type_of: Callable[[Any], Any], is_local: Callable[[str], bool]
+    e: Any,
+    var: str,
+    assigned: Container[str],
+    type_of: Callable[[Any], Any],
+    is_local: Callable[[str], bool],
+    ty: Any,
 ) -> bool:
-    """An `i64` literal, or a local the body does not assign: reading it cannot trap."""
+    """A literal of type `ty`, or such a local the body does not assign: reading it cannot trap."""
     if isinstance(e, UnaryExpr):
-        return e.op == "-" and isinstance(e.operand, LitExpr) and e.operand.kind == "int" and type_of(e) == I64_TY
+        return e.op == "-" and isinstance(e.operand, LitExpr) and e.operand.kind == "int" and type_of(e) == ty
     if isinstance(e, LitExpr):
-        return e.kind == "int" and type_of(e) == I64_TY
+        return e.kind == "int" and type_of(e) == ty
     return (
         isinstance(e, IdentExpr)
         and e.name != var
         and e.name not in assigned
         and is_local(e.name)
-        and type_of(e) == I64_TY
+        and type_of(e) == ty
     )
 
 
@@ -213,7 +225,7 @@ def _condition(
         return None
     for left, right, op in ((cond.left, cond.right, cond.op), (cond.right, cond.left, _MIRROR[cond.op])):
         column = _column(left, var, columns)
-        # A local the body assigns is fine for skipping: no row runs, so it keeps its value.
-        if column is not None and _invariant(right, var, set(), type_of, is_local):
+        ty = type_of(left) if column is not None else None
+        if ty in BLOCK_TYPES and _invariant(right, var, (), type_of, is_local, ty):
             return Condition(column, op, right)
     return None

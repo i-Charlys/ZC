@@ -1,0 +1,98 @@
+import "std/io"
+import "std/time"
+import "std/arena"
+
+extern "C" {
+    fn sqrt(x: f64) -> f64
+}
+
+struct Body {
+    x: f64
+    y: f64
+    z: f64
+    vx: f64
+    vy: f64
+    vz: f64
+    m: f64
+}
+
+fn next(rng: &u64) -> u64 {
+    rng = rng *% 6364136223846793005u64 +% 1442695040888963407u64
+    rng >> 31u64
+}
+
+fn report(name: cstr, msname: cstr, ms: u64, v: i64) {
+    print_i64(msname, i64(ms))
+    print_i64(name, v)
+}
+
+fn advance(b: Body[], steps: i64) {
+    dt := 0.0001
+    for _s in 0..steps {
+        for i in 0..b.len {
+            ax := 0.0
+            ay := 0.0
+            az := 0.0
+            for j in 0..b.len {
+                dx := b[j].x - b[i].x
+                dy := b[j].y - b[i].y
+                dz := b[j].z - b[i].z
+                d2 := dx * dx + dy * dy + dz * dz + 0.01
+                f := b[j].m / (d2 * sqrt(d2))
+                ax += dx * f
+                ay += dy * f
+                az += dz * f
+            }
+            b[i].vx += ax * dt
+            b[i].vy += ay * dt
+            b[i].vz += az * dt
+        }
+        for i in 0..b.len {
+            b[i].x += b[i].vx * dt
+            b[i].y += b[i].vy * dt
+            b[i].z += b[i].vz * dt
+        }
+    }
+}
+
+fn energy(const b: Body[]) -> f64 {
+    e := 0.0
+    for i in 0..b.len {
+        e += 0.5 * b[i].m * (b[i].vx * b[i].vx + b[i].vy * b[i].vy + b[i].vz * b[i].vz)
+        for j in i + 1..b.len {
+            dx := b[j].x - b[i].x
+            dy := b[j].y - b[i].y
+            dz := b[j].z - b[i].z
+            e -= b[i].m * b[j].m / sqrt(dx * dx + dy * dy + dz * dz + 0.01)
+        }
+    }
+    e
+}
+
+fn coord(rng: &u64) -> f64 { f64(i64(next(&rng) % 1000000u64)) / 500000.0 - 1.0 }
+
+fn one(arena: BootArena, rng: &u64, name: cstr, msname: cstr, n: i64, steps: i64) -> i32 ! i32 {
+    p := arena_carve_ptr(arena, u64(n) * u64(sizeof(Body)), 64u64)?
+    b: Body[] := raw { raw_slice(p, n) }
+    for i in 0..n {
+        x := coord(&rng)
+        y := coord(&rng)
+        z := coord(&rng)
+        b[i] = Body { x: x, y: y, z: z, vx: 0.0, vy: 0.0, vz: 0.0, m: 1.0 / f64(n) }
+    }
+    t := now_ns()
+    advance(b, steps)
+    ms := elapsed_ms(t)
+    report(name, msname, ms, i64(energy(b) * 1000000.0))
+    Ok(0i32)
+}
+
+fn run() -> i32 ! i32 {
+    arena := arena_reserve(1u64 << 24u64)?
+    rng := 1u64
+    _a := one(arena, &rng, c"ncorps_petit", c"ncorps_petit_ms", 5, 5000000)?
+    _b := one(arena, &rng, c"ncorps_grand", c"ncorps_grand_ms", 2000, 10)?
+    Ok(0i32)
+}
+
+fn main() -> i64 { switch run() { Ok(_) => 0, Err(_) => 1, } }
